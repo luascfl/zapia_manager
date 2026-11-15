@@ -466,3 +466,10 @@ Local commit `b3472de` contains this story. `git push` on 2026-09-06 was rejecte
 - Validação: sintaxe aprovada, 67 testes Node passaram e revisão independente sem achados. O smoke confirmou limpeza de `isNewChat`, parâmetros transitórios e hash sem trocar o ID. Tampermonkey confirmou a instalação 0.5.51.
 - Prova em carregamento novo, sem injeção: aba iniciada na URL problemática com `isNewChat=true`, catálogo com 107 chats; clique na conversa relatada limpou a flag, carregou o cabeçalho exato e `Mais ações`, sem toast de erro. Nenhuma mensagem foi enviada, nem conversa renomeada ou excluída.
 
+## Reativação global do Tampermonkey, 0.5.52
+
+- Relato: o catálogo deixou de aparecer novamente apesar de o script `Zapia Manager 0.5.51` continuar instalado, habilitado e com permissões para todos os sites.
+- Causa confirmada: a chave global `enabled` do Tampermonkey estava desativada. O Tampermonkey mantinha o script individual ativo, mas não injetava nenhum userscript em novas abas do Zapia. Reativar a extensão aplicou a configuração global e restaurou a injeção.
+- Compatibilidade: versão 0.5.52 declara `@sandbox DOM`, pois o Manager usa somente APIs DOM e evita depender da injeção no contexto principal do Zapia.
+- Validação: sintaxe Node aprovada e 67 testes passaram. Em uma nova aba autenticada, a versão 0.5.52 carregou automaticamente um painel e um estilo, com 122 chats pela cadeia API completa. Nenhuma conversa foi aberta, modificada ou excluída.
+
