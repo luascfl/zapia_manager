@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Zapia Manager
 // @namespace    https://github.com/luascfl/userscripts
-// @version      0.5.54
+// @version      0.5.55
 // @description  Enhance Zapia's sidebar with a searchable chat catalogue, filters, selection, native actions and configurable shortcuts.
 // @updateURL    https://raw.githubusercontent.com/luascfl/zapia_manager/main/zapia-manager.user.js
 // @downloadURL  https://raw.githubusercontent.com/luascfl/zapia_manager/main/zapia-manager.user.js
@@ -790,7 +790,7 @@
     if (!candidate || !card || !direction) return false;
     const normalized = normalizeSpace(label);
     if (direction === 'previous' && /^(?:anterior|voltar|previous|back)$/iu.test(normalized)) return true;
-    if (direction === 'next' && /^(?:próximo|proximo|next|avançar|avancar)$/iu.test(normalized)) return true;
+    if (direction === 'next' && /^(?:pr[oó]xim[ao]|next|avançar|avancar)$/iu.test(normalized)) return true;
 
     const candidateCenter = (candidate.top + candidate.bottom) / 2;
     const cardCenter = (card.top + card.bottom) / 2;
@@ -4448,7 +4448,7 @@
     later(syncLoop, 500);
   }
   window.__zapiaManager = Object.freeze({
-    version: '0.5.54',
+    version: '0.5.55',
     snapshot: runtimeSnapshot,
     dispose: disposeRuntime,
     refresh: scanAllChats,

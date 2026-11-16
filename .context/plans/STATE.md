@@ -486,3 +486,10 @@ Local commit `b3472de` contains this story. `git push` on 2026-09-06 was rejecte
 - Pedido do usuário: usar `←` e `→` para trocar o cartão exibido no Radar.
 - Correção: enquanto o Radar está aberto, o Manager intercepta somente `ArrowLeft` e `ArrowRight`, encontra o controle nativo pequeno ao lado do cartão semântico atual e aciona esse controle. O atalho não age com uma entrada de texto em foco, fora do Radar, em teclas repetidas nem quando não encontra um controle válido.
 - Validação: `node --check zapia-manager.user.js` passou; 70 testes Node passaram. Smoke autenticado na aba do Zapia criou controles semânticos efêmeros e confirmou que `→` aciona apenas o próximo cartão, `←` apenas o anterior, os dois eventos são consumidos e a digitação continua intacta. O smoke não abriu, modificou ou excluiu conversa.
+
+## Correção do alvo da seta direita do Radar, 0.5.55
+
+- Regressão: o Radar abria, mas `→` não chegava ao botão `Próxima`.
+- Causa: o contador semântico do cartão atual tem apenas 4px de altura. A geometria exigida pelo atalho anterior comparava essa faixa com o botão central e descartava corretamente a posição, porém incorretamente para essa estrutura real.
+- Correção: os rótulos exatos do Radar, incluindo `Próxima`, têm precedência sobre a geometria. A geometria continua sendo fallback para setas sem rótulo.
+- Validação: `node --check zapia-manager.user.js` e 70 testes Node passaram. No Radar aberto autenticado, um `ArrowRight` real foi interceptado antes da ação nativa e comprovou que o Manager aciona exclusivamente o botão semântico `Próxima`; nenhum cartão, conversa ou tarefa foi alterado durante a prova.

@@ -162,6 +162,18 @@ test('Radar navigation controls must be small controls alongside the current car
   assert.equal(manager.isRadarNavigationCandidate({
     candidate: { ...next, left: 1100, right: 1124 }, card, direction: 'next', label: '',
   }), false);
+  assert.equal(manager.isRadarNavigationCandidate({
+    candidate: { ...next, top: 417, bottom: 465, height: 48 },
+    card: { ...card, top: 34, bottom: 38, height: 4 },
+    direction: 'next',
+    label: 'Próxima',
+  }), true);
+  assert.equal(manager.isRadarNavigationCandidate({
+    candidate: { ...next, top: 417, bottom: 465, height: 48 },
+    card: { ...card, top: 34, bottom: 38, height: 4 },
+    direction: 'next',
+    label: 'Proximo',
+  }), true);
 });
 
 test('native menus hide the catalogue only when their rectangles actually overlap', () => {
