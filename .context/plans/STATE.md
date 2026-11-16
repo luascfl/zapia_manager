@@ -480,3 +480,9 @@ Local commit `b3472de` contains this story. `git push` on 2026-09-06 was rejecte
 - Correção: o Manager libera `pointer-events` somente para esse overlay sem rótulo, de tamanho integral, quando não há navegação lateral semântica. Controles semânticos nomeados, overlays parciais e a navegação anterior permanecem intocados.
 - Validação: sintaxe Node aprovada e 68 testes passaram. Na conversa originalmente aberta, a versão 0.5.53 deixou de ter o overlay como alvo do ponto visual do Radar, que voltou a alcançar o `flutter-view`; o painel do catálogo permaneceu montado. Nenhuma conversa foi modificada ou excluída.
 
+
+## Navegação do Radar pelo teclado, 0.5.54
+
+- Pedido do usuário: usar `←` e `→` para trocar o cartão exibido no Radar.
+- Correção: enquanto o Radar está aberto, o Manager intercepta somente `ArrowLeft` e `ArrowRight`, encontra o controle nativo pequeno ao lado do cartão semântico atual e aciona esse controle. O atalho não age com uma entrada de texto em foco, fora do Radar, em teclas repetidas nem quando não encontra um controle válido.
+- Validação: `node --check zapia-manager.user.js` passou; 70 testes Node passaram. Smoke autenticado na aba do Zapia criou controles semânticos efêmeros e confirmou que `→` aciona apenas o próximo cartão, `←` apenas o anterior, os dois eventos são consumidos e a digitação continua intacta. O smoke não abriu, modificou ou excluiu conversa.

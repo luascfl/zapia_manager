@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Zapia Manager
 // @namespace    https://github.com/luascfl/userscripts
-// @version      0.5.53
+// @version      0.5.54
 // @description  Enhance Zapia's sidebar with a searchable chat catalogue, filters, selection, native actions and configurable shortcuts.
 // @updateURL    https://raw.githubusercontent.com/luascfl/zapia_manager/main/zapia-manager.user.js
 // @downloadURL  https://raw.githubusercontent.com/luascfl/zapia_manager/main/zapia-manager.user.js
@@ -780,6 +780,35 @@
     return { left: nav.left, top, width: nav.width, height: bottom - top, right: nav.right, bottom };
   }
 
+  function radarNavigationDirection(key) {
+    if (key === 'ArrowLeft') return 'previous';
+    if (key === 'ArrowRight') return 'next';
+    return null;
+  }
+
+  function isRadarNavigationCandidate({ candidate, card, direction, label }) {
+    if (!candidate || !card || !direction) return false;
+    const normalized = normalizeSpace(label);
+    if (direction === 'previous' && /^(?:anterior|voltar|previous|back)$/iu.test(normalized)) return true;
+    if (direction === 'next' && /^(?:próximo|proximo|next|avançar|avancar)$/iu.test(normalized)) return true;
+
+    const candidateCenter = (candidate.top + candidate.bottom) / 2;
+    const cardCenter = (card.top + card.bottom) / 2;
+    if (
+      candidate.width > 120
+      || candidate.height > 120
+      || Math.abs(candidateCenter - cardCenter) > card.height / 2
+    ) {
+      return false;
+    }
+
+    if (direction === 'previous') {
+      return candidate.right <= card.left && card.left - candidate.right <= 180;
+    }
+
+    return candidate.left >= card.right && candidate.left - card.right <= 180;
+  }
+
   function rectanglesOverlap(first, second) {
     return first.left < second.right && first.right > second.left
       && first.top < second.bottom && first.bottom > second.top;
@@ -801,6 +830,8 @@
     isHoverActionLabel,
     isMenuButtonLabel,
     isChatHeaderControl,
+    radarNavigationDirection,
+    isRadarNavigationCandidate,
     isChatBodyPoint,
     isNavigationActionLabel,
     shouldReleaseFlutterTapOverlay,
@@ -2142,6 +2173,63 @@
 
   function isRadarOverlayOpen() {
     return radarOverlayDetected || radarInteractionActive;
+  }
+
+  function radarCard() {
+    return [...document.querySelectorAll('flt-semantics')].find(
+      (node) => /^Cartão \d+ de \d+$/u.test(semanticLabel(node)),
+    ) ?? null;
+  }
+
+  function radarNavigationButton(direction) {
+    const card = radarCard();
+    if (!card) return null;
+    const cardRect = card.getBoundingClientRect();
+    const candidates = [...document.querySelectorAll('flt-semantics[role="button"], flt-semantics[flt-tappable]')]
+      .filter((node) => node !== card && isVisible(node))
+      .map((node) => ({
+        node,
+        rect: node.getBoundingClientRect(),
+        label: semanticLabel(node),
+      }))
+      .filter(({ rect, label }) => isRadarNavigationCandidate({
+        candidate: rect,
+        card: cardRect,
+        direction,
+        label,
+      }));
+
+    candidates.sort((first, second) => {
+      const firstGap = direction === 'previous'
+        ? cardRect.left - first.rect.right
+        : first.rect.left - cardRect.right;
+      const secondGap = direction === 'previous'
+        ? cardRect.left - second.rect.right
+        : second.rect.left - cardRect.right;
+      return firstGap - secondGap;
+    });
+    return candidates[0]?.node ?? null;
+  }
+
+  function installRadarKeyboardNavigation() {
+    window.addEventListener('keydown', (event) => {
+      const direction = radarNavigationDirection(event.key);
+      if (
+        !direction
+        || event.defaultPrevented
+        || event.repeat
+        || hasFocusedTextEntry()
+        || !isRadarOverlayOpen()
+      ) {
+        return;
+      }
+
+      const button = radarNavigationButton(direction);
+      if (!button) return;
+      event.preventDefault();
+      event.stopImmediatePropagation();
+      button.click();
+    }, { capture: true, signal: lifetime.signal });
   }
 
   // With Flutter accessibility on (which this script needs), the semantic text field of the
@@ -4339,6 +4427,7 @@
     installKeyboardShortcuts();
     installMessageClickGuard();
     installRadarProtection();
+    installRadarKeyboardNavigation();
     installBrowserTabTitleSync();
     every(refreshPendingReplies, 2000);
     every(reconcileCatalogue, 1000);
@@ -4359,7 +4448,7 @@
     later(syncLoop, 500);
   }
   window.__zapiaManager = Object.freeze({
-    version: '0.5.53',
+    version: '0.5.54',
     snapshot: runtimeSnapshot,
     dispose: disposeRuntime,
     refresh: scanAllChats,

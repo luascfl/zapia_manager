@@ -129,6 +129,41 @@ test('only an untitled fullscreen Flutter tap overlay without sidebar semantics 
   assert.equal(manager.shouldReleaseFlutterTapOverlay({ ...base, rect: { ...overlay, bottom: 700 } }), false);
 });
 
+test('Radar keyboard navigation maps only horizontal arrow keys', () => {
+  assert.equal(manager.radarNavigationDirection('ArrowLeft'), 'previous');
+  assert.equal(manager.radarNavigationDirection('ArrowRight'), 'next');
+  assert.equal(manager.radarNavigationDirection('ArrowUp'), null);
+  assert.equal(manager.radarNavigationDirection('Enter'), null);
+});
+
+test('Radar navigation controls must be small controls alongside the current card', () => {
+  const card = {
+    left: 550, right: 870, top: 98, bottom: 726, width: 320, height: 628,
+  };
+  const previous = {
+    left: 510, right: 534, top: 400, bottom: 424, width: 24, height: 24,
+  };
+  const next = {
+    left: 886, right: 910, top: 400, bottom: 424, width: 24, height: 24,
+  };
+
+  assert.equal(manager.isRadarNavigationCandidate({
+    candidate: previous, card, direction: 'previous', label: '',
+  }), true);
+  assert.equal(manager.isRadarNavigationCandidate({
+    candidate: next, card, direction: 'next', label: '',
+  }), true);
+  assert.equal(manager.isRadarNavigationCandidate({
+    candidate: previous, card, direction: 'next', label: '',
+  }), false);
+  assert.equal(manager.isRadarNavigationCandidate({
+    candidate: { ...next, width: 240 }, card, direction: 'next', label: '',
+  }), false);
+  assert.equal(manager.isRadarNavigationCandidate({
+    candidate: { ...next, left: 1100, right: 1124 }, card, direction: 'next', label: '',
+  }), false);
+});
+
 test('native menus hide the catalogue only when their rectangles actually overlap', () => {
   const sidebar = { left: 0, right: 280, top: 286, bottom: 708 };
   assert.equal(manager.rectanglesOverlap(sidebar, { left: 1100, right: 1320, top: 60, bottom: 260 }), false);
