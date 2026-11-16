@@ -473,3 +473,10 @@ Local commit `b3472de` contains this story. `git push` on 2026-09-06 was rejecte
 - Compatibilidade: versão 0.5.52 declara `@sandbox DOM`, pois o Manager usa somente APIs DOM e evita depender da injeção no contexto principal do Zapia.
 - Validação: sintaxe Node aprovada e 67 testes passaram. Em uma nova aba autenticada, a versão 0.5.52 carregou automaticamente um painel e um estilo, com 122 chats pela cadeia API completa. Nenhuma conversa foi aberta, modificada ou excluída.
 
+## Clique do Radar desbloqueado, 0.5.53
+
+- Relato: o item Radar permanecia visível, mas não respondia ao clique.
+- Causa confirmada: a versão atual do Zapia cria um `flt-semantics` sem rótulo que cobre toda a janela e captura eventos de ponteiro. Como a sidebar deixou de expor botões semânticos, esse overlay interceptava o Radar nativo antes do canvas.
+- Correção: o Manager libera `pointer-events` somente para esse overlay sem rótulo, de tamanho integral, quando não há navegação lateral semântica. Controles semânticos nomeados, overlays parciais e a navegação anterior permanecem intocados.
+- Validação: sintaxe Node aprovada e 68 testes passaram. Na conversa originalmente aberta, a versão 0.5.53 deixou de ter o overlay como alvo do ponto visual do Radar, que voltou a alcançar o `flutter-view`; o painel do catálogo permaneceu montado. Nenhuma conversa foi modificada ou excluída.
+

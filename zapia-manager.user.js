@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Zapia Manager
 // @namespace    https://github.com/luascfl/userscripts
-// @version      0.5.52
+// @version      0.5.53
 // @description  Enhance Zapia's sidebar with a searchable chat catalogue, filters, selection, native actions and configurable shortcuts.
 // @updateURL    https://raw.githubusercontent.com/luascfl/zapia_manager/main/zapia-manager.user.js
 // @downloadURL  https://raw.githubusercontent.com/luascfl/zapia_manager/main/zapia-manager.user.js
@@ -759,6 +759,19 @@
     };
   }
 
+  function shouldReleaseFlutterTapOverlay({
+    rect, viewportWidth, viewportHeight, role, label, hasSidebarNavigation,
+  }) {
+    return !hasSidebarNavigation
+      && !role
+      && !label
+      && rect
+      && rect.left <= 1
+      && rect.top <= 1
+      && rect.right >= viewportWidth - 1
+      && rect.bottom >= viewportHeight - 1;
+  }
+
   function sidebarPlacement(nav, topOffset, profileTop, width, height) {
     if (!nav || topOffset === null || nav.left < 0 || nav.right > width || nav.width <= 0) return null;
     const top = Math.max(0, nav.top + topOffset);
@@ -790,6 +803,7 @@
     isChatHeaderControl,
     isChatBodyPoint,
     isNavigationActionLabel,
+    shouldReleaseFlutterTapOverlay,
     sidebarDividerGeometry,
     sidebarPlacement,
     safeProfileTop,
@@ -966,6 +980,38 @@
     placeholder.click();
 
     return true;
+  }
+
+  function semanticSidebarNavigationVisible() {
+    return [...document.querySelectorAll('flt-semantics[role="button"]')].some((node) => {
+      const rect = node.getBoundingClientRect();
+      return rect.left < 300 && isNavigationActionLabel(semanticLabel(node));
+    });
+  }
+
+  function releaseFlutterTapOverlay() {
+    const overlay = document.querySelector('flt-semantics-host > flt-semantics > flt-semantics[flt-tappable]');
+    if (!overlay) return;
+
+    if (shouldReleaseFlutterTapOverlay({
+      rect: overlay.getBoundingClientRect(),
+      viewportWidth: innerWidth,
+      viewportHeight: innerHeight,
+      role: overlay.getAttribute('role'),
+      label: overlay.getAttribute('aria-label'),
+      hasSidebarNavigation: semanticSidebarNavigationVisible(),
+    })) {
+      if (!('zapiaManagerOriginalPointerEvents' in overlay.dataset)) {
+        overlay.dataset.zapiaManagerOriginalPointerEvents = overlay.style.pointerEvents;
+      }
+      overlay.style.pointerEvents = 'none';
+      return;
+    }
+
+    if ('zapiaManagerOriginalPointerEvents' in overlay.dataset) {
+      overlay.style.pointerEvents = overlay.dataset.zapiaManagerOriginalPointerEvents;
+      delete overlay.dataset.zapiaManagerOriginalPointerEvents;
+    }
   }
 
   function chatIdentity(row) {
@@ -4285,6 +4331,7 @@
     if (!location.pathname.startsWith('/chat')) return;
 
     enableFlutterSemantics();
+    releaseFlutterTapOverlay();
     installStyles();
     installChatInfoTitleCopy();
     if (isChatInfoPath(location.pathname)) return;
@@ -4305,13 +4352,14 @@
   function syncLoop() {
     syncOpenThreadRead();
     syncChatIdButton();
+    releaseFlutterTapOverlay();
     if (!hasFocusedTextEntry() && !isRadarOverlayOpen()) mountControls();
     else syncNativeSidebarLayout();
 
     later(syncLoop, 500);
   }
   window.__zapiaManager = Object.freeze({
-    version: '0.5.52',
+    version: '0.5.53',
     snapshot: runtimeSnapshot,
     dispose: disposeRuntime,
     refresh: scanAllChats,

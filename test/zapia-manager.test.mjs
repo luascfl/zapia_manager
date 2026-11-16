@@ -111,6 +111,24 @@ test('Flutter divider geometry accepts only a full-height desktop sidebar splitt
   assert.equal(manager.sidebarDividerGeometry({ ...divider, right: 320 }, 1366, 768), null);
 });
 
+test('only an untitled fullscreen Flutter tap overlay without sidebar semantics is released', () => {
+  const overlay = { left: 0, top: 0, right: 1366, bottom: 768 };
+  const base = {
+    rect: overlay,
+    viewportWidth: 1366,
+    viewportHeight: 768,
+    role: null,
+    label: null,
+    hasSidebarNavigation: false,
+  };
+
+  assert.equal(manager.shouldReleaseFlutterTapOverlay(base), true);
+  assert.equal(manager.shouldReleaseFlutterTapOverlay({ ...base, hasSidebarNavigation: true }), false);
+  assert.equal(manager.shouldReleaseFlutterTapOverlay({ ...base, role: 'button' }), false);
+  assert.equal(manager.shouldReleaseFlutterTapOverlay({ ...base, label: 'Radar' }), false);
+  assert.equal(manager.shouldReleaseFlutterTapOverlay({ ...base, rect: { ...overlay, bottom: 700 } }), false);
+});
+
 test('native menus hide the catalogue only when their rectangles actually overlap', () => {
   const sidebar = { left: 0, right: 280, top: 286, bottom: 708 };
   assert.equal(manager.rectanglesOverlap(sidebar, { left: 1100, right: 1320, top: 60, bottom: 260 }), false);
