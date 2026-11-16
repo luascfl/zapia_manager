@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Zapia Manager
 // @namespace    https://github.com/luascfl/userscripts
-// @version      0.5.55
+// @version      0.5.56
 // @description  Enhance Zapia's sidebar with a searchable chat catalogue, filters, selection, native actions and configurable shortcuts.
 // @updateURL    https://raw.githubusercontent.com/luascfl/zapia_manager/main/zapia-manager.user.js
 // @downloadURL  https://raw.githubusercontent.com/luascfl/zapia_manager/main/zapia-manager.user.js
@@ -786,6 +786,10 @@
     return null;
   }
 
+  function radarKeyboardAction(key) {
+    return radarNavigationDirection(key) || (key === 'Delete' ? 'discard' : null);
+  }
+
   function isRadarNavigationCandidate({ candidate, card, direction, label }) {
     if (!candidate || !card || !direction) return false;
     const normalized = normalizeSpace(label);
@@ -831,6 +835,7 @@
     isMenuButtonLabel,
     isChatHeaderControl,
     radarNavigationDirection,
+    radarKeyboardAction,
     isRadarNavigationCandidate,
     isChatBodyPoint,
     isNavigationActionLabel,
@@ -2211,11 +2216,17 @@
     return candidates[0]?.node ?? null;
   }
 
+  function radarDiscardButton() {
+    return [...document.querySelectorAll('flt-semantics[role="button"], flt-semantics[flt-tappable]')]
+      .find((node) => isVisible(node) && /^(?:Concluído|Concluido)$/u.test(semanticLabel(node)))
+      ?? null;
+  }
+
   function installRadarKeyboardNavigation() {
     window.addEventListener('keydown', (event) => {
-      const direction = radarNavigationDirection(event.key);
+      const action = radarKeyboardAction(event.key);
       if (
-        !direction
+        !action
         || event.defaultPrevented
         || event.repeat
         || hasFocusedTextEntry()
@@ -2224,7 +2235,9 @@
         return;
       }
 
-      const button = radarNavigationButton(direction);
+      const button = action === 'discard'
+        ? radarDiscardButton()
+        : radarNavigationButton(action);
       if (!button) return;
       event.preventDefault();
       event.stopImmediatePropagation();
@@ -4448,7 +4461,7 @@
     later(syncLoop, 500);
   }
   window.__zapiaManager = Object.freeze({
-    version: '0.5.55',
+    version: '0.5.56',
     snapshot: runtimeSnapshot,
     dispose: disposeRuntime,
     refresh: scanAllChats,

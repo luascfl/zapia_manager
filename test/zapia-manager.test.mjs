@@ -129,11 +129,13 @@ test('only an untitled fullscreen Flutter tap overlay without sidebar semantics 
   assert.equal(manager.shouldReleaseFlutterTapOverlay({ ...base, rect: { ...overlay, bottom: 700 } }), false);
 });
 
-test('Radar keyboard navigation maps only horizontal arrow keys', () => {
+test('Radar keyboard actions map horizontal arrows and Delete only', () => {
   assert.equal(manager.radarNavigationDirection('ArrowLeft'), 'previous');
   assert.equal(manager.radarNavigationDirection('ArrowRight'), 'next');
   assert.equal(manager.radarNavigationDirection('ArrowUp'), null);
   assert.equal(manager.radarNavigationDirection('Enter'), null);
+  assert.equal(manager.radarKeyboardAction('Delete'), 'discard');
+  assert.equal(manager.radarKeyboardAction('Backspace'), null);
 });
 
 test('Radar navigation controls must be small controls alongside the current card', () => {

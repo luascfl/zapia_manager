@@ -493,3 +493,9 @@ Local commit `b3472de` contains this story. `git push` on 2026-09-06 was rejecte
 - Causa: o contador semântico do cartão atual tem apenas 4px de altura. A geometria exigida pelo atalho anterior comparava essa faixa com o botão central e descartava corretamente a posição, porém incorretamente para essa estrutura real.
 - Correção: os rótulos exatos do Radar, incluindo `Próxima`, têm precedência sobre a geometria. A geometria continua sendo fallback para setas sem rótulo.
 - Validação: `node --check zapia-manager.user.js` e 70 testes Node passaram. No Radar aberto autenticado, um `ArrowRight` real foi interceptado antes da ação nativa e comprovou que o Manager aciona exclusivamente o botão semântico `Próxima`; nenhum cartão, conversa ou tarefa foi alterado durante a prova.
+
+## Atalho de descarte do Radar, 0.5.56
+
+- Pedido do usuário: `Delete` deve equivaler ao botão visual `✓`, que descarta o cartão somente hoje.
+- Correção: no Radar aberto e sem entrada de texto em foco, `Delete` aciona apenas o controle semântico nativo que o Zapia nomeia incorretamente como `Concluído`. `Backspace`, teclas repetidas e qualquer tecla fora do Radar não têm efeito.
+- Validação: `node --check zapia-manager.user.js` e 70 testes Node passaram. Smoke na página autenticada confirmou que `Delete` não age enquanto há campo de texto em foco e, fora dele, aciona exclusivamente o controle de descarte; a ação nativa foi bloqueada na prova, então nenhum cartão, conversa ou tarefa foi modificado.
