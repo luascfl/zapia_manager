@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Zapia Manager
 // @namespace    https://github.com/luascfl/userscripts
-// @version      0.5.58
+// @version      0.5.59
 // @description  Enhance Zapia's sidebar with a searchable chat catalogue, filters, selection, native actions and configurable shortcuts.
 // @updateURL    https://raw.githubusercontent.com/luascfl/zapia_manager/main/zapia-manager.user.js
 // @downloadURL  https://raw.githubusercontent.com/luascfl/zapia_manager/main/zapia-manager.user.js
@@ -17,7 +17,7 @@
 (() => {
   'use strict';
 
-  const SCRIPT_VERSION = '0.5.58';
+  const SCRIPT_VERSION = '0.5.59';
 
   const DEFAULT_PREFERENCES = Object.freeze({
     prefixes: ['✔', '🟡'],
@@ -1790,7 +1790,7 @@
     later(() => notice.remove(), 4500);
   }
 
-  function chatInfoTitleNode() {
+  function chatInfoSemanticTitleNode() {
     if (!isChatInfoPath(location.pathname)) return null;
     const navRight = getChatViewport()?.nav?.getBoundingClientRect().right ?? 280;
     return [...document.querySelectorAll('flt-semantics')]
@@ -1804,6 +1804,13 @@
           && title.length >= 3
           && title !== 'Voltar';
       }) ?? null;
+  }
+
+  function chatTitleNode() {
+    const heading = [...document.querySelectorAll('h1, h2, h3')].find((node) =>
+      isVisible(node) && isChatHeaderGeometry(node.getBoundingClientRect()),
+    );
+    return heading ?? chatInfoSemanticTitleNode();
   }
 
   async function copyChatInfoTitle(title) {
@@ -1823,7 +1830,7 @@
     }
   }
 
-  function showChatInfoTitleCopied(node) {
+  function showChatTitleCopied(node) {
     const rect = node.getBoundingClientRect();
     const notice = document.createElement('output');
     notice.className = 'zapia-manager-chat-info-copy-feedback';
@@ -1835,28 +1842,28 @@
     later(() => notice.remove(), 1800);
   }
 
-  function isChatInfoTitleEvent(event) {
-    if (!event.isTrusted || !isChatInfoPath(location.pathname)) return null;
-    const node = chatInfoTitleNode();
+  function isChatTitleEvent(event) {
+    if (!event.isTrusted) return null;
+    const node = chatTitleNode();
     return node && pointInRect(node.getBoundingClientRect(), event.clientX, event.clientY)
       ? node
       : null;
   }
 
-  function installChatInfoTitleCopy() {
+  function installChatTitleCopy() {
     window.addEventListener('pointerdown', (event) => {
-      const node = isChatInfoTitleEvent(event);
+      const node = isChatTitleEvent(event);
       if (!node) return;
       event.preventDefault();
       event.stopImmediatePropagation();
       const title = semanticLabel(node);
       void copyChatInfoTitle(title)
-        .then(() => showChatInfoTitleCopied(node))
+        .then(() => showChatTitleCopied(node))
         .catch(() => toast('Could not copy the chat title.', 'error'));
     }, { capture: true, signal: lifetime.signal });
 
     window.addEventListener('click', (event) => {
-      if (!isChatInfoTitleEvent(event)) return;
+      if (!isChatTitleEvent(event)) return;
       event.preventDefault();
       event.stopImmediatePropagation();
     }, { capture: true, signal: lifetime.signal });
@@ -4572,7 +4579,7 @@
     enableFlutterSemantics();
     releaseFlutterTapOverlay();
     installStyles();
-    installChatInfoTitleCopy();
+    installChatTitleCopy();
     if (isChatInfoPath(location.pathname)) return;
 
     installKeyboardShortcuts();
