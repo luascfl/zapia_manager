@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Zapia Manager
 // @namespace    https://github.com/luascfl/userscripts
-// @version      0.5.57
+// @version      0.5.58
 // @description  Enhance Zapia's sidebar with a searchable chat catalogue, filters, selection, native actions and configurable shortcuts.
 // @updateURL    https://raw.githubusercontent.com/luascfl/zapia_manager/main/zapia-manager.user.js
 // @downloadURL  https://raw.githubusercontent.com/luascfl/zapia_manager/main/zapia-manager.user.js
@@ -17,7 +17,7 @@
 (() => {
   'use strict';
 
-  const SCRIPT_VERSION = '0.5.57';
+  const SCRIPT_VERSION = '0.5.58';
 
   const DEFAULT_PREFERENCES = Object.freeze({
     prefixes: ['✔', '🟡'],
@@ -167,6 +167,15 @@
   function browserTabTitle(chatTitle) {
     const title = cleanChatTitle(normalizeSpace(chatTitle)).slice(0, 120);
     return title ? `${title} | Zapia` : 'Zapia';
+  }
+
+  function isChatHeaderGeometry(rect) {
+    return Boolean(rect)
+      && rect.left > 280
+      && rect.top >= 0
+      && rect.bottom <= 70
+      && rect.width > 0
+      && rect.height > 0;
   }
 
   function isChatInfoPath(pathname) {
@@ -875,6 +884,7 @@
     selectRootChatRows,
     cleanChatTitle,
     browserTabTitle,
+    isChatHeaderGeometry,
     isChatInfoPath,
     pointInRect,
     chatMatchesFilter,
@@ -1409,9 +1419,14 @@
   let browserTabTitleScheduled = false;
 
   function currentChatHeaderTitle() {
+    const heading = [...document.querySelectorAll('h1, h2, h3')].find((element) =>
+      isVisible(element) && isChatHeaderGeometry(element.getBoundingClientRect()),
+    );
+    if (heading) return cleanChatTitle(normalizeSpace(heading.textContent));
+
     const header = semanticButtons().find((element) => {
       const rect = element.getBoundingClientRect();
-      return rect.left > 280 && rect.top >= 0 && rect.top < 70
+      return isChatHeaderGeometry(rect)
         && /informações do chat/iu.test(element.getAttribute('aria-description') ?? '');
     });
     return header ? cleanChatTitle(normalizeSpace(header.textContent)) : '';

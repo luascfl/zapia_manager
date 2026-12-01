@@ -507,3 +507,10 @@ Local commit `b3472de` contains this story. `git push` on 2026-09-06 was rejecte
 - Correção: os rótulos atuais e anteriores de navegação são reconhecidos de forma explícita e a detecção de topo aceita a variação de caixa de `Novo chat`. Itens de ação flutuante com título anexado são excluídos. O painel voltou a ocupar a área abaixo de `Ganhe`, com limites válidos.
 - Diagnóstico permanente: `window.__zapiaManager.diagnostics()` devolve apenas contagens, enums, rota sem query, estado da semântica e geometria inteira; `reportDiagnostics()` também registra o mesmo objeto no console. Os métodos são somente leitura e não contêm títulos, IDs, mensagens, URL completa ou dados de sessão.
 - Validação: a aba autenticada nova iniciou o Manager 0.5.57, excluiu as ações flutuantes do catálogo, detectou a navegação semântica, calculou a sidebar de `top: 316`, `height: 480` e deixou o painel visível. Os contratos Node passaram com 73 testes, o smoke autenticado passou e uma recarga limpa confirmou a inicialização automática sem erros atribuíveis ao Manager.
+
+## Sincronização do título da guia, 0.5.58
+
+- Relato: a guia do navegador permanecia `Zapia` com uma conversa aberta.
+- Causa confirmada na aba autenticada: a atualização atual do Flutter expõe o título como um elemento `<h2>` posicionado na faixa superior, sem o botão e sem `aria-description="Informações do chat"` usados pelo seletor anterior. O título ativo estava presente na tela, mas o Manager não o identificava.
+- Correção: a leitura agora procura primeiro headings visíveis na faixa geométrica segura do cabeçalho e conserva o caminho anterior para a semântica antiga. Linhas de conversa, conteúdo e controles fora da faixa superior continuam excluídos.
+- Validação: o contrato novo reproduz as geometrias observadas. `node --check zapia-manager.user.js` e 74 testes Node passaram. A validação autenticada deve confirmar que a guia exibe o título atual após a instalação 0.5.58.

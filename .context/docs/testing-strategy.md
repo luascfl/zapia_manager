@@ -61,6 +61,8 @@ Use a logged-in Zapia account in a browser with a userscript manager:
 7. For rename/delete acceptance, use only a disposable chat created for testing. The script confirms deletion inside Zapia's native dialog; it does not stop for an additional manual confirmation.
 8. During development run `node scripts/reload-userscript.mjs --target TARGET_ID`; confirm one sidebar/style remains and no document navigation or repeated catalogue scan occurs.
 9. After live validation and a version bump, publish the source and trigger the userscript manager's native update through its raw GitHub URL. Confirm the exact installed version in the dashboard, then load a fresh Zapia page without injection and verify its runtime version and layout.
+10. Open an existing chat and verify the browser tab is `Chat title | Zapia`. Reload or switch to another chat and confirm it follows the current native header instead of remaining `Zapia`.
+
 
 On 2026-09-06, a connected authenticated Chrome session verified prefixing `teste` to `✔ teste`, checkbox selection, the native dialog, and final deletion of that user-created test chat. Since 0.2.11 the script itself confirms the native dialog; automated checks avoid that step on real chats by blocking the final `Renomear`/`Excluir` clicks with a spy.
 

@@ -282,6 +282,15 @@ test('browser tab title follows the active chat and falls back outside a chat', 
   assert.equal(manager.browserTabTitle('Chat 2 não lidas'), 'Chat | Zapia');
 });
 
+test('updated Zapia headings are accepted only in the header strip', () => {
+  assert.equal(manager.isChatHeaderGeometry({
+    left: 281, top: 8, right: 871, bottom: 52, width: 590, height: 44,
+  }), true);
+  assert.equal(manager.isChatHeaderGeometry({
+    left: 281, top: 58, right: 1049, bottom: 236, width: 768, height: 178,
+  }), false);
+});
+
 test('chat information route is distinguished from the chat route', () => {
   assert.equal(manager.isChatInfoPath('/chat-info'), true);
   assert.equal(manager.isChatInfoPath('/chat'), false);
