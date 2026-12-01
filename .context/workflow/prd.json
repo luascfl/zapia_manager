@@ -139,6 +139,19 @@
       "priority": "high",
       "passes": true,
       "notes": "0.5.19. Reads the user own chats from GET /api/v1/threads/<id>/messages (limit 100, before=<next_cursor>) with the session query parameters the app itself sends, captured by the existing read-only fetch observer; 401/403 clears the saved session. Titles map to thread ids through the observed thread list, with a unique prefix-stripped fallback for chats renamed here. Live: 3 selected chats copied (title + 89 messages) with progress on the button; the longest chat (17 pages, 1654 raw messages) produced 761 messages = the independent API count of text and media, in chronological order; the clipboard-denied fallback dialog and the activity setting were exercised. 44 Node tests pass."
+    },
+    {
+      "id": "US-011",
+      "title": "Copy a text selection from the current conversation",
+      "description": "As a Zapia user, I can select text in a chat message and copy exactly that selection with Ctrl+C or Cmd+C.",
+      "acceptanceCriteria": [
+        "Text in message semantic groups can be selected with the pointer.",
+        "Ctrl+C and Cmd+C copy exactly the selected text when its range is inside the /chat conversation body.",
+        "The shortcut does not alter clipboard behavior for the sidebar, header, composer, or chat-info."
+      ],
+      "priority": "high",
+      "passes": true,
+      "notes": "Delivered in 0.5.63. Flutter did not reliably propagate copy events from selected message text, so a capture-phase Ctrl+C/Cmd+C handler writes only a validated body selection to the clipboard. Authenticated Chrome: a trusted Ctrl+C copied exactly a selected message excerpt. 75 Node tests passed."
     }
   ]
 }

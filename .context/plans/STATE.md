@@ -531,3 +531,9 @@ Local commit `b3472de` contains this story. `git push` on 2026-09-06 was rejecte
 - Relato: copiar texto selecionado no corpo de uma conversa não funcionava.
 - Correção: grupos semânticos de mensagens permitem seleção de texto. No evento `copy`, o Manager usa apenas a seleção cujo retângulo está no corpo da conversa, entre o cabeçalho e o compositor. O conteúdo selecionado é entregue ao clipboard; seleções na sidebar, no cabeçalho, no compositor e em `/chat-info` seguem o comportamento nativo.
 - Validação: uma seleção real em uma mensagem foi criada na sessão autenticada, e o evento `copy` produziu exatamente o texto selecionado. O atalho físico não atualizou o clipboard pelo CDP, limitação do controlador de navegador; o handler recebeu e tratou corretamente o evento de cópia. `node --check zapia-manager.user.js` e 75 testes Node passaram.
+
+## Atalho Ctrl+C para texto selecionado, 0.5.63
+
+- Causa: o Zapia não propagava de forma confiável o evento `copy` quando a seleção estava dentro da camada Flutter, portanto o handler exclusivo de `copy` não alcançava o clipboard real.
+- Correção: `Ctrl+C` e `Cmd+C` agora são interceptados em captura apenas quando há texto selecionado no corpo de `/chat`; o Manager grava essa seleção diretamente no clipboard. Nenhuma tecla é alterada fora dessa condição, inclusive seleções na sidebar, cabeçalho, compositor e `/chat-info`.
+- Validação: um trecho de mensagem real foi selecionado na aba autenticada. Um `Ctrl+C` físico, com evento `trusted`, gravou exatamente o trecho no clipboard da página.

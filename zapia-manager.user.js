@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Zapia Manager
 // @namespace    https://github.com/luascfl/userscripts
-// @version      0.5.62
+// @version      0.5.63
 // @description  Enhance Zapia's sidebar with a searchable chat catalogue, filters, selection, native actions and configurable shortcuts.
 // @updateURL    https://raw.githubusercontent.com/luascfl/zapia_manager/main/zapia-manager.user.js
 // @downloadURL  https://raw.githubusercontent.com/luascfl/zapia_manager/main/zapia-manager.user.js
@@ -17,7 +17,7 @@
 (() => {
   'use strict';
 
-  const SCRIPT_VERSION = '0.5.62';
+  const SCRIPT_VERSION = '0.5.63';
 
   const DEFAULT_PREFERENCES = Object.freeze({
     prefixes: ['✔', '🟡'],
@@ -2702,22 +2702,41 @@
   }
 
   function installSelectedChatTextCopy() {
-    document.addEventListener('copy', (event) => {
-      if (event.defaultPrevented) return;
+    const selectedChatText = () => {
       const selection = window.getSelection();
-      if (!selection?.rangeCount) return;
+      if (!selection?.rangeCount) return null;
       const composerTop = [...document.querySelectorAll('flt-semantics')]
         .filter((node) => semanticLabel(node).startsWith('Adicionar anexo'))
         .map((node) => node.getBoundingClientRect().top)
         .sort((first, second) => first - second)[0];
       const navRight = getChatViewport()?.nav?.getBoundingClientRect().right ?? 280;
-      const selected = selectedChatTextForCopy({
+      return selectedChatTextForCopy({
         pathname: location.pathname,
         text: selection.toString(),
         rect: selection.getRangeAt(0).getBoundingClientRect(),
         navRight,
         composerTop,
       });
+    };
+
+    document.addEventListener('keydown', (event) => {
+      if (
+        event.defaultPrevented
+        || event.altKey
+        || (!event.ctrlKey && !event.metaKey)
+        || event.key.toLowerCase() !== 'c'
+      ) return;
+      const selected = selectedChatText();
+      if (!selected) return;
+      event.preventDefault();
+      event.stopImmediatePropagation();
+      void copyChatInfoTitle(selected)
+        .catch(() => toast('Could not copy the selected text.', 'error'));
+    }, { capture: true, signal: lifetime.signal });
+
+    document.addEventListener('copy', (event) => {
+      if (event.defaultPrevented) return;
+      const selected = selectedChatText();
       if (!selected || !event.clipboardData) return;
       event.clipboardData.setData('text/plain', selected);
       event.preventDefault();
