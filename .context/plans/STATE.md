@@ -520,3 +520,8 @@ Local commit `b3472de` contains this story. `git push` on 2026-09-06 was rejecte
 - Pedido: clicar no título exibido no cabeçalho da conversa deve copiá-lo.
 - Correção: a cópia passa a usar o heading visível na faixa superior em `/chat` e `/chat-info`; a rota legada sem heading ainda usa a semântica anterior. O evento é interceptado em captura, portanto não aciona uma navegação nativa acidental. A ativação da semântica Flutter é repetida por até 5 segundos durante a montagem, pois o placeholder pode surgir depois do userscript.
 - Validação: na conversa autenticada, o clique físico no título manteve a mesma rota e exibiu `✓ Copied`. A semântica foi recuperada após uma recarga, com 64 nós visíveis. `node --check zapia-manager.user.js` e 74 testes Node passaram.
+
+## Escopo de cópia do título, 0.5.61
+
+- Correção de escopo: o clique para copiar o título vale apenas em `/chat-info`. A conversa normal em `/chat` mantém o comportamento nativo.
+- Validação: o runtime 0.5.61 não exibiu confirmação de cópia no chat normal e exibiu `✓ Copied` no heading de `/chat-info`. `node --check zapia-manager.user.js` e 74 testes Node passaram.

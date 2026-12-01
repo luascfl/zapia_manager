@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Zapia Manager
 // @namespace    https://github.com/luascfl/userscripts
-// @version      0.5.60
+// @version      0.5.61
 // @description  Enhance Zapia's sidebar with a searchable chat catalogue, filters, selection, native actions and configurable shortcuts.
 // @updateURL    https://raw.githubusercontent.com/luascfl/zapia_manager/main/zapia-manager.user.js
 // @downloadURL  https://raw.githubusercontent.com/luascfl/zapia_manager/main/zapia-manager.user.js
@@ -17,7 +17,7 @@
 (() => {
   'use strict';
 
-  const SCRIPT_VERSION = '0.5.60';
+  const SCRIPT_VERSION = '0.5.61';
 
   const DEFAULT_PREFERENCES = Object.freeze({
     prefixes: ['✔', '🟡'],
@@ -1804,7 +1804,8 @@
       }) ?? null;
   }
 
-  function chatTitleNode() {
+  function chatInfoTitleNode() {
+    if (!isChatInfoPath(location.pathname)) return null;
     const heading = [...document.querySelectorAll('h1, h2, h3')].find((node) =>
       isVisible(node) && isChatHeaderGeometry(node.getBoundingClientRect()),
     );
@@ -1828,7 +1829,7 @@
     }
   }
 
-  function showChatTitleCopied(node) {
+  function showChatInfoTitleCopied(node) {
     const rect = node.getBoundingClientRect();
     const notice = document.createElement('output');
     notice.className = 'zapia-manager-chat-info-copy-feedback';
@@ -1840,28 +1841,28 @@
     later(() => notice.remove(), 1800);
   }
 
-  function isChatTitleEvent(event) {
-    if (!event.isTrusted) return null;
-    const node = chatTitleNode();
+  function isChatInfoTitleEvent(event) {
+    if (!event.isTrusted || !isChatInfoPath(location.pathname)) return null;
+    const node = chatInfoTitleNode();
     return node && pointInRect(node.getBoundingClientRect(), event.clientX, event.clientY)
       ? node
       : null;
   }
 
-  function installChatTitleCopy() {
+  function installChatInfoTitleCopy() {
     window.addEventListener('pointerdown', (event) => {
-      const node = isChatTitleEvent(event);
+      const node = isChatInfoTitleEvent(event);
       if (!node) return;
       event.preventDefault();
       event.stopImmediatePropagation();
       const title = semanticLabel(node);
       void copyChatInfoTitle(title)
-        .then(() => showChatTitleCopied(node))
+        .then(() => showChatInfoTitleCopied(node))
         .catch(() => toast('Could not copy the chat title.', 'error'));
     }, { capture: true, signal: lifetime.signal });
 
     window.addEventListener('click', (event) => {
-      if (!isChatTitleEvent(event)) return;
+      if (!isChatInfoTitleEvent(event)) return;
       event.preventDefault();
       event.stopImmediatePropagation();
     }, { capture: true, signal: lifetime.signal });
@@ -4577,7 +4578,7 @@
     enableFlutterSemantics();
     releaseFlutterTapOverlay();
     installStyles();
-    installChatTitleCopy();
+    installChatInfoTitleCopy();
     if (isChatInfoPath(location.pathname)) return;
 
     installKeyboardShortcuts();

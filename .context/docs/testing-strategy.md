@@ -44,7 +44,7 @@ Em cada atualização relevante do Zapia, executar os contratos Node e uma sess�
 | Preferências | Abrir e fechar configurações sem salvar mudanças. |
 | Menus e navegação | Abrir um menu nativo e fechá-lo sem ação; abrir uma conversa somente quando a rota puder ser restaurada. |
 | Radar | Abrir Radar, conferir ocultação do painel e os atalhos `←`, `→` e `Delete` com o clique nativo interceptado para impedir mudança do cartão. |
-| Título da guia | O smoke compara `document.title` ao heading ativo do chat e exige `Título | Zapia`. Um clique físico no heading copia somente o título e mantém a rota. |
+| Título da guia | O smoke compara `document.title` ao heading ativo do chat e exige `Título | Zapia`. Em `/chat-info`, um clique físico no heading copia somente o título e mantém a rota. |
 
 | Ações mutáveis | Renomear e excluir somente uma conversa descartável criada para o teste. Nunca executar em conversas reais. |
 
