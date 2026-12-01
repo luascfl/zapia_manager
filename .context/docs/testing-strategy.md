@@ -16,9 +16,37 @@ Run:
 ```sh
 node --check zapia-manager.user.js
 node --test test/zapia-manager.test.mjs
+node scripts/smoke-zapia.mjs --target CDP_TARGET_ID --version X.Y.Z
 ```
 
 The tests cover prefix replacement and idempotence, invalid label rejection, Flutter navigation-label exclusion, leaf chat-row selection, visible selection queueing, text normalization, guarded native deletion, observer self-mutation isolation, complete API catalogue reconciliation from an empty initial list, validated sidebar-divider geometry when native navigation semantics are unavailable, cache recovery that preserves unrelated local storage, catalogue ordering and precedence, pinned bounds, persisted view options and chat title confirmation for deletion.
+
+## Diagnóstico de regressão de interface
+
+Quando o Zapia alterar a árvore Flutter, abra o console da aba e execute:
+
+```js
+window.__zapiaManager.reportDiagnostics()
+```
+
+O método também retorna o relatório em `window.__zapiaManager.diagnostics()`. Ambos são somente leitura: não abrem conversas, não disparam cliques, não consultam a API e não gravam preferências. O relatório contém versão, rota sem query string, estado do runtime, contagens, presença de semântica Flutter, geometria inteira da sidebar e motivos simbólicos para o painel ficar oculto. Nunca inclui títulos, IDs, mensagens, URL completa, cookies, tokens ou dados de armazenamento.
+
+## Matriz de regressão autenticada
+
+Em cada atualização relevante do Zapia, executar os contratos Node e uma sessão autenticada de leitura:
+
+| Área | Prova não destrutiva |
+| --- | --- |
+| Inicialização | Nova aba em `/chat`, versão exposta, um estilo e um painel montados. |
+| Sidebar | Diagnóstico retorna `semantic-nav` ou fallback válido, limites finitos e painel visível fora de Radar, menus e campos nativos. |
+| Catálogo | Lista completa tem entradas, nenhuma linha de navegação ou “Mais ações para …”, filtros mudam e retornam ao estado inicial. |
+| Pesquisa e seleção | Abrir e limpar a pesquisa; marcar e desmarcar uma caixa sem abrir conversa. |
+| Preferências | Abrir e fechar configurações sem salvar mudanças. |
+| Menus e navegação | Abrir um menu nativo e fechá-lo sem ação; abrir uma conversa somente quando a rota puder ser restaurada. |
+| Radar | Abrir Radar, conferir ocultação do painel e os atalhos `←`, `→` e `Delete` com o clique nativo interceptado para impedir mudança do cartão. |
+| Ações mutáveis | Renomear e excluir somente uma conversa descartável criada para o teste. Nunca executar em conversas reais. |
+
+Um smoke não substitui os contratos unitários. Os contratos fixam regras puras e o smoke verifica os seletores, semântica, layout e ciclo real do Tampermonkey.
 
 ## Manual browser validation
 

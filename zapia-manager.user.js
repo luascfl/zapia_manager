@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Zapia Manager
 // @namespace    https://github.com/luascfl/userscripts
-// @version      0.5.56
+// @version      0.5.57
 // @description  Enhance Zapia's sidebar with a searchable chat catalogue, filters, selection, native actions and configurable shortcuts.
 // @updateURL    https://raw.githubusercontent.com/luascfl/zapia_manager/main/zapia-manager.user.js
 // @downloadURL  https://raw.githubusercontent.com/luascfl/zapia_manager/main/zapia-manager.user.js
@@ -16,6 +16,8 @@
 
 (() => {
   'use strict';
+
+  const SCRIPT_VERSION = '0.5.57';
 
   const DEFAULT_PREFERENCES = Object.freeze({
     prefixes: ['✔', '🟡'],
@@ -43,10 +45,15 @@
 
   const NAVIGATION_ACTION_LABELS = new Set([
     'Novo Chat',
+    'Novo chat',
     'Buscar',
+    'Artefatos',
+    'Rotinas',
     'Agendados',
     'Radar',
+    'Conectar',
     'Conectores',
+    'Ganhe',
     'Compartilhe e ganhe',
     'Indique e ganhe',
     'Fixados',
@@ -56,14 +63,20 @@
 
   const PRIMARY_NAVIGATION_LABELS = new Set([
     'Novo Chat',
+    'Novo chat',
     'Buscar',
+    'Artefatos',
+    'Rotinas',
     'Agendados',
     'Radar',
+    'Conectar',
     'Conectores',
+    'Ganhe',
     'Compartilhe e ganhe',
     'Indique e ganhe',
   ]);
-  const PROMO_NAVIGATION_PATTERN = /^ganhe o zapia pro\b/i;
+  const NEW_CHAT_LABEL_PATTERN = /^novo chat$/iu;
+  const PROMO_NAVIGATION_PATTERN = /^(?:ganhe o zapia pro\b|ganhe$)/iu;
   const RADAR_NAVIGATION_PATTERN = /^Radar(?:\s+\d+(?:\s+não\s+lidas?)?)?$/u;
 
   const EMAIL_PATTERN = /\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b/u;
@@ -71,7 +84,7 @@
   const DELETE_PATTERN = /(?:excluir|apagar|deletar|delete|remove)/i;
   const MENU_RENAME_ACTION = /^(?:renomear|rename)$/i;
   const MENU_DELETE_ACTION = /^(?:excluir|delete)$/i;
-  const HOVER_ACTION_PATTERN = /^(?:mais ações|more actions)$/i;
+  const HOVER_ACTION_PATTERN = /^(?:mais ações(?:\s+para\b.*)?|more actions(?:\s+for\b.*)?)$/iu;
 
   const selectedChatIds = new Set();
   let deletionQueue = [];
@@ -87,6 +100,17 @@
 
   function normalizeSpace(value) {
     return String(value ?? '').replace(/\s+/gu, ' ').trim();
+  }
+
+  function isPrimaryNavigationLabel(label) {
+    const normalized = normalizeSpace(label);
+    return PRIMARY_NAVIGATION_LABELS.has(normalized)
+      || PROMO_NAVIGATION_PATTERN.test(normalized)
+      || RADAR_NAVIGATION_PATTERN.test(normalized);
+  }
+
+  function isNewChatLabel(label) {
+    return NEW_CHAT_LABEL_PATTERN.test(normalizeSpace(label));
   }
 
   // Zapia words the Radar prompt differently across Portuguese locales.
@@ -838,6 +862,9 @@
     radarKeyboardAction,
     isRadarNavigationCandidate,
     isChatBodyPoint,
+    diagnosticRect,
+    isPrimaryNavigationLabel,
+    isNewChatLabel,
     isNavigationActionLabel,
     shouldReleaseFlutterTapOverlay,
     sidebarDividerGeometry,
@@ -1000,6 +1027,105 @@
       && element.getClientRects().length > 0;
   }
 
+  function runtimeStatus() {
+    return {
+      disposed: lifetime.signal.aborted,
+      chats: knownChats.length,
+      scanning: chatScanRunning,
+      acting: chatActionDepth > 0,
+      staleThreads: staleThreadIds.length,
+      threadChainComplete: Boolean(threadListFromPages([...threadPages.values()])),
+      threadChainAttempts: chainAttempts,
+      hasApiSession: Boolean(apiSession),
+      pendingReplies: pendingThreadIds.size,
+      threadPageCount: threadPages.size,
+      timeouts: ownedTimeouts.size,
+      intervals: ownedIntervals.size,
+      frames: ownedFrames.size,
+      observers: ownedObservers.size,
+    };
+  }
+
+  function diagnosticRect(rect) {
+    if (!rect) return null;
+    return {
+      left: Math.round(rect.left),
+      top: Math.round(rect.top),
+      width: Math.round(rect.width),
+      height: Math.round(rect.height),
+    };
+  }
+
+  function runtimeDiagnostics() {
+    const viewport = getChatViewport();
+    const panel = document.querySelector('[data-zapia-manager-panel]');
+    const bounds = viewport
+      ? sidebarPlacement(
+        viewport.navRect,
+        viewport.nav ? sidebarTopOffset : viewport.top - viewport.navRect.top,
+        viewport.bottom,
+        innerWidth,
+        innerHeight,
+      )
+      : null;
+    const focused = document.activeElement;
+    const nativeTextEntry = focused instanceof Element
+      && !focused.closest('[data-zapia-manager-control]')
+      && isEditableTarget(focused)
+      && viewport
+      && focused.getBoundingClientRect().left < viewport.navRect.right;
+    const action = visibleMenuAction(MENU_RENAME_ACTION);
+    const nativeMenuOverlaps = Boolean(
+      bounds
+      && action
+      && rectanglesOverlap(bounds, action.getBoundingClientRect()),
+    );
+    const hideReasons = [
+      !bounds && 'no-valid-bounds',
+      isRadarOverlayOpen() && 'radar-open',
+      nativeTextEntry && 'native-text-entry',
+      nativeMenuOverlaps && 'overlapping-native-menu',
+    ].filter(Boolean);
+
+    return Object.freeze({
+      schemaVersion: 1,
+      version: SCRIPT_VERSION,
+      path: location.pathname,
+      readyState: document.readyState,
+      status: runtimeStatus(),
+      catalogue: {
+        complete: catalogueComplete,
+        selected: selectedChatIds.size,
+      },
+      semantics: {
+        host: Boolean(document.querySelector('flt-semantics-host')),
+        placeholder: Boolean(document.querySelector('flt-semantics-placeholder[aria-label="Enable accessibility"]')),
+        visibleNodes: [...document.querySelectorAll('flt-semantics')].filter(isVisible).length,
+      },
+      sidebar: {
+        source: viewport?.nav ? 'semantic-nav' : viewport ? 'divider-fallback' : 'none',
+        navigation: Boolean(viewport?.nav),
+        navigationAtHome: nativeNavigationAtHome(viewport),
+        navigationRect: diagnosticRect(viewport?.navRect),
+        bounds: diagnosticRect(bounds),
+        topOffset: sidebarTopOffset,
+        panel: Boolean(panel),
+        styles: Boolean(document.querySelector('[data-zapia-manager-style]')),
+        hidden: panel?.classList.contains('is-sidebar-hidden') ?? null,
+        minimized: panel?.classList.contains('is-minimized') ?? null,
+        hideReasons,
+      },
+      radarOpen: isRadarOverlayOpen(),
+      textEntryFocused: hasFocusedTextEntry(),
+    });
+  }
+
+  function reportDiagnostics() {
+    const diagnostics = runtimeDiagnostics();
+    console.info('[Zapia Manager] diagnostic report:', diagnostics);
+    return diagnostics;
+  }
+
   function enableFlutterSemantics() {
     const placeholder = document.querySelector(
       'flt-semantics-placeholder[aria-label="Enable accessibility"]',
@@ -1130,11 +1256,7 @@
         || '',
       );
 
-      if (
-        PRIMARY_NAVIGATION_LABELS.has(label)
-        || PROMO_NAVIGATION_PATTERN.test(label)
-        || RADAR_NAVIGATION_PATTERN.test(label)
-      ) {
+      if (isPrimaryNavigationLabel(label)) {
         return Math.max(
           bottom,
           button.getBoundingClientRect().bottom,
@@ -2756,7 +2878,7 @@
   function nativeNavigationAtHome(viewport = getChatViewport()) {
     if (!viewport?.nav) return false;
     const first = [...viewport.nav.querySelectorAll('flt-semantics[role="button"]')]
-      .find((element) => semanticLabel(element) === 'Novo Chat');
+      .find((element) => isNewChatLabel(semanticLabel(element)));
     return Boolean(first && first.getBoundingClientRect().top >= viewport.navRect.top + HEADER_CLIP_TOP);
   }
 
@@ -4430,6 +4552,7 @@
 
   function boot() {
     if (!location.pathname.startsWith('/chat')) return;
+    console.info('[Zapia Manager] started', { version: SCRIPT_VERSION, path: location.pathname });
 
     enableFlutterSemantics();
     releaseFlutterTapOverlay();
@@ -4461,26 +4584,13 @@
     later(syncLoop, 500);
   }
   window.__zapiaManager = Object.freeze({
-    version: '0.5.56',
+    version: SCRIPT_VERSION,
     snapshot: runtimeSnapshot,
     dispose: disposeRuntime,
     refresh: scanAllChats,
-    status: () => ({
-      disposed: lifetime.signal.aborted,
-      chats: knownChats.length,
-      scanning: chatScanRunning,
-      acting: chatActionDepth > 0,
-      staleThreads: staleThreadIds.length,
-      threadChainComplete: Boolean(threadListFromPages([...threadPages.values()])),
-      threadChainAttempts: chainAttempts,
-      hasApiSession: Boolean(apiSession),
-      pendingReplies: pendingThreadIds.size,
-      threadPageCount: threadPages.size,
-      timeouts: ownedTimeouts.size,
-      intervals: ownedIntervals.size,
-      frames: ownedFrames.size,
-      observers: ownedObservers.size,
-    }),
+    status: runtimeStatus,
+    diagnostics: runtimeDiagnostics,
+    reportDiagnostics,
   });
 
   installThreadListObserver();

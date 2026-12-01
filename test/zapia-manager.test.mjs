@@ -84,6 +84,22 @@ test('the Zapia Pro promo banner is navigation, not a chat row', () => {
   assert.equal(manager.isNavigationActionLabel('Ganhe tempo com o Zapia Pro'), false);
 });
 
+test('current Zapia primary navigation labels reserve the sidebar space regardless of title casing', () => {
+  for (const label of ['Novo Chat', 'Novo chat', 'Artefatos', 'Rotinas', 'Radar', 'Conectar', 'Ganhe']) {
+    assert.equal(manager.isPrimaryNavigationLabel(label), true);
+  }
+  assert.equal(manager.isPrimaryNavigationLabel('Ganhe tempo com o Zapia Pro'), false);
+  assert.equal(manager.isNewChatLabel('Novo Chat'), true);
+  assert.equal(manager.isNewChatLabel('Novo chat'), true);
+  assert.equal(manager.isNewChatLabel('Novo chat sobre um assunto'), false);
+});
+
+test('current Zapia navigation aliases are never catalogued as chats', () => {
+  for (const label of ['Novo chat', 'Artefatos', 'Rotinas', 'Conectar', 'Ganhe']) {
+    assert.equal(manager.isNavigationActionLabel(label), true);
+  }
+});
+
 test('sidebar catalogue fits between native navigation and profile', () => {
   const nav = { left: 0, right: 280, top: 0, bottom: 768, width: 280 };
   assert.deepEqual(manager.sidebarPlacement(nav, 286, 708, 1366, 768), {
@@ -91,6 +107,15 @@ test('sidebar catalogue fits between native navigation and profile', () => {
   });
   assert.equal(manager.sidebarPlacement(nav, null, 708, 1366, 768), null);
   assert.equal(manager.sidebarPlacement(nav, 286, 200, 1366, 768), null);
+});
+
+test('diagnostic geometry is quantized and excludes browser-specific rect fields', () => {
+  assert.deepEqual(manager.diagnosticRect({
+    left: 1.4, top: 2.6, width: 279.5, height: 421.7, right: 280.9, bottom: 424.3,
+  }), {
+    left: 1, top: 3, width: 280, height: 422,
+  });
+  assert.equal(manager.diagnosticRect(null), null);
 });
 
 test('offscreen or closing native drawers never leave a floating catalogue', () => {
@@ -289,7 +314,9 @@ test('only exact native more-actions labels can open a chat menu', () => {
 
 test('Flutter hover action is never treated as a chat title', () => {
   assert.equal(manager.isHoverActionLabel('Mais ações'), true);
+  assert.equal(manager.isHoverActionLabel('Mais ações para qualquer conversa'), true);
   assert.equal(manager.isHoverActionLabel('More actions'), true);
+  assert.equal(manager.isHoverActionLabel('More actions for any conversation'), true);
   assert.equal(manager.isHoverActionLabel('Informações do chat'), false);
 });
 
