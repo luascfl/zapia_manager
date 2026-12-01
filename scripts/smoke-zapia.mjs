@@ -67,12 +67,23 @@ async function inspect() {
       if (!manager) return { ready: false, reason: 'runtime-missing' };
       const diagnostics = manager.diagnostics();
       const hasHoverAction = [...document.querySelectorAll('.zapia-manager-chat-title')]
-        .some((node) => /^(?:Mais ações(?:\s+para\b.*)?|More actions(?:\s+for\b.*)?)$/iu.test(node.textContent));
+        .some((node) => /^(?:Mais ações(?:\\s+para\\b.*)?|More actions(?:\\s+for\\b.*)?)$/iu.test(node.textContent));
+      const heading = [...document.querySelectorAll('h1, h2, h3')].find((node) => {
+        const rect = node.getBoundingClientRect();
+        return rect.left > 280 && rect.top >= 0 && rect.bottom <= 70
+          && rect.width > 0 && rect.height > 0;
+      });
+      const headingTitle = heading?.textContent?.replace(/\\s+/g, ' ').trim()
+        .replace(/\\s*(?:Renomear|Excluir|Fixar|Desafixar|Reportar|Mais ações|Compartilhar|Ouvir|Boa Resposta|Resposta ruim|Editar|Opções|Menu|Share|Delete|Rename|Pin|Unpin|Options|\\.\\.\\.)+$/giu, '')
+        .replace(/\\s+\\d+\\s+não\\s+lidas?$/iu, '')
+        .trim()
+        .slice(0, 120);
       return {
         ready: true,
         version: manager.version,
         diagnostics,
         hasHoverAction,
+        titleSynced: Boolean(headingTitle) && document.title === headingTitle + ' | Zapia',
       };
     })())`,
     returnByValue: true,
@@ -112,6 +123,7 @@ try {
     throw new Error(`Zapia sidebar contract unavailable: ${snapshot.diagnostics.sidebar.source}.`);
   }
   if (snapshot.hasHoverAction) throw new Error('Zapia hover actions were catalogued as chats.');
+  if (!snapshot.titleSynced) throw new Error('Browser tab title does not match the visible active chat heading.');
 
   console.log(JSON.stringify({
     target: target.id,

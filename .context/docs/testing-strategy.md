@@ -44,6 +44,8 @@ Em cada atualização relevante do Zapia, executar os contratos Node e uma sess�
 | Preferências | Abrir e fechar configurações sem salvar mudanças. |
 | Menus e navegação | Abrir um menu nativo e fechá-lo sem ação; abrir uma conversa somente quando a rota puder ser restaurada. |
 | Radar | Abrir Radar, conferir ocultação do painel e os atalhos `←`, `→` e `Delete` com o clique nativo interceptado para impedir mudança do cartão. |
+| Título da guia | O smoke compara `document.title` ao heading ativo do chat e exige `Título | Zapia`. |
+
 | Ações mutáveis | Renomear e excluir somente uma conversa descartável criada para o teste. Nunca executar em conversas reais. |
 
 Um smoke não substitui os contratos unitários. Os contratos fixam regras puras e o smoke verifica os seletores, semântica, layout e ciclo real do Tampermonkey.
