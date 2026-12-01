@@ -305,6 +305,24 @@ test('title hit testing is inclusive only inside the title rectangle', () => {
   assert.equal(manager.pointInRect(rect, 900, 41), false);
 });
 
+test('only selected text inside the conversation body is copied', () => {
+  const body = {
+    left: 320, top: 100, width: 240, height: 40,
+  };
+  assert.equal(manager.selectedChatTextForCopy({
+    pathname: '/chat', text: 'Copy me', rect: body, navRight: 280, composerTop: 700,
+  }), 'Copy me');
+  assert.equal(manager.selectedChatTextForCopy({
+    pathname: '/chat-info', text: 'Copy me', rect: body, navRight: 280, composerTop: 700,
+  }), null);
+  assert.equal(manager.selectedChatTextForCopy({
+    pathname: '/chat', text: 'Copy me', rect: { ...body, top: 710 }, navRight: 280, composerTop: 700,
+  }), null);
+  assert.equal(manager.selectedChatTextForCopy({
+    pathname: '/chat', text: '   ', rect: body, navRight: 280, composerTop: 700,
+  }), null);
+});
+
 test('Radar with an unread counter and the notifications button are navigation, not chats', () => {
   assert.equal(manager.isNavigationActionLabel('Radar 4 não lidas'), true);
   assert.equal(manager.isNavigationActionLabel('Abrir notificações'), true);

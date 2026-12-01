@@ -525,3 +525,9 @@ Local commit `b3472de` contains this story. `git push` on 2026-09-06 was rejecte
 
 - Correção de escopo: o clique para copiar o título vale apenas em `/chat-info`. A conversa normal em `/chat` mantém o comportamento nativo.
 - Validação: o runtime 0.5.61 não exibiu confirmação de cópia no chat normal e exibiu `✓ Copied` no heading de `/chat-info`. `node --check zapia-manager.user.js` e 74 testes Node passaram.
+
+## Cópia de texto selecionado, 0.5.62
+
+- Relato: copiar texto selecionado no corpo de uma conversa não funcionava.
+- Correção: grupos semânticos de mensagens permitem seleção de texto. No evento `copy`, o Manager usa apenas a seleção cujo retângulo está no corpo da conversa, entre o cabeçalho e o compositor. O conteúdo selecionado é entregue ao clipboard; seleções na sidebar, no cabeçalho, no compositor e em `/chat-info` seguem o comportamento nativo.
+- Validação: uma seleção real em uma mensagem foi criada na sessão autenticada, e o evento `copy` produziu exatamente o texto selecionado. O atalho físico não atualizou o clipboard pelo CDP, limitação do controlador de navegador; o handler recebeu e tratou corretamente o evento de cópia. `node --check zapia-manager.user.js` e 75 testes Node passaram.
