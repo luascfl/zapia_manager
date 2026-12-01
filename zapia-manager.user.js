@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Zapia Manager
 // @namespace    https://github.com/luascfl/userscripts
-// @version      0.5.59
+// @version      0.5.60
 // @description  Enhance Zapia's sidebar with a searchable chat catalogue, filters, selection, native actions and configurable shortcuts.
 // @updateURL    https://raw.githubusercontent.com/luascfl/zapia_manager/main/zapia-manager.user.js
 // @downloadURL  https://raw.githubusercontent.com/luascfl/zapia_manager/main/zapia-manager.user.js
@@ -17,7 +17,7 @@
 (() => {
   'use strict';
 
-  const SCRIPT_VERSION = '0.5.59';
+  const SCRIPT_VERSION = '0.5.60';
 
   const DEFAULT_PREFERENCES = Object.freeze({
     prefixes: ['✔', '🟡'],
@@ -1136,20 +1136,18 @@
     return diagnostics;
   }
 
-  function enableFlutterSemantics() {
+  function enableFlutterSemantics(attempt = 0) {
     const placeholder = document.querySelector(
       'flt-semantics-placeholder[aria-label="Enable accessibility"]',
     );
 
-    if (
-      !placeholder
-      || placeholder.dataset.zapiaManagerEnabled === 'true'
-    ) {
-      return false;
-    }
+    if (!placeholder) return false;
 
-    placeholder.dataset.zapiaManagerEnabled = 'true';
     placeholder.click();
+
+    if (attempt < 20) {
+      later(() => enableFlutterSemantics(attempt + 1), 250);
+    }
 
     return true;
   }

@@ -515,8 +515,8 @@ Local commit `b3472de` contains this story. `git push` on 2026-09-06 was rejecte
 - Correção: a leitura agora procura primeiro headings visíveis na faixa geométrica segura do cabeçalho e conserva o caminho anterior para a semântica antiga. Linhas de conversa, conteúdo e controles fora da faixa superior continuam excluídos.
 - Validação: o contrato novo reproduz as geometrias observadas. `node --check zapia-manager.user.js` e 74 testes Node passaram. A versão 0.5.58 instalada na aba autenticada atualizou a guia para o heading visível, e o smoke autenticado validou título, catálogo de 135 chats e sidebar visível.
 
-## Cópia pelo título do chat atual, 0.5.59
+## Cópia pelo título do chat atual, 0.5.60
 
 - Pedido: clicar no título exibido no cabeçalho da conversa deve copiá-lo.
-- Correção: a cópia passa a usar o heading visível na faixa superior em `/chat` e `/chat-info`; a rota legada sem heading ainda usa a semântica anterior. O evento é interceptado em captura, portanto não aciona uma navegação nativa acidental.
-- Validação: na conversa autenticada, o clique físico no título manteve a mesma rota, copiou exatamente `🟡 Resumos de grupos do Whatsapp` e exibiu `✓ Copied`. `node --check zapia-manager.user.js` e 74 testes Node passaram.
+- Correção: a cópia passa a usar o heading visível na faixa superior em `/chat` e `/chat-info`; a rota legada sem heading ainda usa a semântica anterior. O evento é interceptado em captura, portanto não aciona uma navegação nativa acidental. A ativação da semântica Flutter é repetida por até 5 segundos durante a montagem, pois o placeholder pode surgir depois do userscript.
+- Validação: na conversa autenticada, o clique físico no título manteve a mesma rota e exibiu `✓ Copied`. A semântica foi recuperada após uma recarga, com 64 nós visíveis. `node --check zapia-manager.user.js` e 74 testes Node passaram.
