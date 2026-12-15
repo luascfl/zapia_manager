@@ -941,3 +941,202 @@ test('deletion is offered only when the server answers 404 for the chat', () => 
   assert.equal(manager.shouldOfferChatDeletion(500), false);
   assert.equal(manager.shouldOfferChatDeletion(undefined), false);
 });
+
+function parseHexColor(hex) {
+  const clean = hex.trim().replace(/^#/, '');
+  const full = clean.length === 3
+    ? clean.split('').map((ch) => ch + ch).join('')
+    : clean;
+  assert.match(full, /^[0-9a-f]{6}$/i, `Expected 3- or 6-digit hex color, got ${hex}`);
+  return [
+    parseInt(full.slice(0, 2), 16),
+    parseInt(full.slice(2, 4), 16),
+    parseInt(full.slice(4, 6), 16),
+  ];
+}
+
+function relativeLuminance(hex) {
+  const [r, g, b] = parseHexColor(hex).map((channel) => {
+    const srgb = channel / 255;
+    return srgb <= 0.04045 ? srgb / 12.92 : ((srgb + 0.055) / 1.055) ** 2.4;
+  });
+  return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+}
+
+function contrastRatio(fgHex, bgHex) {
+  const l1 = relativeLuminance(fgHex);
+  const l2 = relativeLuminance(bgHex);
+  const lighter = Math.max(l1, l2);
+  const darker = Math.min(l1, l2);
+  return (lighter + 0.05) / (darker + 0.05);
+}
+
+function parseCssRules(css) {
+  const rules = [];
+  const pattern = /([^{}]+)\{([^{}]+)\}/g;
+  let match;
+  while ((match = pattern.exec(css)) !== null) {
+    const selector = match[1].trim().replace(/\s+/g, ' ');
+    const body = match[2].trim();
+    if (!selector.startsWith('@')) {
+      rules.push({ selector, body });
+    }
+  }
+  return rules;
+}
+
+function extractCustomProperties(body) {
+  const tokens = {};
+  for (const match of body.matchAll(/(--zm-[a-z0-9-]+)\s*:\s*([^;]+);/gi)) {
+    tokens[match[1]] = match[2].trim();
+  }
+  return tokens;
+}
+
+test('installStyles scopes WCAG color tokens to root containers and meets AA contrast and focus-visible rules', () => {
+  const appended = [];
+  const mockDoc = {
+    createElement(tag) {
+      return { tagName: tag.toUpperCase(), dataset: {}, textContent: '' };
+    },
+    head: {
+      append(node) {
+        appended.push(node);
+      },
+    },
+  };
+
+  const style = manager.installStyles(mockDoc);
+  assert.equal(appended.length, 1);
+  assert.equal(appended[0], style);
+  assert.equal(style.dataset.zapiaManagerStyle, 'true');
+
+  const css = style.textContent;
+  const rules = parseCssRules(css);
+
+  // Tokens must be scoped to the four Zapia Manager root containers, never :root.
+  assert.equal(
+    rules.some((rule) => rule.selector.includes(':root') && rule.body.includes('--zm-')),
+    false,
+    'Custom properties must not be declared on :root',
+  );
+
+  const rootContainers = [
+    '.zapia-manager-sidebar',
+    '.zapia-manager-row-menu',
+    '.zapia-manager-settings',
+    '.zapia-manager-chat-id',
+  ];
+  const tokenRule = rules.find((rule) => (
+    rule.body.includes('--zm-border-control')
+    && rootContainers.every((container) => rule.selector.includes(container))
+  ));
+  assert.ok(tokenRule, 'Expected --zm-* tokens to be declared on all four Zapia Manager root containers');
+
+  const tokens = extractCustomProperties(tokenRule.body);
+  for (const requiredToken of [
+    '--zm-surface',
+    '--zm-surface-elevated',
+    '--zm-surface-field',
+    '--zm-surface-hover',
+    '--zm-border-control',
+    '--zm-badge-bg',
+    '--zm-badge-fg',
+    '--zm-focus-ring',
+    '--zm-focus-ring-on-accent',
+    '--zm-focus-ring-contrast',
+  ]) {
+    assert.ok(tokens[requiredToken], `Missing required token ${requiredToken}`);
+  }
+
+  // WCAG 2.2 SC 1.4.3 Contrast (Minimum): >= 4.5:1 for normal text.
+  const textPairs = [
+    ['unread badge (--zm-badge-fg on --zm-badge-bg)', tokens['--zm-badge-fg'], tokens['--zm-badge-bg']],
+    ['primary text on --zm-surface', '#f2f3f3', tokens['--zm-surface']],
+    ['primary text on --zm-surface-elevated', '#f2f3f3', tokens['--zm-surface-elevated']],
+    ['primary text on --zm-surface-field', '#f2f3f3', tokens['--zm-surface-field']],
+    ['primary text on --zm-surface-hover', '#f2f3f3', tokens['--zm-surface-hover']],
+    ['secondary copy (#a4abaa) on --zm-surface', '#a4abaa', tokens['--zm-surface']],
+    ['trigger/summary (#b3baba) on --zm-surface', '#b3baba', tokens['--zm-surface']],
+    ['label (#cbd4dc) on --zm-surface', '#cbd4dc', tokens['--zm-surface']],
+    ['unread filter (#2fb59b) on --zm-surface', '#2fb59b', tokens['--zm-surface']],
+    ['danger item (#f28b82) on --zm-surface-elevated', '#f28b82', tokens['--zm-surface-elevated']],
+    ['danger hover (#f28b82) on #4a2222', '#f28b82', '#4a2222'],
+    ['settings feedback (#f0b65a) on --zm-surface', '#f0b65a', tokens['--zm-surface']],
+    ['stale notice (#f0d9a0) on #3a2e12', '#f0d9a0', '#3a2e12'],
+    ['copy feedback (#e9fffa) on #164f42', '#e9fffa', '#164f42'],
+    ['chat ID pill (#fff) on #1f554e', '#fff', '#1f554e'],
+  ];
+  for (const [label, fg, bg] of textPairs) {
+    const ratio = contrastRatio(fg, bg);
+    assert.ok(ratio >= 4.5, `${label} contrast ${ratio.toFixed(2)}:1 is below 4.5:1`);
+  }
+
+  // WCAG 2.2 SC 1.4.11 Non-text Contrast: >= 3:1 for control borders and focus indicators.
+  const surfaces = [
+    ['--zm-surface', tokens['--zm-surface']],
+    ['--zm-surface-elevated', tokens['--zm-surface-elevated']],
+    ['--zm-surface-field', tokens['--zm-surface-field']],
+    ['--zm-surface-hover', tokens['--zm-surface-hover']],
+  ];
+  for (const [surfaceName, surfaceHex] of surfaces) {
+    const borderRatio = contrastRatio(tokens['--zm-border-control'], surfaceHex);
+    assert.ok(
+      borderRatio >= 3,
+      `--zm-border-control on ${surfaceName} contrast ${borderRatio.toFixed(2)}:1 is below 3:1`,
+    );
+    const focusRatio = contrastRatio(tokens['--zm-focus-ring'], surfaceHex);
+    assert.ok(
+      focusRatio >= 3,
+      `--zm-focus-ring on ${surfaceName} contrast ${focusRatio.toFixed(2)}:1 is below 3:1`,
+    );
+  }
+  const pillFocusRatio = contrastRatio(tokens['--zm-focus-ring-on-accent'], '#1f554e');
+  assert.ok(pillFocusRatio >= 3, `Chat ID pill focus ring contrast ${pillFocusRatio.toFixed(2)}:1 is below 3:1`);
+
+  // Required selectors must reference the centralized border and badge tokens.
+  const borderedSelectors = [
+    '.zapia-manager-button',
+    '.zapia-manager-search-input',
+    '.zapia-manager-row-menu',
+    '.zapia-manager-settings',
+    '.zapia-manager-settings input',
+    '.zapia-manager-context-text',
+  ];
+  for (const selector of borderedSelectors) {
+    const rule = rules.find((entry) => entry.selector === selector);
+    assert.ok(rule, `Missing CSS rule for ${selector}`);
+    assert.match(rule.body, /border\s*:\s*1px solid var\(--zm-border-control\)/, `${selector} must use var(--zm-border-control)`);
+  }
+
+  const unreadRule = rules.find((entry) => entry.selector === '.zapia-manager-unread');
+  assert.ok(unreadRule, 'Missing CSS rule for .zapia-manager-unread');
+  assert.match(unreadRule.body, /background\s*:\s*var\(--zm-badge-bg\)/);
+  assert.match(unreadRule.body, /color\s*:\s*var\(--zm-badge-fg\)/);
+
+  // Unified :focus-visible rules must exist and no :focus-visible rule may remove outlines (Failure F78).
+  const unifiedFocusRule = rules.find((entry) => (
+    entry.selector === ':is(.zapia-manager-sidebar, .zapia-manager-row-menu, .zapia-manager-settings) :is(button, input, textarea, summary):focus-visible'
+  ));
+  assert.ok(unifiedFocusRule, 'Missing unified root-scoped :focus-visible rule');
+  assert.match(unifiedFocusRule.body, /outline\s*:\s*2px solid var\(--zm-focus-ring\)/);
+  assert.match(unifiedFocusRule.body, /outline-offset\s*:\s*2px/);
+
+  const pillFocusRule = rules.find((entry) => (
+    entry.selector === ':is(.zapia-manager-chat-id-apply, .zapia-manager-chat-id-dismiss):focus-visible'
+  ));
+  assert.ok(pillFocusRule, 'Missing two-color inset :focus-visible rule for chat ID pill');
+  assert.match(pillFocusRule.body, /outline\s*:\s*2px solid var\(--zm-focus-ring-on-accent\)/);
+  assert.match(pillFocusRule.body, /outline-offset\s*:\s*-2px/);
+  assert.match(pillFocusRule.body, /box-shadow\s*:\s*inset 0 0 0 4px var\(--zm-focus-ring-contrast\)/);
+
+  const focusVisibleRules = rules.filter((entry) => entry.selector.includes(':focus-visible'));
+  assert.ok(focusVisibleRules.length >= 2, 'Expected at least two :focus-visible rules');
+  for (const rule of focusVisibleRules) {
+    assert.doesNotMatch(
+      rule.body,
+      /\boutline\s*:\s*(0(?:px)?|none)\b/i,
+      `Focus rule "${rule.selector}" must not remove the focus outline`,
+    );
+  }
+});
