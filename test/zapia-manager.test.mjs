@@ -70,6 +70,41 @@ test('reserved browser shortcuts are rejected while custom chords are accepted',
   assert.equal(manager.shortcutValidationError(manager.parseShortcut('Alt+C')), null);
 });
 
+test('shortcut inputs pass through Tab, Shift+Tab, Escape, and bare modifiers while capturing chords and invalid keys', () => {
+  assert.equal(manager.shouldPassThroughShortcutKey({ key: 'Tab', code: 'Tab', ctrlKey: false, altKey: false, shiftKey: false, metaKey: false }), true);
+  assert.equal(manager.shouldPassThroughShortcutKey({ key: 'Tab', code: 'Tab', ctrlKey: false, altKey: false, shiftKey: true, metaKey: false }), true);
+  assert.equal(manager.shouldPassThroughShortcutKey({ key: 'Escape', code: 'Escape', ctrlKey: false, altKey: false, shiftKey: false, metaKey: false }), true);
+
+  for (const modifier of [
+    { key: 'Shift', code: 'ShiftLeft', shiftKey: true },
+    { key: 'Control', code: 'ControlLeft', ctrlKey: true },
+    { key: 'Alt', code: 'AltLeft', altKey: true },
+    { key: 'Meta', code: 'MetaLeft', metaKey: true },
+    { key: 'Shift', code: 'ShiftRight', ctrlKey: true, shiftKey: true },
+  ]) {
+    assert.equal(manager.shouldPassThroughShortcutKey(modifier), true);
+  }
+
+  for (const captured of [
+    { key: 'Tab', code: 'Tab', ctrlKey: true, altKey: false, shiftKey: false, metaKey: false },
+    { key: 'Tab', code: 'Tab', ctrlKey: false, altKey: true, shiftKey: false, metaKey: false },
+    { key: 'Tab', code: 'Tab', ctrlKey: false, altKey: false, shiftKey: false, metaKey: true },
+    { key: 'Escape', code: 'Escape', ctrlKey: false, altKey: false, shiftKey: true, metaKey: false },
+    { key: 'Escape', code: 'Escape', ctrlKey: false, altKey: true, shiftKey: false, metaKey: false },
+    { key: 'Escape', code: 'Escape', ctrlKey: true, altKey: false, shiftKey: false, metaKey: false },
+    { key: 'Escape', code: 'Escape', ctrlKey: false, altKey: false, shiftKey: false, metaKey: true },
+    { key: 'c', code: 'KeyC', ctrlKey: false, altKey: true, shiftKey: false, metaKey: false },
+    { key: 'Y', code: 'KeyY', ctrlKey: false, altKey: true, shiftKey: true, metaKey: false },
+    { key: 'F4', code: 'F4', ctrlKey: false, altKey: true, shiftKey: false, metaKey: false },
+    { key: 'a', code: 'KeyA', ctrlKey: false, altKey: false, shiftKey: false, metaKey: false },
+    { key: 'Enter', code: 'Enter', ctrlKey: false, altKey: false, shiftKey: false, metaKey: false },
+  ]) {
+    assert.equal(manager.shouldPassThroughShortcutKey(captured), false);
+  }
+
+  assert.equal(manager.shouldPassThroughShortcutKey(null), false);
+});
+
 test('native menu actions match only their exact label, never link text', () => {
   assert.equal(manager.MENU_RENAME_ACTION.test('Renomear'), true);
   assert.equal(manager.MENU_DELETE_ACTION.test('Excluir'), true);
