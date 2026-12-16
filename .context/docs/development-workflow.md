@@ -7,8 +7,12 @@ The production artifact is `zapia-manager.user.js`, a self-contained userscript.
 ```sh
 node --check zapia-manager.user.js
 node --check scripts/reload-userscript.mjs
+node --check scripts/smoke-zapia.mjs
+node --check test/zapia-manager.test.mjs
 node --test test/zapia-manager.test.mjs
 ```
+
+GitHub Actions (`.github/workflows/ci.yml`) runs these same syntax checks and unit tests on every pull request and push to `main`, along with a check that `@version` matches `SCRIPT_VERSION` in `zapia-manager.user.js`.
 
 ## Replace only the userscript
 
