@@ -210,6 +210,144 @@ test('native menus hide the catalogue only when their rectangles actually overla
   assert.equal(manager.rectanglesOverlap(sidebar, { left: 280, right: 480, top: 300, bottom: 450 }), false);
 });
 
+test('sidebarLayoutState evaluates bounds, overlap, and ordered hideReasons from plain inputs', () => {
+  const navRect = { left: 0, right: 280, top: 0, bottom: 768, width: 280 };
+  const semanticViewport = { nav: {}, navRect, top: 286, bottom: 708 };
+  const base = {
+    viewport: semanticViewport,
+    topOffset: 286,
+    viewportWidth: 1366,
+    viewportHeight: 768,
+    radarOpen: false,
+    nativeTextEntry: false,
+    menuRect: null,
+  };
+  const expectedBounds = {
+    left: 0, top: 286, width: 280, height: 422, right: 280, bottom: 708,
+  };
+
+  assert.deepEqual(manager.sidebarLayoutState(base), {
+    bounds: expectedBounds,
+    nativeMenuOverlaps: false,
+    hideReasons: [],
+    hidden: false,
+  });
+
+  assert.deepEqual(manager.sidebarLayoutState({ ...base, viewport: null }), {
+    bounds: null,
+    nativeMenuOverlaps: false,
+    hideReasons: ['no-valid-bounds'],
+    hidden: true,
+  });
+
+  assert.deepEqual(manager.sidebarLayoutState({
+    ...base,
+    viewport: {
+      ...semanticViewport,
+      navRect: { left: -280, right: 0, top: 0, bottom: 768, width: 280 },
+    },
+    menuRect: { left: 0, right: 200, top: 300, bottom: 400 },
+  }), {
+    bounds: null,
+    nativeMenuOverlaps: false,
+    hideReasons: ['no-valid-bounds'],
+    hidden: true,
+  });
+
+  assert.deepEqual(manager.sidebarLayoutState({ ...base, topOffset: null }), {
+    bounds: null,
+    nativeMenuOverlaps: false,
+    hideReasons: ['no-valid-bounds'],
+    hidden: true,
+  });
+
+  assert.deepEqual(manager.sidebarLayoutState({ ...base, radarOpen: true }), {
+    bounds: expectedBounds,
+    nativeMenuOverlaps: false,
+    hideReasons: ['radar-open'],
+    hidden: true,
+  });
+
+  assert.deepEqual(manager.sidebarLayoutState({ ...base, nativeTextEntry: true }), {
+    bounds: expectedBounds,
+    nativeMenuOverlaps: false,
+    hideReasons: ['native-text-entry'],
+    hidden: true,
+  });
+
+  assert.deepEqual(manager.sidebarLayoutState({
+    ...base,
+    menuRect: { left: 1100, right: 1320, top: 60, bottom: 260 },
+  }), {
+    bounds: expectedBounds,
+    nativeMenuOverlaps: false,
+    hideReasons: [],
+    hidden: false,
+  });
+
+  assert.deepEqual(manager.sidebarLayoutState({
+    ...base,
+    menuRect: { left: 280, right: 480, top: 300, bottom: 450 },
+  }), {
+    bounds: expectedBounds,
+    nativeMenuOverlaps: false,
+    hideReasons: [],
+    hidden: false,
+  });
+
+  assert.deepEqual(manager.sidebarLayoutState({
+    ...base,
+    menuRect: { left: 180, right: 380, top: 300, bottom: 450 },
+  }), {
+    bounds: expectedBounds,
+    nativeMenuOverlaps: true,
+    hideReasons: ['overlapping-native-menu'],
+    hidden: true,
+  });
+
+  assert.deepEqual(manager.sidebarLayoutState({
+    ...base,
+    radarOpen: true,
+    nativeTextEntry: true,
+    menuRect: { left: 180, right: 380, top: 300, bottom: 450 },
+  }), {
+    bounds: expectedBounds,
+    nativeMenuOverlaps: true,
+    hideReasons: ['radar-open', 'native-text-entry', 'overlapping-native-menu'],
+    hidden: true,
+  });
+
+  assert.deepEqual(manager.sidebarLayoutState({
+    ...base,
+    viewport: null,
+    radarOpen: true,
+    nativeTextEntry: true,
+    menuRect: { left: 180, right: 380, top: 300, bottom: 450 },
+  }), {
+    bounds: null,
+    nativeMenuOverlaps: false,
+    hideReasons: ['no-valid-bounds', 'radar-open', 'native-text-entry'],
+    hidden: true,
+  });
+
+  const fallbackViewport = {
+    nav: null,
+    navRect: { left: 0, right: 280, top: 10, bottom: 768, width: 280 },
+    top: 296,
+    bottom: 708,
+  };
+  assert.deepEqual(manager.sidebarLayoutState({
+    ...base,
+    viewport: fallbackViewport,
+    topOffset: null,
+  }), {
+    bounds: { left: 0, top: 296, width: 280, height: 412, right: 280, bottom: 708 },
+    nativeMenuOverlaps: false,
+    hideReasons: [],
+    hidden: false,
+  });
+});
+
 const prefixes = ['✔', '🟡'];
 
 test('filters match [number] ids and the two configured emojis, tolerating ✔️ and a missing space', () => {

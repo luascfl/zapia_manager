@@ -858,6 +858,43 @@
       && first.top < second.bottom && first.bottom > second.top;
   }
 
+  function sidebarLayoutState({
+    viewport,
+    topOffset = null,
+    viewportWidth,
+    viewportHeight,
+    radarOpen = false,
+    nativeTextEntry = false,
+    menuRect = null,
+  }) {
+    const bounds = viewport
+      ? sidebarPlacement(
+        viewport.navRect,
+        viewport.nav ? topOffset : viewport.top - viewport.navRect.top,
+        viewport.bottom,
+        viewportWidth,
+        viewportHeight,
+      )
+      : null;
+    const nativeMenuOverlaps = Boolean(
+      bounds
+      && menuRect
+      && rectanglesOverlap(bounds, menuRect),
+    );
+    const hideReasons = [
+      !bounds && 'no-valid-bounds',
+      radarOpen && 'radar-open',
+      nativeTextEntry && 'native-text-entry',
+      nativeMenuOverlaps && 'overlapping-native-menu',
+    ].filter(Boolean);
+    return {
+      bounds,
+      nativeMenuOverlaps,
+      hideReasons,
+      hidden: hideReasons.length > 0,
+    };
+  }
+
   function existingThreadUrl(currentUrl, threadId) {
     const url = new URL('/chat', new URL(currentUrl).origin);
     url.searchParams.set('pulsusNumber', threadId);
@@ -885,6 +922,7 @@
     shouldReleaseFlutterTapOverlay,
     sidebarDividerGeometry,
     sidebarPlacement,
+    sidebarLayoutState,
     safeProfileTop,
     pointInChatViewport,
     rectanglesOverlap,
@@ -1074,36 +1112,36 @@
     };
   }
 
-  function runtimeDiagnostics() {
-    const viewport = getChatViewport();
-    const panel = document.querySelector('[data-zapia-manager-panel]');
-    const bounds = viewport
-      ? sidebarPlacement(
-        viewport.navRect,
-        viewport.nav ? sidebarTopOffset : viewport.top - viewport.navRect.top,
-        viewport.bottom,
-        innerWidth,
-        innerHeight,
-      )
-      : null;
+  function readSidebarLayoutState(viewport) {
     const focused = document.activeElement;
-    const nativeTextEntry = focused instanceof Element
+    const nativeTextEntry = Boolean(
+      focused instanceof Element
       && !focused.closest('[data-zapia-manager-control]')
       && isEditableTarget(focused)
       && viewport
-      && focused.getBoundingClientRect().left < viewport.navRect.right;
-    const action = visibleMenuAction(MENU_RENAME_ACTION);
-    const nativeMenuOverlaps = Boolean(
-      bounds
-      && action
-      && rectanglesOverlap(bounds, action.getBoundingClientRect()),
+      && focused.getBoundingClientRect().left < viewport.navRect.right,
     );
-    const hideReasons = [
-      !bounds && 'no-valid-bounds',
-      isRadarOverlayOpen() && 'radar-open',
-      nativeTextEntry && 'native-text-entry',
-      nativeMenuOverlaps && 'overlapping-native-menu',
-    ].filter(Boolean);
+    const radarOpen = isRadarOverlayOpen();
+    const action = visibleMenuAction(MENU_RENAME_ACTION);
+    return {
+      ...sidebarLayoutState({
+        viewport,
+        topOffset: sidebarTopOffset,
+        viewportWidth: innerWidth,
+        viewportHeight: innerHeight,
+        radarOpen,
+        nativeTextEntry,
+        menuRect: action ? action.getBoundingClientRect() : null,
+      }),
+      radarOpen,
+      nativeTextEntry,
+    };
+  }
+
+  function runtimeDiagnostics() {
+    const viewport = getChatViewport();
+    const panel = document.querySelector('[data-zapia-manager-panel]');
+    const layout = readSidebarLayoutState(viewport);
 
     return Object.freeze({
       schemaVersion: 1,
@@ -1125,15 +1163,15 @@
         navigation: Boolean(viewport?.nav),
         navigationAtHome: nativeNavigationAtHome(viewport),
         navigationRect: diagnosticRect(viewport?.navRect),
-        bounds: diagnosticRect(bounds),
+        bounds: diagnosticRect(layout.bounds),
         topOffset: sidebarTopOffset,
         panel: Boolean(panel),
         styles: Boolean(document.querySelector('[data-zapia-manager-style]')),
         hidden: panel?.classList.contains('is-sidebar-hidden') ?? null,
         minimized: panel?.classList.contains('is-minimized') ?? null,
-        hideReasons,
+        hideReasons: layout.hideReasons,
       },
-      radarOpen: isRadarOverlayOpen(),
+      radarOpen: layout.radarOpen,
       textEntryFocused: hasFocusedTextEntry(),
     });
   }
@@ -3756,33 +3794,17 @@
       activeCatalogueUrl = location.href;
       if (!chatActionDepth) activeCatalogueId = null;
     }
-    const bounds = viewport
-      ? sidebarPlacement(
-        viewport.navRect,
-        viewport.nav ? sidebarTopOffset : viewport.top - viewport.navRect.top,
-        viewport.bottom,
-        innerWidth,
-        innerHeight,
-      )
-      : null;
-    const focused = document.activeElement;
-    const nativeEntry = focused instanceof Element
-      && !focused.closest('[data-zapia-manager-control]')
-      && isEditableTarget(focused)
-      && viewport
-      && focused.getBoundingClientRect().left < viewport.navRect.right;
-    const action = visibleMenuAction(MENU_RENAME_ACTION);
-    const menuOverlaps = Boolean(bounds && action && rectanglesOverlap(bounds, action.getBoundingClientRect()));
-    panel.classList.toggle('is-sidebar-hidden', !bounds || isRadarOverlayOpen() || nativeEntry || menuOverlaps);
-    if (bounds) {
+    const layout = readSidebarLayoutState(viewport);
+    panel.classList.toggle('is-sidebar-hidden', layout.hidden);
+    if (layout.bounds) {
       for (const [name, value] of Object.entries({
-        left: `${bounds.left}px`, top: `${bounds.top}px`,
-        width: `${bounds.width}px`, height: `${bounds.height}px`,
+        left: `${layout.bounds.left}px`, top: `${layout.bounds.top}px`,
+        width: `${layout.bounds.width}px`, height: `${layout.bounds.height}px`,
       })) {
         if (panel.style[name] !== value) panel.style[name] = value;
       }
     }
-    if (viewport?.nav && !preferences.panel.minimized && !nativeNavigationAtHome(viewport) && !nativeEntry && !isRadarOverlayOpen()
+    if (viewport?.nav && !preferences.panel.minimized && !nativeNavigationAtHome(viewport) && !layout.nativeTextEntry && !layout.radarOpen
       && !sidebarHomePending && !chatScanRunning && !chatActionDepth) {
       void scrollSidebarToTop().catch((error) => toast(error.message, 'error')).finally(() => {
         sidebarHomePending = false;
