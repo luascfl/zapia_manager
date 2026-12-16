@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
 import { createRequire } from 'node:module';
 import test from 'node:test';
+import vm from 'node:vm';
 
 const require = createRequire(import.meta.url);
 const manager = require('../zapia-manager.user.js');
@@ -940,4 +942,558 @@ test('deletion is offered only when the server answers 404 for the chat', () => 
   assert.equal(manager.shouldOfferChatDeletion(null), false);
   assert.equal(manager.shouldOfferChatDeletion(500), false);
   assert.equal(manager.shouldOfferChatDeletion(undefined), false);
+});
+
+function bootUserscriptHarness(chats, { listScroll = 0, fetchImpl = null } = {}) {
+  const source = fs.readFileSync(new URL('../zapia-manager.user.js', import.meta.url), 'utf8');
+  const metrics = {
+    createdElements: 0,
+    removedElements: 0,
+    listenersAttached: 0,
+    replaceChildrenCalls: 0,
+    nfdCalls: 0,
+    focusCalls: 0,
+    setSelectionRangeCalls: 0,
+  };
+  const resetMetrics = () => {
+    for (const key of Object.keys(metrics)) metrics[key] = 0;
+  };
+
+  class MockClassList {
+    constructor() { this._set = new Set(); }
+    _sync(str) { this._set = new Set(String(str || '').split(/\s+/).filter(Boolean)); }
+    add(...names) { for (const n of names) if (n) this._set.add(n); }
+    remove(...names) { for (const n of names) this._set.delete(n); }
+    toggle(name, force) {
+      if (force === undefined) {
+        if (this._set.has(name)) { this._set.delete(name); return false; }
+        this._set.add(name); return true;
+      }
+      if (force) { this._set.add(name); return true; }
+      this._set.delete(name); return false;
+    }
+    contains(name) { return this._set.has(name); }
+    toString() { return [...this._set].join(' '); }
+  }
+
+  class MockNode {
+    constructor(nodeType) {
+      this.nodeType = nodeType;
+      this.parentNode = null;
+      this.childNodes = [];
+    }
+    get parentElement() {
+      return this.parentNode && this.parentNode.nodeType === 1 ? this.parentNode : null;
+    }
+    get isConnected() {
+      let cur = this;
+      while (cur) {
+        if (cur === doc.documentElement || cur === doc.body || cur === doc.head) return true;
+        cur = cur.parentNode;
+      }
+      return false;
+    }
+    get firstChild() { return this.childNodes[0] ?? null; }
+    get nextSibling() {
+      if (!this.parentNode) return null;
+      const idx = this.parentNode.childNodes.indexOf(this);
+      return idx >= 0 ? (this.parentNode.childNodes[idx + 1] ?? null) : null;
+    }
+    remove() {
+      if (!this.parentNode) return;
+      const idx = this.parentNode.childNodes.indexOf(this);
+      if (idx >= 0) {
+        this.parentNode.childNodes.splice(idx, 1);
+        this.parentNode = null;
+        if (this.nodeType === 1) metrics.removedElements += 1;
+      }
+    }
+  }
+
+  class MockText extends MockNode {
+    constructor(text) { super(3); this.nodeValue = String(text); }
+    get textContent() { return this.nodeValue; }
+    set textContent(v) { this.nodeValue = String(v); }
+  }
+
+  function matchesSimple(el, sel) {
+    sel = sel.trim();
+    if (!sel) return false;
+    if (sel.includes(':not(')) {
+      const [base, ...nots] = sel.split(':not(');
+      if (base && !matchesSimple(el, base)) return false;
+      for (const n of nots) {
+        if (matchesSimple(el, n.replace(/\)$/, ''))) return false;
+      }
+      return true;
+    }
+    const tokens = sel.match(/([a-zA-Z0-9_-]+|\.[a-zA-Z0-9_-]+|\[[^\]]+\])/g) ?? [];
+    if (!tokens.length) return false;
+    for (const tok of tokens) {
+      if (tok.startsWith('.')) {
+        if (!el.classList.contains(tok.slice(1))) return false;
+      } else if (tok.startsWith('[')) {
+        const m = tok.match(/^\[([^=\]]+)(?:=["']?([^"'\]]+)["']?)?\]$/);
+        if (!m) return false;
+        const [, attr, val] = m;
+        const actual = el.getAttribute(attr);
+        if (actual === null) return false;
+        if (val !== undefined && actual !== val) return false;
+      } else if (el.tagName !== tok.toUpperCase()) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  function matchesSelector(el, selector) {
+    return selector.split(',').some((part) => {
+      const parts = part.trim().split(/\s+/);
+      if (parts.length === 1) return matchesSimple(el, parts[0]);
+      if (!matchesSimple(el, parts[parts.length - 1])) return false;
+      let cur = el.parentElement;
+      for (let i = parts.length - 2; i >= 0; i -= 1) {
+        while (cur && !matchesSimple(cur, parts[i])) cur = cur.parentElement;
+        if (!cur) return false;
+        cur = cur.parentElement;
+      }
+      return true;
+    });
+  }
+
+  class MockElement extends MockNode {
+    constructor(tagName) {
+      super(1);
+      this.tagName = String(tagName).toUpperCase();
+      this.attributes = new Map();
+      this.dataset = {};
+      this.style = {};
+      this.classList = new MockClassList();
+      this._listeners = new Map();
+      this._textContent = '';
+      this.value = '';
+      this.checked = false;
+      this.disabled = false;
+      this.type = '';
+      this.title = '';
+      this.open = false;
+      this.scrollTop = 0;
+      this.selectionStart = 0;
+      this.selectionEnd = 0;
+    }
+    get className() { return this.classList.toString(); }
+    set className(v) { this.classList._sync(v); }
+    get children() { return this.childNodes.filter((n) => n.nodeType === 1); }
+    get textContent() {
+      if (!this.childNodes.length) return this._textContent;
+      return this.childNodes.map((n) => n.textContent).join('');
+    }
+    set textContent(v) {
+      for (const c of this.childNodes) {
+        c.parentNode = null;
+        if (c.nodeType === 1) metrics.removedElements += 1;
+      }
+      this.childNodes = [];
+      this._textContent = String(v ?? '');
+    }
+    setAttribute(name, value) {
+      this.attributes.set(name, String(value));
+      if (name === 'class') this.className = value;
+      if (name === 'title') this.title = String(value);
+      if (name.startsWith('data-')) {
+        const camel = name.slice(5).replace(/-([a-z])/g, (_, c) => c.toUpperCase());
+        this.dataset[camel] = String(value);
+      }
+    }
+    getAttribute(name) {
+      if (name === 'type' && this.type) return this.type;
+      if (name.startsWith('data-')) {
+        const camel = name.slice(5).replace(/-([a-z])/g, (_, c) => c.toUpperCase());
+        if (camel in this.dataset) return this.dataset[camel];
+      }
+      return this.attributes.has(name) ? this.attributes.get(name) : null;
+    }
+    removeAttribute(name) {
+      this.attributes.delete(name);
+      if (name === 'title') this.title = '';
+    }
+    append(...nodes) {
+      for (const node of nodes) {
+        const child = typeof node === 'string' ? new MockText(node) : node;
+        if (child.parentNode) child.remove();
+        child.parentNode = this;
+        this.childNodes.push(child);
+      }
+    }
+    insertBefore(node, ref) {
+      if (node.parentNode) {
+        const oldIdx = node.parentNode.childNodes.indexOf(node);
+        if (oldIdx >= 0) node.parentNode.childNodes.splice(oldIdx, 1);
+      }
+      node.parentNode = this;
+      if (!ref) {
+        this.childNodes.push(node);
+        return node;
+      }
+      const idx = this.childNodes.indexOf(ref);
+      if (idx < 0) this.childNodes.push(node);
+      else this.childNodes.splice(idx, 0, node);
+      return node;
+    }
+    replaceChildren(...nodes) {
+      metrics.replaceChildrenCalls += 1;
+      for (const c of this.childNodes) {
+        c.parentNode = null;
+        if (c.nodeType === 1) metrics.removedElements += 1;
+      }
+      this.childNodes = [];
+      this.append(...nodes);
+    }
+    addEventListener(type, fn, opts) {
+      metrics.listenersAttached += 1;
+      if (!this._listeners.has(type)) this._listeners.set(type, []);
+      this._listeners.get(type).push({ fn, capture: Boolean(typeof opts === 'boolean' ? opts : opts?.capture) });
+    }
+    dispatchEvent(event) {
+      event.target = event.target ?? this;
+      event.preventDefault = event.preventDefault ?? (() => { event.defaultPrevented = true; });
+      event.stopPropagation = event.stopPropagation ?? (() => { event._stopped = true; });
+      event.stopImmediatePropagation = event.stopImmediatePropagation ?? (() => { event._stopped = true; event._immediateStopped = true; });
+      const path = [];
+      let cur = this;
+      while (cur) { path.push(cur); cur = cur.parentNode; }
+      for (let i = path.length - 1; i >= 0 && !event._stopped; i -= 1) {
+        for (const item of path[i]._listeners?.get(event.type) ?? []) {
+          if (item.capture) item.fn.call(path[i], event);
+          if (event._immediateStopped) break;
+        }
+      }
+      for (let i = 0; i < path.length && !event._stopped; i += 1) {
+        for (const item of path[i]._listeners?.get(event.type) ?? []) {
+          if (!item.capture) item.fn.call(path[i], event);
+          if (event._immediateStopped) break;
+        }
+        if (event.bubbles === false) break;
+      }
+      return !event.defaultPrevented;
+    }
+    focus() {
+      metrics.focusCalls += 1;
+      doc.activeElement = this;
+    }
+    setSelectionRange(start, end) {
+      metrics.setSelectionRangeCalls += 1;
+      this.selectionStart = start;
+      this.selectionEnd = end;
+    }
+    contains(other) {
+      let cur = other;
+      while (cur) {
+        if (cur === this) return true;
+        cur = cur.parentNode;
+      }
+      return false;
+    }
+    matches(selector) { return matchesSelector(this, selector); }
+    closest(selector) {
+      let cur = this;
+      while (cur && cur.nodeType === 1) {
+        if (matchesSelector(cur, selector)) return cur;
+        cur = cur.parentNode;
+      }
+      return null;
+    }
+    querySelector(selector) { return this.querySelectorAll(selector)[0] ?? null; }
+    querySelectorAll(selector) {
+      const results = [];
+      const walk = (node) => {
+        for (const child of node.childNodes) {
+          if (child.nodeType === 1) {
+            if (matchesSelector(child, selector)) results.push(child);
+            walk(child);
+          }
+        }
+      };
+      walk(this);
+      return results;
+    }
+    getBoundingClientRect() { return { left: 0, top: 0, right: 280, bottom: 768, width: 280, height: 768 }; }
+    getClientRects() { return [this.getBoundingClientRect()]; }
+  }
+
+  const doc = {
+    documentElement: new MockElement('html'),
+    head: new MockElement('head'),
+    body: new MockElement('body'),
+    activeElement: null,
+    title: 'Zapia',
+    createElement(tag) { metrics.createdElements += 1; return new MockElement(tag); },
+    createTextNode(text) { return new MockText(text); },
+    querySelector(sel) { return this.documentElement.querySelector(sel); },
+    querySelectorAll(sel) { return this.documentElement.querySelectorAll(sel); },
+    addEventListener() {},
+  };
+  doc.documentElement.append(doc.head, doc.body);
+
+  const storageMap = new Map();
+  const sessionMap = new Map([
+    ['zapia_manager_dev_snapshot', JSON.stringify({
+      chats,
+      filters: [],
+      selection: [],
+      sidebarTopOffset: 200,
+      activeCatalogueId: null,
+      activeCatalogueUrl: 'https://app.zapia.com/chat',
+      listScroll,
+      complete: true,
+    })],
+  ]);
+  const makeStorage = (map) => ({
+    getItem: (k) => (map.has(k) ? map.get(k) : null),
+    setItem: (k, v) => { map.set(k, String(v)); },
+    removeItem: (k) => { map.delete(k); },
+  });
+
+  const sandbox = {
+    window: null,
+    document: doc,
+    Element: MockElement,
+    HTMLElement: MockElement,
+    Node: MockNode,
+    location: new URL('https://app.zapia.com/chat'),
+    localStorage: makeStorage(storageMap),
+    sessionStorage: makeStorage(sessionMap),
+    innerWidth: 1366,
+    innerHeight: 768,
+    performance,
+    structuredClone,
+    URL,
+    AbortController,
+    DOMException,
+    MutationObserver: class { observe() {} disconnect() {} },
+    WheelEvent: class { constructor(t, o) { this.type = t; Object.assign(this, o); } },
+    PopStateEvent: class { constructor(t, o) { this.type = t; Object.assign(this, o); } },
+    setTimeout: () => 1,
+    clearTimeout: () => {},
+    setInterval: () => 1,
+    clearInterval: () => {},
+    requestAnimationFrame: () => 1,
+    cancelAnimationFrame: () => {},
+    queueMicrotask,
+    getComputedStyle: () => ({ display: 'block', visibility: 'visible' }),
+    fetch: fetchImpl ?? (async () => ({ ok: true, status: 200, json: async () => ({}), clone() { return this; } })),
+    indexedDB: { open: () => ({}) },
+    console: { info() {}, warn() {}, error() {}, log() {} },
+    navigator: { clipboard: { writeText: async () => {} } },
+    history: { pushState() {} },
+    addEventListener() {},
+    removeEventListener() {},
+    dispatchEvent() {},
+  };
+  sandbox.window = sandbox;
+  sandbox.globalThis = sandbox;
+
+  const ctx = vm.createContext(sandbox);
+  vm.runInContext(`
+    const __origNormalize = String.prototype.normalize;
+    String.prototype.normalize = function(form) {
+      if (form === 'NFD') __onNfd();
+      return __origNormalize.call(this, form);
+    };
+  `, Object.assign(ctx, { __onNfd: () => { metrics.nfdCalls += 1; } }));
+
+  vm.runInContext(source, ctx);
+  return { doc, sandbox, metrics, resetMetrics };
+}
+
+test('persistent panel shell reconciles keyed rows without replaceChildren or per-row listeners', async () => {
+  const chats = Array.from({ length: 500 }, (_, i) => ({
+    id: `chat-${i}`,
+    threadId: `thread-${i}`,
+    title: `${i % 5 === 0 ? '✔ ' : i % 7 === 0 ? '🟡 ' : ''}Relatório Clínico #${i}`,
+    pinned: i < 3,
+  }));
+  const env = bootUserscriptHarness(chats, { listScroll: 140 });
+  try {
+    const panel = env.doc.querySelector('[data-zapia-manager-panel]');
+    const list = panel.querySelector('.zapia-manager-chat-list');
+    assert.equal(list.scrollTop, 140);
+    const initialRows = panel.querySelectorAll('.zapia-manager-chat-option');
+    assert.equal(initialRows.length, 500);
+    const firstRow = initialRows[0];
+    const thirdRow = initialRows[2];
+
+    // Checkbox click creates 0 elements, destroys 0 elements, attaches 0 listeners, calls replaceChildren 0 times
+    env.resetMetrics();
+    const firstCheckbox = firstRow.querySelector('input[type="checkbox"]');
+    firstCheckbox.checked = true;
+    firstCheckbox.dispatchEvent({ type: 'click', bubbles: true });
+    assert.equal(env.metrics.replaceChildrenCalls, 0);
+    assert.equal(env.metrics.createdElements, 0);
+    assert.equal(env.metrics.removedElements, 0);
+    assert.equal(env.metrics.listenersAttached, 0);
+    assert.equal(env.metrics.nfdCalls, 0);
+    assert.equal(panel.querySelector('.zapia-manager-panel-heading-copy span').textContent, '1 selected');
+    assert.ok(panel.querySelector('.zapia-manager-panel-actions'));
+    assert.equal(panel.querySelectorAll('.zapia-manager-chat-option')[0], firstRow);
+
+    // Shift+click on third row title extends selection via delegated list click
+    env.resetMetrics();
+    const thirdTitle = thirdRow.querySelector('.zapia-manager-chat-title');
+    thirdTitle.dispatchEvent({ type: 'click', bubbles: true, shiftKey: true });
+    assert.equal(env.metrics.replaceChildrenCalls, 0);
+    assert.equal(env.metrics.createdElements, 0);
+    assert.equal(env.metrics.listenersAttached, 0);
+    assert.equal(panel.querySelector('.zapia-manager-panel-heading-copy span').textContent, '3 selected');
+    assert.equal(initialRows[1].querySelector('input[type="checkbox"]').checked, true);
+    assert.equal(thirdRow.querySelector('input[type="checkbox"]').checked, true);
+
+    // Row menu opens via delegated click on .zapia-manager-chat-menu
+    const menuBtn = firstRow.querySelector('.zapia-manager-chat-menu');
+    menuBtn.dispatchEvent({ type: 'click', bubbles: true });
+    const rowMenu = env.doc.querySelector('.zapia-manager-row-menu');
+    assert.ok(rowMenu);
+    assert.equal(rowMenu.dataset.chatId, 'chat-0');
+    rowMenu.remove();
+
+    // Open search, type in the middle of query: input stays mounted, focus/caret never reset, NFD runs <= 1 time
+    panel.querySelector('.zapia-manager-search').dispatchEvent({ type: 'click', bubbles: true });
+    const searchInput = panel.querySelector('.zapia-manager-search-input');
+    assert.ok(searchInput);
+    assert.equal(env.doc.activeElement, searchInput);
+
+    env.resetMetrics();
+    searchInput.value = 'clinico #1';
+    searchInput.selectionStart = 5;
+    searchInput.selectionEnd = 5;
+    searchInput.dispatchEvent({ type: 'input', bubbles: true });
+    await Promise.resolve(); // flush microtasks to verify no focus-restoration microtask ran
+
+    assert.equal(panel.querySelector('.zapia-manager-search-input'), searchInput);
+    assert.equal(env.metrics.replaceChildrenCalls, 0);
+    assert.equal(env.metrics.createdElements, 0);
+    assert.equal(env.metrics.listenersAttached, 0);
+    assert.ok(env.metrics.nfdCalls <= 1, `expected <= 1 NFD normalization, got ${env.metrics.nfdCalls}`);
+    assert.equal(env.metrics.focusCalls, 0);
+    assert.equal(env.metrics.setSelectionRangeCalls, 0);
+    assert.equal(searchInput.selectionStart, 5);
+
+    // Narrow search further: matching rows keep their exact DOM nodes
+    const row12 = panel.querySelector('[data-chat-id="chat-12"]');
+    assert.ok(row12);
+    env.resetMetrics();
+    searchInput.value = 'clinico #12';
+    searchInput.dispatchEvent({ type: 'input', bubbles: true });
+    assert.equal(panel.querySelector('[data-chat-id="chat-12"]'), row12);
+    assert.equal(env.metrics.replaceChildrenCalls, 0);
+    assert.equal(env.metrics.createdElements, 0);
+    assert.equal(env.metrics.listenersAttached, 0);
+    assert.equal(env.metrics.nfdCalls, 1);
+
+    // Escape clears search without replaceChildren
+    env.resetMetrics();
+    searchInput.dispatchEvent({ type: 'keydown', key: 'Escape', bubbles: true });
+    assert.equal(env.metrics.replaceChildrenCalls, 0);
+    assert.equal(panel.querySelector('.zapia-manager-search-input'), null);
+    assert.equal(panel.querySelectorAll('.zapia-manager-chat-option').length, 500);
+
+    // Filter toggle and view option toggle do not call replaceChildren and preserve matching row nodes
+    const row5 = panel.querySelector('[data-chat-id="chat-5"]');
+    assert.ok(row5);
+    env.resetMetrics();
+    const prefix0Chip = panel.querySelectorAll('.zapia-manager-filter')[2];
+    prefix0Chip.dispatchEvent({ type: 'click', bubbles: true });
+    assert.equal(env.metrics.replaceChildrenCalls, 0);
+    assert.equal(env.metrics.listenersAttached, 0);
+    assert.equal(panel.querySelector('[data-chat-id="chat-5"]'), row5);
+
+    // Minimize and expand preserves panel shell and scroll position without replaceChildren
+    list.scrollTop = 220;
+    env.resetMetrics();
+    const minimizeBtn = panel.querySelector('.zapia-manager-minimize-trigger');
+    minimizeBtn.dispatchEvent({ type: 'click', bubbles: true });
+    assert.equal(env.metrics.replaceChildrenCalls, 0);
+    assert.equal(panel.classList.contains('is-minimized'), true);
+    assert.equal(panel.querySelector('.zapia-manager-chat-list'), null);
+
+    minimizeBtn.dispatchEvent({ type: 'click', bubbles: true });
+    assert.equal(env.metrics.replaceChildrenCalls, 0);
+    assert.equal(panel.classList.contains('is-minimized'), false);
+    assert.equal(panel.querySelector('.zapia-manager-chat-list'), list);
+    assert.equal(list.scrollTop, 220);
+  } finally {
+    env.sandbox.__zapiaManager.dispose();
+  }
+});
+
+test('copySelectedChatsContext updates only the copy button label without rebuilding chat rows', async () => {
+  const chats = Array.from({ length: 20 }, (_, i) => ({
+    id: `chat-${i}`,
+    threadId: `thread-${i}`,
+    title: `Chat ${i}`,
+    pinned: false,
+  }));
+  const progressLabels = [];
+  let capturedPanel = null;
+  let capturedMetrics = null;
+  const env = bootUserscriptHarness(chats, {
+    fetchImpl: async (url) => {
+      const urlStr = String(url);
+      if (urlStr.includes('/messages')) {
+        if (capturedPanel) {
+          progressLabels.push({
+            label: capturedPanel.querySelector('.zapia-manager-copy-context')?.textContent,
+            created: capturedMetrics.createdElements,
+            removed: capturedMetrics.removedElements,
+            replaceChildren: capturedMetrics.replaceChildrenCalls,
+          });
+        }
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({ messages: [{ role: 'user', content: 'hi' }], has_more: false }),
+          clone() { return this; },
+        };
+      }
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({ threads: [], threads_pinned: [], has_more: false }),
+        clone() { return this; },
+      };
+    },
+  });
+  try {
+    capturedPanel = env.doc.querySelector('[data-zapia-manager-panel]');
+    capturedMetrics = env.metrics;
+    // Capture an API session through the patched window.fetch wrapper
+    await env.sandbox.fetch('https://app.zapia.com/api/v1/threads?contact_number=1&device_id=2&user_email=a@b.c&auth_token=tok');
+
+    // Select first 3 chats
+    for (let i = 0; i < 3; i += 1) {
+      const cb = capturedPanel.querySelectorAll('.zapia-manager-chat-option input[type="checkbox"]')[i];
+      cb.checked = true;
+      cb.dispatchEvent({ type: 'click', bubbles: true });
+    }
+
+    const rowBefore = capturedPanel.querySelectorAll('.zapia-manager-chat-option')[0];
+    env.resetMetrics();
+    const copyBtn = capturedPanel.querySelector('.zapia-manager-copy-context');
+    copyBtn.dispatchEvent({ type: 'click', bubbles: true });
+    // Let async copy loop settle
+    await new Promise((resolve) => setTimeout(resolve, 25));
+
+    assert.equal(progressLabels.length, 3);
+    assert.deepEqual(progressLabels.map((p) => p.label), ['Copying 1/3…', 'Copying 2/3…', 'Copying 3/3…']);
+    for (const p of progressLabels) {
+      assert.equal(p.created, 0);
+      assert.equal(p.removed, 0);
+      assert.equal(p.replaceChildren, 0);
+    }
+    assert.equal(copyBtn.textContent, 'Copy context');
+    assert.equal(copyBtn.disabled, false);
+    assert.equal(capturedPanel.querySelectorAll('.zapia-manager-chat-option')[0], rowBefore);
+  } finally {
+    env.sandbox.__zapiaManager.dispose();
+  }
 });
