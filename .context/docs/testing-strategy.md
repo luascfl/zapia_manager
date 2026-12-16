@@ -11,11 +11,24 @@ status: curated
 
 ## Automated contracts
 
-Run:
+Enable the tracked pre-commit hook once per clone to run all offline syntax and contract checks automatically on `git commit`:
+
+```sh
+git config core.hooksPath .githooks
+```
+
+Run offline verification (executed by `.githooks/pre-commit`):
 
 ```sh
 node --check zapia-manager.user.js
+node --check scripts/reload-userscript.mjs
+node --check scripts/smoke-zapia.mjs
 node --test test/zapia-manager.test.mjs
+```
+
+For live authenticated browser validation against an open CDP tab:
+
+```sh
 node scripts/smoke-zapia.mjs --target CDP_TARGET_ID --version X.Y.Z
 ```
 
