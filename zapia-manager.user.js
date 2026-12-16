@@ -938,6 +938,7 @@
     shortcutFromEvent,
     shortcutValidationError,
     loadPreferences,
+    button,
     MENU_RENAME_ACTION,
     MENU_DELETE_ACTION,
   };
@@ -2175,15 +2176,25 @@
     }
   }
 
-  function button(label, title, handler) {
+  function button(label, title, handler, options = {}) {
+    const visibleLabel = String(label ?? '');
+    if (!visibleLabel.trim()) {
+      throw new Error('Button requires a non-blank visible label.');
+    }
+
     const element = document.createElement('button');
 
     element.type = 'button';
     element.className = 'zapia-manager-button';
     element.dataset.zapiaManagerControl = 'true';
-    element.textContent = label;
+    element.textContent = visibleLabel;
     element.title = title;
     element.setAttribute('aria-label', title);
+
+    if (typeof options?.pressed === 'boolean') {
+      element.setAttribute('aria-pressed', String(options.pressed));
+      element.classList.toggle('is-active', options.pressed);
+    }
 
     element.addEventListener('click', async (event) => {
       event.preventDefault();
@@ -3385,7 +3396,7 @@
       panel.className = 'zapia-manager-sidebar';
       panel.dataset.zapiaManagerPanel = 'true';
       panel.dataset.zapiaManagerControl = 'true';
-      panel.setAttribute('aria-label', 'Chats');
+      panel.setAttribute('aria-labelledby', 'zapia-manager-panel-title');
       protectManagedSurface(panel);
       document.body.append(panel);
     }
@@ -3420,7 +3431,8 @@
     heading.className = 'zapia-manager-panel-heading';
     const headingCopy = document.createElement('div');
     headingCopy.className = 'zapia-manager-panel-heading-copy';
-    const title = document.createElement('strong');
+    const title = document.createElement('h2');
+    title.id = 'zapia-manager-panel-title';
     title.textContent = 'Chats';
     const summary = document.createElement('span');
     summary.setAttribute('role', 'status');
@@ -3479,13 +3491,12 @@
       filters.append(input);
     } else {
       const unprefixed = button(
-        '\u00a0',
+        'Plain',
         'Show only chats without a prefix while keeping pinned chats',
         () => setViewOption('onlyUnprefixed', !preferences.view.onlyUnprefixed),
+        { pressed: preferences.view.onlyUnprefixed },
       );
       unprefixed.classList.add('zapia-manager-filter', 'zapia-manager-unprefixed-filter');
-      unprefixed.classList.toggle('is-active', preferences.view.onlyUnprefixed);
-      unprefixed.setAttribute('aria-pressed', String(preferences.view.onlyUnprefixed));
       filters.append(unprefixed);
       for (const [key, label, hint] of [
         ['numbered', '[nº]', 'Show chats with a numeric [id]'],
@@ -3493,11 +3504,9 @@
         ['prefix-1', preferences.prefixes[1], 'Show chats with the second emoji'],
         ['unread', '●', 'Show only chats with unread messages'],
       ]) {
-        const chip = button(label, hint, () => toggleFilter(key));
+        const chip = button(label, hint, () => toggleFilter(key), { pressed: activeFilters.has(key) });
         chip.classList.add('zapia-manager-filter');
         if (key === 'unread') chip.classList.add('zapia-manager-unread-filter');
-        chip.classList.toggle('is-active', activeFilters.has(key));
-        chip.setAttribute('aria-pressed', String(activeFilters.has(key)));
         filters.append(chip);
       }
     }
@@ -3540,16 +3549,17 @@
     }
     panel.append(advanced);
 
-    const list = document.createElement('div');
+    const list = document.createElement('ul');
     list.className = 'zapia-manager-chat-list';
+    list.setAttribute('role', 'list');
     if (!chats.length) {
-      const empty = document.createElement('span');
+      const empty = document.createElement('li');
       empty.className = 'zapia-manager-empty';
       empty.textContent = chatScanRunning ? 'Loading chats…' : 'No chats found.';
       list.append(empty);
     }
     for (const chat of chats) {
-      const option = document.createElement('div');
+      const option = document.createElement('li');
       option.className = 'zapia-manager-chat-option';
       option.classList.toggle('is-current', chat.id === activeCatalogueId);
       option.dataset.chatId = chat.id;
@@ -3612,8 +3622,13 @@
       if (chat.unread > 0) {
         const badge = document.createElement('span');
         badge.className = 'zapia-manager-unread';
-        badge.textContent = chat.unread > 99 ? '99+' : String(chat.unread);
-        badge.setAttribute('aria-label', `${chat.unread} unread message${chat.unread === 1 ? '' : 's'}`);
+        const visibleCount = document.createElement('span');
+        visibleCount.setAttribute('aria-hidden', 'true');
+        visibleCount.textContent = chat.unread > 99 ? '99+' : String(chat.unread);
+        const srCount = document.createElement('span');
+        srCount.className = 'zapia-manager-sr-only';
+        srCount.textContent = `${chat.unread} unread message${chat.unread === 1 ? '' : 's'}`;
+        badge.append(visibleCount, srCount);
         option.append(badge);
       }
       option.append(menu);
@@ -3890,10 +3905,10 @@
       .zapia-manager-sidebar.is-minimized .zapia-manager-panel-heading-actions,
       .zapia-manager-sidebar.is-minimized .zapia-manager-minimize-trigger { pointer-events: auto !important; }
       .zapia-manager-panel-heading-copy { display: flex; align-items: baseline; gap: 6px; min-width: 0; }
-      .zapia-manager-panel-heading-copy strong { font-size: 13px; font-weight: 600; color: #f2f3f3; }
+      .zapia-manager-panel-heading-copy h2 { margin: 0; font-size: 13px; font-weight: 600; color: #f2f3f3; line-height: inherit; }
       .zapia-manager-panel-heading-copy span { font-size: 11px; color: #a4abaa; }
       .zapia-manager-panel-heading { flex: 0 0 auto; display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 2px 22px 14px 12px; min-block-size: 32px; }
-      .zapia-manager-filters { flex: 0 0 auto; display: flex; gap: 6px; padding: 0 12px 8px; border-bottom: 1px solid #292b2b; }
+      .zapia-manager-filters { flex: 0 0 auto; display: flex; flex-wrap: wrap; align-items: center; gap: 6px; padding: 0 12px 8px; border-bottom: 1px solid #292b2b; }
       .zapia-manager-button { border: 1px solid #373b3b; border-radius: 6px; background: transparent; color: inherit; cursor: pointer; font: inherit; min-block-size: 28px; padding: 4px 7px; pointer-events: auto !important; }
       .zapia-manager-button:hover:not(:disabled) { background: #2a2e2e; }
       .zapia-manager-button:focus-visible { outline: 2px solid #32bfa6; outline-offset: 2px; }
@@ -3901,11 +3916,12 @@
       .zapia-manager-settings-trigger, .zapia-manager-minimize-trigger { border: 0; font-size: 13px; color: #b3baba; padding: 0; min-block-size: 22px; line-height: 1; }
       .zapia-manager-minimize-trigger { display: inline-flex; align-items: center; justify-content: center; inline-size: 24px; block-size: 24px; }
       .zapia-manager-settings-trigger { padding: 2px 4px; }
-      .zapia-manager-filter { min-inline-size: 32px; font-size: 12px; min-block-size: 26px; }
-      .zapia-manager-filter.is-active { background: #24443d; border-color: #34a38d; }
+      .zapia-manager-filter { display: inline-flex; align-items: center; justify-content: center; gap: 4px; min-inline-size: 32px; font-size: 12px; min-block-size: 26px; }
+      .zapia-manager-filter.is-active { background: #24443d; border-color: #34a38d; font-weight: 700; box-shadow: inset 0 -2px 0 0 #5eead4; }
+      .zapia-manager-filter.is-active::before { content: '\\2713'; font-size: 11px; line-height: 1; }
       .zapia-manager-search { margin-inline-start: auto; min-block-size: 26px; min-inline-size: 28px; }
       .zapia-manager-search.is-clear { margin-inline-start: 0; }
-      .zapia-manager-search-input { box-sizing: border-box; flex: 1 1 auto; min-inline-size: 0; border: 1px solid #454d4b; border-radius: 6px; background: #242828; color: inherit; font: inherit; padding: 4px 7px; }
+      .zapia-manager-search-input { box-sizing: border-box; flex: 1 1 0; min-inline-size: 0; border: 1px solid #454d4b; border-radius: 6px; background: #242828; color: inherit; font: inherit; padding: 4px 7px; }
       .zapia-manager-search-input:focus-visible { outline: 2px solid #32bfa6; outline-offset: 1px; }
       .zapia-manager-refresh { min-block-size: 26px; min-inline-size: 28px; }
       .zapia-manager-view-options { flex: 0 0 auto; padding: 0 12px 4px; border-bottom: 1px solid #292b2b; font-size: 11px; color: #cbd4dc; }
@@ -3913,13 +3929,16 @@
       .zapia-manager-view-options label { display: flex; align-items: center; gap: 7px; padding: 3px 0; line-height: 1.3; }
       .zapia-manager-view-options label:has(input:disabled) { opacity: .5; }
       .zapia-manager-view-options input { flex: 0 0 auto; inline-size: 14px; block-size: 14px; margin: 0; accent-color: #32bfa6; }
-      .zapia-manager-chat-list { flex: 1 1 auto; min-block-size: 0; overflow: auto; overscroll-behavior: contain; padding: 4px 6px 8px; scrollbar-width: thin; scrollbar-color: #4e5553 transparent; }
-      .zapia-manager-chat-option { display: flex; align-items: center; gap: 7px; padding: 2px 6px; min-inline-size: 0; border-radius: 7px; user-select: text; }
+      .zapia-manager-chat-list { flex: 1 1 auto; min-block-size: 0; overflow: auto; overscroll-behavior: contain; margin: 0; padding: 4px 6px 8px; list-style: none; scrollbar-width: thin; scrollbar-color: #4e5553 transparent; }
+      .zapia-manager-chat-option { display: flex; align-items: center; gap: 7px; margin: 0; padding: 2px 6px; min-inline-size: 0; border-radius: 7px; user-select: text; }
       .zapia-manager-chat-option:hover, .zapia-manager-chat-option.is-current { background: #2a2e2e; }
+      .zapia-manager-chat-option.is-current { box-shadow: inset 3px 0 0 0 #32bfa6; }
+      .zapia-manager-chat-option.is-current .zapia-manager-chat-title { font-weight: 700; }
       .zapia-manager-chat-option input { flex: 0 0 auto; inline-size: 14px; block-size: 14px; margin: 0; accent-color: #32bfa6; }
       .zapia-manager-chat-title { flex: 1 1 auto; min-inline-size: 0; text-align: left; border: 0; padding: 8px 0; overflow-wrap: anywhere; user-select: text; font-size: 12px; line-height: 1.4; }
       .zapia-manager-chat-title:hover:not(:disabled) { background: transparent; }
       .zapia-manager-unread { flex: 0 0 auto; min-inline-size: 18px; padding: 0 6px; border-radius: 9px; background: #1f8f7a; color: #e9fffa; font-size: 11px; font-weight: 700; line-height: 18px; text-align: center; box-sizing: border-box; }
+      .zapia-manager-sr-only { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip: rect(0, 0, 0, 0); clip-path: inset(50%); white-space: nowrap; border: 0; }
       .zapia-manager-unread-filter { color: #2fb59b; }
       .zapia-manager-pending { flex: 0 0 auto; inline-size: 18px; text-align: center; font-size: 15px; line-height: 18px; color: #8fa3b3; animation: zapia-manager-spin 1.4s linear infinite; }
       @keyframes zapia-manager-spin { to { transform: rotate(360deg); } }
