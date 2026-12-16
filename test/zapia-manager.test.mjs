@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import test from 'node:test';
+import vm from 'node:vm';
 
 const require = createRequire(import.meta.url);
 const manager = require('../zapia-manager.user.js');
@@ -940,4 +942,566 @@ test('deletion is offered only when the server answers 404 for the chat', () => 
   assert.equal(manager.shouldOfferChatDeletion(null), false);
   assert.equal(manager.shouldOfferChatDeletion(500), false);
   assert.equal(manager.shouldOfferChatDeletion(undefined), false);
+});
+
+test('selectRootChatRows scales linearly via parent pointers without calling contains()', () => {
+  let containsCalls = 0;
+  const root = { parentElement: null, parentNode: null, contains() { containsCalls += 1; return false; } };
+  const rows = [];
+  const nested = [];
+
+  for (let i = 0; i < 300; i += 1) {
+    const row = {
+      id: `row-${i}`,
+      parentElement: root,
+      parentNode: root,
+      contains() { containsCalls += 1; return false; },
+    };
+    const child = {
+      id: `child-${i}`,
+      parentElement: row,
+      parentNode: row,
+      contains() { containsCalls += 1; return false; },
+    };
+    const grandchild = {
+      id: `grandchild-${i}`,
+      parentElement: child,
+      parentNode: child,
+      contains() { containsCalls += 1; return false; },
+    };
+    rows.push(row);
+    nested.push(row, child, grandchild);
+  }
+
+  const selected = manager.selectRootChatRows(nested);
+  assert.equal(selected.length, 300);
+  assert.deepEqual(selected, rows);
+  assert.equal(containsCalls, 0);
+});
+
+test('hasExternalMutation ignores managed control mutations and accepts external mutations', () => {
+  const managed = node(true);
+  const external = node(false);
+
+  assert.equal(manager.hasExternalMutation([{ type: 'attributes', target: managed }]), false);
+  assert.equal(manager.hasExternalMutation([{ type: 'characterData', target: managed }]), false);
+  assert.equal(
+    manager.hasExternalMutation([{ type: 'childList', target: external, addedNodes: [managed], removedNodes: [] }]),
+    false,
+  );
+  assert.equal(manager.hasExternalMutation([{ type: 'attributes', target: external }]), true);
+  assert.equal(manager.hasExternalMutation([{ type: 'characterData', target: external }]), true);
+  assert.equal(
+    manager.hasExternalMutation([{ type: 'childList', target: external, addedNodes: [external], removedNodes: [] }]),
+    true,
+  );
+});
+
+function createRuntimeHarness() {
+  let now = 1000;
+  let nextTimerId = 1;
+  const timeouts = new Map();
+  const intervals = new Map();
+  const observers = [];
+  const docListeners = new Map();
+  const winListeners = new Map();
+  const metrics = {
+    rectCalls: 0,
+    styleCalls: 0,
+    containsCalls: 0,
+    forcedLayouts: 0,
+    dirty: false,
+    titleSets: 0,
+  };
+
+  const markRead = () => {
+    if (metrics.dirty) {
+      metrics.forcedLayouts += 1;
+      metrics.dirty = false;
+    }
+  };
+  const markWrite = () => {
+    metrics.dirty = true;
+  };
+
+  class MockClassList {
+    constructor(el) {
+      this._el = el;
+      this._set = new Set();
+    }
+    add(...names) {
+      markWrite();
+      for (const n of names) this._set.add(n);
+    }
+    remove(...names) {
+      markWrite();
+      for (const n of names) this._set.delete(n);
+    }
+    toggle(name, force) {
+      markWrite();
+      const next = force !== undefined ? Boolean(force) : !this._set.has(name);
+      if (next) this._set.add(name);
+      else this._set.delete(name);
+      return next;
+    }
+    contains(name) {
+      return this._set.has(name);
+    }
+  }
+
+  class MockElement {
+    constructor(tagName, { attrs = {}, text = '', rect = null } = {}) {
+      this.nodeType = 1;
+      this.tagName = tagName.toUpperCase();
+      this._attrs = new Map(Object.entries(attrs));
+      this._text = text;
+      this._rect = rect ?? { left: 0, top: 0, right: 0, bottom: 0, width: 0, height: 0 };
+      this.children = [];
+      this.parentElement = null;
+      this.parentNode = null;
+      this.dataset = {};
+      this.classList = new MockClassList(this);
+      this.scrollTop = 0;
+      this.disabled = false;
+      this.style = new Proxy({}, {
+        get: (target, prop) => target[prop] ?? '',
+        set: (target, prop, value) => {
+          markWrite();
+          target[prop] = value;
+          return true;
+        },
+      });
+    }
+    get textContent() { return this._text; }
+    set textContent(v) { this._text = String(v); }
+    get className() { return [...this.classList._set].join(' '); }
+    set className(v) {
+      markWrite();
+      this.classList._set = new Set(String(v).split(/\s+/).filter(Boolean));
+    }
+    append(...nodes) {
+      markWrite();
+      for (const n of nodes) {
+        if (n && typeof n === 'object') {
+          n.parentElement = this;
+          n.parentNode = this;
+          this.children.push(n);
+        }
+      }
+    }
+    replaceChildren(...nodes) {
+      markWrite();
+      this.children = [];
+      this.append(...nodes);
+    }
+    remove() {
+      markWrite();
+      if (this.parentElement) {
+        this.parentElement.children = this.parentElement.children.filter((c) => c !== this);
+        this.parentElement = null;
+        this.parentNode = null;
+      }
+    }
+    getAttribute(name) { return this._attrs.has(name) ? this._attrs.get(name) : null; }
+    setAttribute(name, value) { this._attrs.set(name, String(value)); }
+    removeAttribute(name) { this._attrs.delete(name); }
+    hasAttribute(name) { return this._attrs.has(name); }
+    addEventListener() {}
+    removeEventListener() {}
+    contains(other) {
+      metrics.containsCalls += 1;
+      let cur = other;
+      while (cur) {
+        if (cur === this) return true;
+        cur = cur.parentElement;
+      }
+      return false;
+    }
+    matches(selector) {
+      return selector.split(',').some((part) => {
+        const s = part.trim();
+        if (s === 'flt-semantics') return this.tagName === 'FLT-SEMANTICS';
+        if (s === 'flt-semantics[role="button"]') {
+          return this.tagName === 'FLT-SEMANTICS' && this.getAttribute('role') === 'button';
+        }
+        if (s === 'flt-semantics[aria-label="Menu de navegação"]') {
+          return this.tagName === 'FLT-SEMANTICS' && this.getAttribute('aria-label') === 'Menu de navegação';
+        }
+        if (s === 'flt-semantics[role="button"][aria-expanded]') {
+          return this.tagName === 'FLT-SEMANTICS' && this.getAttribute('role') === 'button' && this.hasAttribute('aria-expanded');
+        }
+        if (s === 'flt-semantics-host') return this.tagName === 'FLT-SEMANTICS-HOST';
+        if (s === '[data-zapia-manager-control]') return Boolean(this.dataset.zapiaManagerControl);
+        if (s === '[data-zapia-manager-panel]') return Boolean(this.dataset.zapiaManagerPanel);
+        if (s === '[data-zapia-manager-style]') return Boolean(this.dataset.zapiaManagerStyle);
+        if (s === '.zapia-manager-chat-list') return this.classList.contains('zapia-manager-chat-list');
+        if (s === '.zapia-manager-chat-id-apply') return this.classList.contains('zapia-manager-chat-id-apply');
+        if (s === 'h1' || s === 'h2' || s === 'h3') return this.tagName === s.toUpperCase();
+        return false;
+      });
+    }
+    closest(selector) {
+      let cur = this;
+      while (cur) {
+        if (cur.matches(selector)) return cur;
+        cur = cur.parentElement;
+      }
+      return null;
+    }
+    querySelectorAll(selector) {
+      const result = [];
+      const walk = (el) => {
+        for (const child of el.children) {
+          if (child instanceof MockElement) {
+            if (selector === 'flt-semantics-host > flt-semantics > flt-semantics[flt-tappable]') {
+              if (
+                child.tagName === 'FLT-SEMANTICS'
+                && child.hasAttribute('flt-tappable')
+                && child.parentElement?.tagName === 'FLT-SEMANTICS'
+                && child.parentElement?.parentElement?.tagName === 'FLT-SEMANTICS-HOST'
+              ) {
+                result.push(child);
+              }
+            } else if (selector === '[data-zapia-manager-panel] .zapia-manager-chat-list') {
+              if (child.classList.contains('zapia-manager-chat-list') && child.closest('[data-zapia-manager-panel]')) {
+                result.push(child);
+              }
+            } else if (child.matches(selector)) {
+              result.push(child);
+            }
+            walk(child);
+          }
+        }
+      };
+      walk(this);
+      return result;
+    }
+    querySelector(selector) {
+      return this.querySelectorAll(selector)[0] ?? null;
+    }
+    getBoundingClientRect() {
+      metrics.rectCalls += 1;
+      markRead();
+      return this._rect;
+    }
+    getClientRects() {
+      markRead();
+      return this._rect.width > 0 && this._rect.height > 0 ? [this._rect] : [];
+    }
+  }
+
+  const body = new MockElement('body');
+  const host = new MockElement('flt-semantics-host');
+  const rootSem = new MockElement('flt-semantics');
+  const tapOverlay = new MockElement('flt-semantics', {
+    attrs: { 'flt-tappable': 'true' },
+    rect: { left: 0, top: 0, right: 1280, bottom: 900, width: 1280, height: 900 },
+  });
+  const nav = new MockElement('flt-semantics', {
+    attrs: { role: 'navigation', 'aria-label': 'Menu de navegação' },
+    rect: { left: 0, top: 0, right: 280, bottom: 900, width: 280, height: 900 },
+  });
+  const newChatBtn = new MockElement('flt-semantics', {
+    attrs: { role: 'button' },
+    text: 'Novo Chat',
+    rect: { left: 12, top: 64, right: 260, bottom: 96, width: 248, height: 32 },
+  });
+  const profileBtn = new MockElement('flt-semantics', {
+    attrs: { role: 'button' },
+    text: 'user@example.com',
+    rect: { left: 16, top: 840, right: 260, bottom: 880, width: 244, height: 40 },
+  });
+  const chatGroup = new MockElement('flt-semantics', {
+    attrs: { role: 'group' },
+    rect: { left: 0, top: 100, right: 280, bottom: 820, width: 280, height: 720 },
+  });
+  for (let i = 0; i < 10; i += 1) {
+    chatGroup.append(new MockElement('flt-semantics', {
+      attrs: { role: 'button' },
+      text: `Conversa ${i + 1}`,
+      rect: { left: 8, top: 120 + i * 40, right: 270, bottom: 156 + i * 40, width: 262, height: 36 },
+    }));
+  }
+  nav.append(newChatBtn, chatGroup, profileBtn);
+
+  const headerBtn = new MockElement('flt-semantics', {
+    attrs: { role: 'button', 'aria-description': 'Informações do chat' },
+    text: 'Projeto Alpha',
+    rect: { left: 320, top: 12, right: 600, bottom: 48, width: 280, height: 36 },
+  });
+  const attachBtn = new MockElement('flt-semantics', {
+    attrs: { role: 'button', 'aria-label': 'Adicionar anexo' },
+    text: 'Adicionar anexo',
+    rect: { left: 320, top: 820, right: 360, bottom: 860, width: 40, height: 40 },
+  });
+  const msgNode = new MockElement('flt-semantics', {
+    attrs: { 'aria-label': 'Mensagem de Zapia: Atualizei para [42]' },
+    rect: { left: 320, top: 120, right: 900, bottom: 160, width: 580, height: 40 },
+  });
+  rootSem.append(tapOverlay, nav, headerBtn, attachBtn, msgNode);
+  host.append(rootSem);
+  body.append(host);
+
+  let hidden = false;
+  let docTitle = 'Zapia';
+  const document = {
+    body,
+    head: new MockElement('head'),
+    documentElement: body,
+    activeElement: body,
+    get hidden() { return hidden; },
+    get title() { return docTitle; },
+    set title(v) {
+      metrics.titleSets += 1;
+      docTitle = String(v);
+    },
+    createElement: (tag) => new MockElement(tag),
+    createTextNode: (text) => ({ nodeType: 3, textContent: String(text) }),
+    querySelector: (s) => body.querySelector(s),
+    querySelectorAll: (s) => body.querySelectorAll(s),
+    addEventListener(type, fn, opts) {
+      if (!docListeners.has(type)) docListeners.set(type, new Set());
+      docListeners.get(type).add(fn);
+      opts?.signal?.addEventListener('abort', () => docListeners.get(type)?.delete(fn), { once: true });
+    },
+    dispatchEvent(event) {
+      for (const fn of [...(docListeners.get(event.type) ?? [])]) fn(event);
+    },
+  };
+
+  class MockMutationObserver {
+    constructor(cb) {
+      this.cb = cb;
+      this.disconnected = false;
+      this.target = null;
+      this.options = null;
+      observers.push(this);
+    }
+    observe(target, options) {
+      this.target = target;
+      this.options = options;
+    }
+    disconnect() {
+      this.disconnected = true;
+    }
+  }
+
+  const storage = () => {
+    const map = new Map();
+    return {
+      getItem: (k) => (map.has(k) ? map.get(k) : null),
+      setItem: (k, v) => map.set(k, String(v)),
+      removeItem: (k) => map.delete(k),
+    };
+  };
+
+  const windowObj = {
+    document,
+    location: new URL('https://app.zapia.com/chat?pulsusNumber=thread-1'),
+    innerWidth: 1280,
+    innerHeight: 900,
+    localStorage: storage(),
+    sessionStorage: storage(),
+    history: { pushState() {}, replaceState() {} },
+    console: { info() {}, warn() {}, error() {}, log() {} },
+    Element: MockElement,
+    HTMLInputElement: class {},
+    HTMLTextAreaElement: class {},
+    HTMLSelectElement: class {},
+    MutationObserver: MockMutationObserver,
+    AbortController,
+    DOMException,
+    URL,
+    Event,
+    CustomEvent: Event,
+    WheelEvent: Event,
+    structuredClone,
+    queueMicrotask,
+    TextDecoder,
+    Date: { now: () => now, parse: Date.parse },
+    performance: { now: () => now },
+    getComputedStyle() {
+      metrics.styleCalls += 1;
+      markRead();
+      return { display: 'block', visibility: 'visible' };
+    },
+    setTimeout(fn, delay = 0) {
+      const id = nextTimerId++;
+      timeouts.set(id, { fn, delay, runAt: now + delay });
+      return id;
+    },
+    clearTimeout(id) {
+      timeouts.delete(id);
+    },
+    setInterval(fn, delay = 0) {
+      const id = nextTimerId++;
+      intervals.set(id, { fn, delay, nextAt: now + delay });
+      return id;
+    },
+    clearInterval(id) {
+      intervals.delete(id);
+    },
+    requestAnimationFrame(fn) {
+      return windowObj.setTimeout(() => fn(now), 16);
+    },
+    cancelAnimationFrame(id) {
+      timeouts.delete(id);
+    },
+    addEventListener(type, fn, opts) {
+      if (!winListeners.has(type)) winListeners.set(type, new Set());
+      winListeners.get(type).add(fn);
+      opts?.signal?.addEventListener('abort', () => winListeners.get(type)?.delete(fn), { once: true });
+    },
+    fetch: async () => ({ ok: false, status: 500, json: async () => ({}) }),
+  };
+  windowObj.window = windowObj;
+  windowObj.globalThis = windowObj;
+
+  // Seed dev snapshot so panel renders immediately without starting a scroll scan
+  windowObj.sessionStorage.setItem('zapia_manager_dev_snapshot', JSON.stringify({
+    chats: Array.from({ length: 10 }, (_, i) => ({
+      id: `text:Conversa ${i + 1}`,
+      title: `Conversa ${i + 1}`,
+      pinned: false,
+      threadId: `thread-${i + 1}`,
+    })),
+    filters: [],
+    selection: [],
+    sidebarTopOffset: 100,
+    activeCatalogueId: 'text:Conversa 1',
+    activeCatalogueUrl: windowObj.location.href,
+    listScroll: 0,
+    complete: true,
+  }));
+
+  const scriptSource = readFileSync(new URL('../zapia-manager.user.js', import.meta.url), 'utf8');
+  vm.runInNewContext(scriptSource, windowObj);
+
+  const advance = (ms) => {
+    const target = now + ms;
+    while (true) {
+      let nextDue = Infinity;
+      let kind = null;
+      let entryId = null;
+      for (const [id, t] of timeouts) {
+        if (t.runAt <= target && t.runAt < nextDue) {
+          nextDue = t.runAt;
+          kind = 'timeout';
+          entryId = id;
+        }
+      }
+      for (const [id, iv] of intervals) {
+        if (iv.nextAt <= target && iv.nextAt < nextDue) {
+          nextDue = iv.nextAt;
+          kind = 'interval';
+          entryId = id;
+        }
+      }
+      if (!kind) break;
+      now = nextDue;
+      if (kind === 'timeout') {
+        const t = timeouts.get(entryId);
+        timeouts.delete(entryId);
+        t.fn();
+      } else {
+        const iv = intervals.get(entryId);
+        iv.nextAt = now + iv.delay;
+        iv.fn();
+      }
+    }
+    now = target;
+  };
+
+  return {
+    window: windowObj,
+    document,
+    headerBtn,
+    observers,
+    timeouts,
+    intervals,
+    metrics,
+    advance,
+    resetMetrics() {
+      metrics.rectCalls = 0;
+      metrics.styleCalls = 0;
+      metrics.containsCalls = 0;
+      metrics.forcedLayouts = 0;
+      metrics.dirty = false;
+      metrics.titleSets = 0;
+    },
+    setHidden(value) {
+      hidden = value;
+      document.dispatchEvent(new Event('visibilitychange'));
+    },
+  };
+}
+
+test('syncLoop runs one consolidated 500ms tick with read-then-write ordering and zero forced layouts', () => {
+  const h = createRuntimeHarness();
+  try {
+    // Only one 500ms loop (syncLoop timeout) and zero 500ms intervals
+    const intervals500 = [...h.intervals.values()].filter((iv) => iv.delay === 500);
+    const timeouts500 = [...h.timeouts.values()].filter((t) => t.delay === 500);
+    assert.equal(intervals500.length, 0);
+    assert.equal(timeouts500.length, 1);
+
+    // Tab-title observer targets flt-semantics-host without style/class in attributeFilter
+    const titleObserver = h.observers.find((obs) => obs.target?.tagName === 'FLT-SEMANTICS-HOST');
+    assert.ok(titleObserver);
+    assert.deepEqual([...titleObserver.options.attributeFilter], ['aria-label', 'role']);
+
+    // Steady-state 500ms tick executes all reads before writes -> 0 forced layout transitions
+    h.resetMetrics();
+    h.advance(500);
+    assert.ok(h.metrics.rectCalls > 0);
+    assert.equal(h.metrics.forcedLayouts, 0);
+    assert.equal(h.metrics.containsCalls, 0);
+  } finally {
+    h.window.__zapiaManager.dispose();
+  }
+});
+
+test('visibility gating halts periodic DOM scans while document.hidden is true and resumes immediately on visible', () => {
+  const h = createRuntimeHarness();
+  try {
+    h.setHidden(true);
+    h.resetMetrics();
+
+    // Advance 3 seconds while hidden: 0 DOM geometry/style scans should run
+    h.advance(3000);
+    assert.equal(h.metrics.rectCalls, 0);
+    assert.equal(h.metrics.styleCalls, 0);
+    assert.equal(h.metrics.forcedLayouts, 0);
+
+    // Restoring visibility triggers one immediate refresh with 0 forced layouts
+    h.setHidden(false);
+    assert.ok(h.metrics.rectCalls > 0);
+    assert.equal(h.metrics.forcedLayouts, 0);
+  } finally {
+    h.window.__zapiaManager.dispose();
+  }
+});
+
+test('60Hz streaming mutations through the tab-title observer trigger at most 4 title syncs per second', () => {
+  const h = createRuntimeHarness();
+  try {
+    const titleObserver = h.observers.find((obs) => obs.target?.tagName === 'FLT-SEMANTICS-HOST');
+    assert.ok(titleObserver);
+
+    // Advance past initial boot sync so throttle window is clean
+    h.advance(300);
+    h.resetMetrics();
+
+    // Simulate 60 mutations over 1000ms (one every ~16.6ms)
+    for (let i = 0; i < 60; i += 1) {
+      h.headerBtn.textContent = `Streaming ${i}`;
+      titleObserver.cb([{ type: 'characterData', target: h.headerBtn }]);
+      h.advance(16);
+    }
+
+    assert.ok(h.metrics.titleSets <= 4, `Expected <= 4 title syncs in 1s, got ${h.metrics.titleSets}`);
+    assert.ok(h.metrics.titleSets >= 1);
+  } finally {
+    h.window.__zapiaManager.dispose();
+  }
 });
