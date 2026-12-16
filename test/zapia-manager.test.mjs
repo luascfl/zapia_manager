@@ -941,3 +941,358 @@ test('deletion is offered only when the server answers 404 for the chat', () => 
   assert.equal(manager.shouldOfferChatDeletion(500), false);
   assert.equal(manager.shouldOfferChatDeletion(undefined), false);
 });
+
+function createFakeClock(start = 1_000_000) {
+  let current = start;
+  let nextTimerId = 1;
+  const timers = new Map();
+
+  return {
+    now: () => current,
+    setTimeout: (fn, ms) => {
+      const id = nextTimerId++;
+      timers.set(id, { fn, runAt: current + Math.max(0, ms) });
+      return id;
+    },
+    clearTimeout: (id) => {
+      timers.delete(id);
+    },
+    advance: (ms) => {
+      current += ms;
+      while (true) {
+        const due = [...timers.entries()]
+          .filter(([, entry]) => entry.runAt <= current)
+          .sort((a, b) => a[1].runAt - b[1].runAt);
+        if (!due.length) break;
+        const [id, entry] = due[0];
+        timers.delete(id);
+        entry.fn();
+      }
+    },
+    pendingCount: () => timers.size,
+  };
+}
+
+function createFakeDom() {
+  class FakeElement {
+    constructor(tagName) {
+      this.tagName = String(tagName).toUpperCase();
+      this.children = [];
+      this.parentNode = null;
+      this.dataset = {};
+      this.style = {};
+      this.attributes = new Map();
+      this.listeners = new Map();
+      this.id = '';
+      this.type = '';
+      this.title = '';
+      this.disabled = false;
+      this.tabIndex = -1;
+      this._textContent = '';
+      this._classes = new Set();
+      this.classList = {
+        add: (...names) => names.forEach((n) => this._classes.add(n)),
+        remove: (...names) => names.forEach((n) => this._classes.delete(n)),
+        toggle: (name, force) => {
+          const on = force === undefined ? !this._classes.has(name) : Boolean(force);
+          if (on) this._classes.add(name);
+          else this._classes.delete(name);
+          return on;
+        },
+        contains: (name) => this._classes.has(name),
+      };
+    }
+
+    get className() {
+      return [...this._classes].join(' ');
+    }
+
+    set className(value) {
+      this._classes = new Set(String(value).split(/\s+/).filter(Boolean));
+    }
+
+    get textContent() {
+      if (this.children.length === 0) return this._textContent;
+      return this.children.map((child) => child.textContent).join('');
+    }
+
+    set textContent(value) {
+      this.children = [];
+      this._textContent = String(value ?? '');
+    }
+
+    get isConnected() {
+      let node = this;
+      while (node) {
+        if (node === doc.body) return true;
+        node = node.parentNode;
+      }
+      return false;
+    }
+
+    setAttribute(name, value) {
+      this.attributes.set(name, String(value));
+    }
+
+    getAttribute(name) {
+      return this.attributes.get(name) ?? null;
+    }
+
+    append(...nodes) {
+      for (const node of nodes) {
+        if (!node) continue;
+        if (node.parentNode) node.remove();
+        node.parentNode = this;
+        this.children.push(node);
+      }
+    }
+
+    replaceChildren(...nodes) {
+      for (const child of this.children) child.parentNode = null;
+      this.children = [];
+      this._textContent = '';
+      this.append(...nodes);
+    }
+
+    remove() {
+      if (!this.parentNode) return;
+      const index = this.parentNode.children.indexOf(this);
+      if (index >= 0) this.parentNode.children.splice(index, 1);
+      this.parentNode = null;
+    }
+
+    contains(target) {
+      let node = target;
+      while (node) {
+        if (node === this) return true;
+        node = node.parentNode;
+      }
+      return false;
+    }
+
+    addEventListener(type, listener) {
+      if (!this.listeners.has(type)) this.listeners.set(type, []);
+      this.listeners.get(type).push(listener);
+    }
+
+    dispatch(type, event = {}) {
+      const payload = {
+        type,
+        preventDefault() {},
+        stopPropagation() {},
+        ...event,
+      };
+      for (const listener of this.listeners.get(type) ?? []) {
+        listener(payload);
+      }
+    }
+
+    click() {
+      if (this.disabled) return;
+      this.dispatch('click');
+    }
+
+    focus() {
+      doc.activeElement = this;
+    }
+
+    findAll(predicate, results = []) {
+      for (const child of this.children) {
+        if (predicate(child)) results.push(child);
+        child.findAll(predicate, results);
+      }
+      return results;
+    }
+  }
+
+  const doc = {
+    body: null,
+    activeElement: null,
+    createElement: (tag) => new FakeElement(tag),
+    querySelector: (selector) => {
+      if (selector.startsWith('.')) {
+        const cls = selector.slice(1);
+        return doc.body.findAll((el) => el.classList.contains(cls))[0] ?? null;
+      }
+      return null;
+    },
+  };
+  doc.body = new FakeElement('body');
+  return doc;
+}
+
+test('createPausableTimer pauses, preserves remaining duration, resumes, and cancels cleanly', () => {
+  const clock = createFakeClock();
+  let fired = 0;
+  const timer = manager.createPausableTimer(() => { fired += 1; }, 4500, clock);
+
+  clock.advance(2000);
+  assert.equal(fired, 0);
+  timer.pause();
+  assert.equal(timer.isPaused(), true);
+  assert.equal(timer.remainingMs(), 2500);
+
+  clock.advance(10_000);
+  assert.equal(fired, 0);
+
+  timer.resume();
+  assert.equal(timer.isPaused(), false);
+  clock.advance(2499);
+  assert.equal(fired, 0);
+  clock.advance(1);
+  assert.equal(fired, 1);
+  assert.equal(timer.isActive(), false);
+
+  let canceledFired = 0;
+  const timer2 = manager.createPausableTimer(() => { canceledFired += 1; }, 1000, clock);
+  timer2.cancel();
+  clock.advance(5000);
+  assert.equal(canceledFired, 0);
+  assert.equal(clock.pendingCount(), 0);
+});
+
+test('notification center mounts persistent empty polite and assertive live regions and routes notices without timers for errors/warnings', () => {
+  const doc = createFakeDom();
+  const clock = createFakeClock();
+  const center = manager.createNotificationCenter({
+    doc,
+    setTimeoutFn: clock.setTimeout,
+    clearTimeoutFn: clock.clearTimeout,
+    now: clock.now,
+  });
+
+  center.mount();
+  const { politeRegion, assertiveRegion, toastStack } = center.getRegions();
+  assert.equal(politeRegion.getAttribute('role'), 'status');
+  assert.equal(politeRegion.getAttribute('aria-live'), 'polite');
+  assert.equal(politeRegion.dataset.zapiaManagerControl, 'true');
+  assert.equal(politeRegion.textContent, '');
+
+  assert.equal(assertiveRegion.getAttribute('role'), 'alert');
+  assert.equal(assertiveRegion.getAttribute('aria-live'), 'assertive');
+  assert.equal(assertiveRegion.dataset.zapiaManagerControl, 'true');
+  assert.equal(assertiveRegion.textContent, '');
+
+  // Enable auto-hide; errors and warnings must STILL stay open indefinitely
+  center.setAutoHideInfo(true);
+  center.notify('Batch failed on 2 chats.', 'error');
+  center.notify('Zapia could not delete chat.', 'warning');
+  assert.equal(assertiveRegion.textContent, 'Zapia could not delete chat.');
+  assert.equal(toastStack.children.length, 2);
+
+  clock.advance(60_000);
+  assert.equal(toastStack.children.length, 2);
+
+  // Dismiss first card via Dismiss button
+  const dismissButton = toastStack.children[0].findAll((el) => el.classList.contains('zapia-manager-toast-dismiss'))[0];
+  assert.equal(dismissButton.textContent, 'Dismiss');
+  dismissButton.click();
+  assert.equal(toastStack.children.length, 1);
+
+  // Dismiss remaining card via Escape key
+  toastStack.children[0].dispatch('keydown', { key: 'Escape' });
+  assert.equal(toastStack.children.length, 0);
+});
+
+test('info and copy notices default to no auto-hide, respond immediately to Auto-hide toggle, and pause on hover/focus', () => {
+  const doc = createFakeDom();
+  const clock = createFakeClock();
+  const center = manager.createNotificationCenter({
+    doc,
+    setTimeoutFn: clock.setTimeout,
+    clearTimeoutFn: clock.clearTimeout,
+    now: clock.now,
+  });
+
+  center.mount();
+  assert.equal(center.getState().autoHideInfo, false);
+
+  center.notify('Copied 3 chats, 42 messages.', 'info');
+  center.notify('Copied chat title.', 'info', {
+    variant: 'copy-feedback',
+    displayText: '✓ Copied',
+    anchorRect: { left: 100, width: 80, bottom: 40 },
+    durationMs: 1800,
+  });
+
+  const { politeRegion, toastStack } = center.getRegions();
+  assert.equal(politeRegion.textContent, 'Copied chat title.');
+  assert.equal(toastStack.children.length, 1);
+  const copyFeedback = doc.body.findAll((el) => el.classList.contains('zapia-manager-chat-info-copy-feedback'))[0];
+  assert.ok(copyFeedback);
+  assert.equal(copyFeedback.tagName, 'DIV');
+
+  // Default OFF: neither info toast nor copy feedback auto-dismisses
+  clock.advance(20_000);
+  assert.equal(toastStack.children.length, 1);
+  assert.equal(copyFeedback.isConnected, true);
+
+  // Hover the info toast, then enable Auto-hide: copy feedback dismisses after 1800ms, hovered info toast stays paused
+  const infoCard = toastStack.children[0];
+  infoCard.dispatch('pointerenter');
+  center.setAutoHideInfo(true);
+
+  clock.advance(1800);
+  assert.equal(copyFeedback.isConnected, false);
+  assert.equal(infoCard.isConnected, true);
+
+  clock.advance(10_000);
+  assert.equal(infoCard.isConnected, true);
+
+  // Focus enters while pointer leaves: stays paused until both hover and focus clear
+  infoCard.dispatch('focusin');
+  infoCard.dispatch('pointerleave');
+  clock.advance(10_000);
+  assert.equal(infoCard.isConnected, true);
+
+  infoCard.dispatch('focusout', { relatedTarget: null });
+  clock.advance(4499);
+  assert.equal(infoCard.isConnected, true);
+  clock.advance(1);
+  assert.equal(infoCard.isConnected, false);
+});
+
+test('notification history drawer caps at 50 entries, displays severity labels, supports Clear, and dispose() cleans up everything', () => {
+  const doc = createFakeDom();
+  const clock = createFakeClock();
+  const center = manager.createNotificationCenter({
+    doc,
+    setTimeoutFn: clock.setTimeout,
+    clearTimeoutFn: clock.clearTimeout,
+    now: clock.now,
+  });
+
+  center.mount();
+  for (let i = 1; i <= 55; i += 1) {
+    center.notify(`Notice #${i}`, i % 3 === 0 ? 'error' : i % 3 === 1 ? 'warning' : 'info');
+  }
+  assert.equal(center.getHistory().length, 50);
+  assert.equal(center.getHistory()[0].message, 'Notice #55');
+  assert.equal(center.getHistory()[49].message, 'Notice #6');
+
+  center.toggleDrawer();
+  const { drawerElement } = center.getRegions();
+  assert.ok(drawerElement);
+  assert.equal(drawerElement.isConnected, true);
+  const severities = drawerElement.findAll((el) => el.classList.contains('zapia-manager-drawer-severity')).map((el) => el.textContent);
+  assert.equal(severities.length, 50);
+  assert.ok(severities.includes('Error'));
+  assert.ok(severities.includes('Warning'));
+  assert.ok(severities.includes('Info'));
+
+  const clearBtn = drawerElement.findAll((el) => el.classList.contains('zapia-manager-drawer-clear'))[0];
+  clearBtn.click();
+  assert.equal(center.getHistory().length, 0);
+  assert.equal(clearBtn.disabled || drawerElement.findAll((el) => el.classList.contains('zapia-manager-drawer-clear'))[0].disabled, true);
+
+  // Turn on auto-hide and create an active timer, then dispose
+  center.setAutoHideInfo(true);
+  center.notify('Temporary info', 'info');
+  assert.ok(clock.pendingCount() > 0);
+
+  center.dispose();
+  assert.equal(clock.pendingCount(), 0);
+  assert.equal(doc.body.children.length, 0);
+  assert.equal(center.getState().mounted, false);
+});
+
