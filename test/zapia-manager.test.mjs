@@ -941,3 +941,102 @@ test('deletion is offered only when the server answers 404 for the chat', () => 
   assert.equal(manager.shouldOfferChatDeletion(500), false);
   assert.equal(manager.shouldOfferChatDeletion(undefined), false);
 });
+
+test('resolveUserContentLang reads valid host BCP 47 tags and falls back to empty string', () => {
+  assert.equal(manager.MANAGED_UI_LANG, 'en');
+  assert.equal(manager.resolveUserContentLang({ documentElement: { lang: 'pt-BR' } }), 'pt-BR');
+  assert.equal(manager.resolveUserContentLang({ documentElement: { lang: '  pt  ' } }), 'pt');
+  assert.equal(
+    manager.resolveUserContentLang({ documentElement: { getAttribute: (name) => (name === 'lang' ? 'es-419' : null) } }),
+    'es-419',
+  );
+  assert.equal(manager.resolveUserContentLang({ documentElement: { lang: '' } }), '');
+  assert.equal(manager.resolveUserContentLang({ documentElement: { lang: '   ' } }), '');
+  assert.equal(manager.resolveUserContentLang({ documentElement: { lang: 'not a valid tag!' } }), '');
+  assert.equal(manager.resolveUserContentLang({ documentElement: {} }), '');
+  assert.equal(manager.resolveUserContentLang(null), '');
+  assert.equal(manager.resolveUserContentLang(undefined), '');
+});
+
+test('applyUserContentLang sets host lang or explicit empty lang attribute on user content elements', () => {
+  const makeElement = () => {
+    const attrs = new Map();
+    return {
+      attrs,
+      setAttribute(name, value) {
+        attrs.set(name, String(value));
+      },
+      getAttribute(name) {
+        return attrs.has(name) ? attrs.get(name) : null;
+      },
+    };
+  };
+
+  const ptEl = makeElement();
+  const returned = manager.applyUserContentLang(ptEl, { documentElement: { lang: 'pt-BR' } });
+  assert.equal(returned, ptEl);
+  assert.equal(ptEl.getAttribute('lang'), 'pt-BR');
+
+  const indeterminateEl = makeElement();
+  manager.applyUserContentLang(indeterminateEl, { documentElement: { lang: '' } });
+  assert.equal(indeterminateEl.attrs.has('lang'), true);
+  assert.equal(indeterminateEl.getAttribute('lang'), '');
+
+  assert.equal(manager.applyUserContentLang(null, { documentElement: { lang: 'pt-BR' } }), null);
+});
+
+test('createManagedSurface sets control dataset, lang="en", and optional pointer protection', () => {
+  const makeFakeDoc = () => ({
+    createElement(tagName) {
+      const attrs = new Map();
+      const listeners = [];
+      return {
+        tagName: tagName.toUpperCase(),
+        className: '',
+        dataset: {},
+        attrs,
+        listeners,
+        setAttribute(name, value) {
+          attrs.set(name, String(value));
+        },
+        getAttribute(name) {
+          return attrs.has(name) ? attrs.get(name) : null;
+        },
+        addEventListener(type, handler, options) {
+          listeners.push({ type, handler, options });
+        },
+      };
+    },
+  });
+
+  const doc = makeFakeDoc();
+  const notice = manager.createManagedSurface('output', {
+    className: 'zapia-manager-toast zapia-manager-toast-info',
+    doc,
+  });
+  assert.equal(notice.tagName, 'OUTPUT');
+  assert.equal(notice.className, 'zapia-manager-toast zapia-manager-toast-info');
+  assert.equal(notice.dataset.zapiaManagerControl, 'true');
+  assert.equal(notice.getAttribute('lang'), 'en');
+  assert.equal(notice.listeners.length, 0);
+
+  const panel = manager.createManagedSurface('section', {
+    className: 'zapia-manager-sidebar',
+    protect: true,
+    doc,
+  });
+  assert.equal(panel.tagName, 'SECTION');
+  assert.equal(panel.className, 'zapia-manager-sidebar');
+  assert.equal(panel.dataset.zapiaManagerControl, 'true');
+  assert.equal(panel.getAttribute('lang'), 'en');
+  assert.deepEqual(
+    panel.listeners.map((entry) => entry.type),
+    ['pointerdown', 'pointerup', 'pointermove', 'pointercancel', 'mousedown', 'mouseup', 'click', 'wheel'],
+  );
+  let stopped = 0;
+  for (const entry of panel.listeners) {
+    assert.deepEqual(entry.options, { passive: true });
+    entry.handler({ stopPropagation: () => { stopped += 1; } });
+  }
+  assert.equal(stopped, 8);
+});
