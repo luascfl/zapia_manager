@@ -941,3 +941,69 @@ test('deletion is offered only when the server answers 404 for the chat', () => 
   assert.equal(manager.shouldOfferChatDeletion(500), false);
   assert.equal(manager.shouldOfferChatDeletion(undefined), false);
 });
+
+test('filterChipDefinitions uses explicit Plain and Unread labels and separates Unread from OR type chips', () => {
+  const chips = manager.filterChipDefinitions(['✅', '⭐']);
+  assert.deepEqual(
+    chips.map(({ key, label, group }) => ({ key, label, group })),
+    [
+      { key: 'onlyUnprefixed', label: 'Plain', group: 'type' },
+      { key: 'numbered', label: '[nº]', group: 'type' },
+      { key: 'prefix-0', label: '✅', group: 'type' },
+      { key: 'prefix-1', label: '⭐', group: 'type' },
+      { key: 'unread', label: 'Unread', group: 'unread' },
+    ],
+  );
+  for (const chip of chips) {
+    assert.notEqual(chip.label, '\u00a0');
+    assert.notEqual(chip.label, '●');
+    assert.ok(chip.label.trim().length > 0);
+  }
+});
+
+test('drawerOptionLabels renders neutral emoji-aware copy for default and custom prefixes', () => {
+  assert.deepEqual(manager.drawerOptionLabels(['✔', '🟡']), [
+    ['prioritizeAgents', 'Prioritize 🟡 chats'],
+    ['prioritizeIds', 'Prioritize [id] chats'],
+    ['hideCompleted', 'Hide ✔ chats'],
+  ]);
+  assert.deepEqual(manager.drawerOptionLabels(['🏁', '🔥']), [
+    ['prioritizeAgents', 'Prioritize 🔥 chats'],
+    ['prioritizeIds', 'Prioritize [id] chats'],
+    ['hideCompleted', 'Hide 🏁 chats'],
+  ]);
+});
+
+test('validatePreferencesInput returns inline errors for invalid emojis or shortcuts without throwing', () => {
+  const validShortcuts = {
+    'prefix-check': manager.parseShortcut('Alt+C'),
+    'prefix-yellow': manager.parseShortcut('Alt+Y'),
+    delete: manager.parseShortcut('Alt+X'),
+  };
+
+  assert.equal(manager.validatePreferencesInput(['✔', '🟡'], validShortcuts), null);
+  assert.equal(manager.validatePreferencesInput(['✔', '✔'], validShortcuts), 'Use two different emojis.');
+  assert.equal(manager.validatePreferencesInput(['', '🟡'], validShortcuts), 'Use two different emojis.');
+  assert.equal(manager.validatePreferencesInput(['12345678901234567', '🟡'], validShortcuts), 'Use two different emojis.');
+
+  const duplicateShortcuts = {
+    'prefix-check': manager.parseShortcut('Alt+C'),
+    'prefix-yellow': manager.parseShortcut('Alt+C'),
+    delete: manager.parseShortcut('Alt+X'),
+  };
+  assert.equal(
+    manager.validatePreferencesInput(['✔', '🟡'], duplicateShortcuts),
+    'Use valid shortcuts that differ from one another.',
+  );
+
+  const reservedShortcuts = {
+    'prefix-check': manager.parseShortcut('Alt+F4'),
+    'prefix-yellow': manager.parseShortcut('Alt+Y'),
+    delete: manager.parseShortcut('Alt+X'),
+  };
+  assert.equal(
+    manager.validatePreferencesInput(['✔', '🟡'], reservedShortcuts),
+    'Use valid shortcuts that differ from one another.',
+  );
+});
+
