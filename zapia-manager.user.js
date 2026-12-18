@@ -114,6 +114,11 @@
   // Zapia words the Radar prompt differently across Portuguese locales.
   const RADAR_PROMPT_PATTERN = /^(?:Diz-me|Me diga) o que fazer$/u;
 
+  const THREAD_CACHE_DB = 'basechatsbox';
+  const THREAD_CACHE_STORE = 'box';
+  const STALE_BACKUP_KEY = 'zapia_manager_stale_thread_backup_v1';
+  const REPLY_STATUS_DB = 'threadreplystatusbox';
+
   const CHAT_HEADER_BOTTOM = 70;
 
   function isChatHeaderControl({ parentRole, rect, navRight }) {
@@ -2647,6 +2652,12 @@
     formatChatContext,
     matchKey,
     titleFromCacheText,
+    prepareCandidateTitles,
+    createVisibilityPoller,
+    createThreadCachePool,
+    readPendingThreadIdsFromDb,
+    readStaleThreadTitles,
+    removeStaleThreadsFromCacheWithDb,
     reconcileChatList,
     chatRangeIds,
     chatIdFromTitle,
@@ -2720,6 +2731,11 @@
   const ownedFrames = new Set();
   const ownedObservers = new Set();
   const pendingWork = new Set();
+  const threadCachePool = createThreadCachePool({
+    idb: typeof indexedDB !== 'undefined' ? indexedDB : null,
+    storeName: THREAD_CACHE_STORE,
+    signal: lifetime.signal,
+  });
 
   function assertRuntimeActive() {
     if (lifetime.signal.aborted) {
@@ -2759,6 +2775,7 @@
       throw new Error('Wait for the native chat action to finish before replacing the userscript.');
     }
     lifetime.abort();
+    threadCachePool.closeAll();
     syncLoopTimer = null;
     browserTabTitleTimer = null;
     browserTabTitleScheduled = false;
@@ -6587,9 +6604,6 @@
     return style;
   }
 
-  const THREAD_CACHE_DB = 'basechatsbox';
-  const THREAD_CACHE_STORE = 'box';
-  const STALE_BACKUP_KEY = 'zapia_manager_stale_thread_backup_v1';
   const threadPages = new Map();
   let unreadByThreadId = new Map();
   let unreadVersion = 0;
@@ -6597,7 +6611,6 @@
   let staleThreadIds = [];
   let staleCheckScheduled = false;
   let routeThreadId = null;
-  const REPLY_STATUS_DB = 'threadreplystatusbox';
   let pendingThreadIds = new Set();
   let pendingTitleKeys = new Set();
   let pendingVersion = 0;
@@ -6607,6 +6620,7 @@
   let untitledRefreshes = 0;
   let lastUntitledRefresh = 0;
   let replyStatusWarned = false;
+  let pendingRepliesInFlight = false;
 
   // received: [{ id, unread }]. A complete has_unread=true list names every unread
   // thread, so anything absent from it is read. The chat that is open counts as read.
@@ -6717,6 +6731,8 @@
   // Zapia keeps one record per thread whose answer it is still waiting for, e.g.
   // {"status":"pending","statusText":"Analisando",...}, possibly JSON-encoded twice.
   function parseReplyStatus(value) {
+    if (!value) return false;
+    if (typeof value === 'string' && !value.includes('pending')) return false;
     try {
       let parsed = value;
       for (let pass = 0; pass < 2 && typeof parsed === 'string'; pass += 1) parsed = JSON.parse(parsed);
@@ -6726,15 +6742,14 @@
     }
   }
 
+  async function readPendingThreadIdsFromDb(db, storeName = THREAD_CACHE_STORE) {
+    const store = db.transaction(storeName, 'readonly').objectStore(storeName);
+    const [keys, values] = await Promise.all([idbRequest(store.getAllKeys()), idbRequest(store.getAll())]);
+    return new Set(keys.filter((key, index) => parseReplyStatus(values[index])));
+  }
+
   async function readPendingThreadIds() {
-    const db = await openThreadCache(REPLY_STATUS_DB);
-    try {
-      const store = db.transaction(THREAD_CACHE_STORE, 'readonly').objectStore(THREAD_CACHE_STORE);
-      const [keys, values] = await Promise.all([idbRequest(store.getAllKeys()), idbRequest(store.getAll())]);
-      return new Set(keys.filter((key, index) => parseReplyStatus(values[index])));
-    } finally {
-      db.close();
-    }
+    return withThreadCache(REPLY_STATUS_DB, (db) => readPendingThreadIdsFromDb(db));
   }
 
   let lastThreadListRefresh = 0;
@@ -6899,27 +6914,115 @@
     }
   }
 
-  async function refreshPendingReplies() {
-    let next;
-    try {
-      next = await readPendingThreadIds();
-    } catch (error) {
-      if (!replyStatusWarned) {
-        replyStatusWarned = true;
-        console.warn('[Zapia Manager] could not read pending replies:', error);
+  function createVisibilityPoller(task, intervalMs, {
+    doc = typeof document !== 'undefined' ? document : null,
+    signal = null,
+    setIntervalFn = (fn, ms) => setInterval(fn, ms),
+    clearIntervalFn = (id) => clearInterval(id),
+  } = {}) {
+    let timerId = null;
+    let inFlight = false;
+    let started = false;
+    let stopped = false;
+
+    const clearTimer = () => {
+      if (timerId !== null) {
+        clearIntervalFn(timerId);
+        timerId = null;
       }
-      return;
+    };
+
+    const run = async () => {
+      if (stopped || signal?.aborted || doc?.hidden || inFlight) return false;
+      inFlight = true;
+      try {
+        await task();
+      } catch {
+        // Task handles its own error reporting; keep the scheduler alive.
+      } finally {
+        inFlight = false;
+      }
+      return true;
+    };
+
+    const ensureTimer = () => {
+      if (timerId === null && !stopped && !signal?.aborted && !doc?.hidden) {
+        timerId = setIntervalFn(() => {
+          void run();
+        }, intervalMs);
+      }
+    };
+
+    const onVisibilityChange = () => {
+      if (stopped || signal?.aborted) return;
+      if (doc?.hidden) {
+        clearTimer();
+      } else {
+        ensureTimer();
+        void run();
+      }
+    };
+
+    const stop = () => {
+      if (stopped) return;
+      stopped = true;
+      clearTimer();
+      if (doc && typeof doc.removeEventListener === 'function') {
+        doc.removeEventListener('visibilitychange', onVisibilityChange);
+      }
+    };
+
+    const start = () => {
+      if (started || stopped || signal?.aborted) return;
+      started = true;
+      if (signal && typeof signal.addEventListener === 'function') {
+        signal.addEventListener('abort', stop, { once: true });
+      }
+      if (doc && typeof doc.addEventListener === 'function') {
+        doc.addEventListener('visibilitychange', onVisibilityChange);
+      }
+      if (!doc?.hidden) {
+        ensureTimer();
+        void run();
+      }
+    };
+
+    return {
+      start,
+      stop,
+      run,
+      isRunning: () => timerId !== null,
+      isInFlight: () => inFlight,
+    };
+  }
+
+  async function refreshPendingReplies() {
+    if (pendingRepliesInFlight || lifetime.signal.aborted || document.hidden) return;
+    pendingRepliesInFlight = true;
+    try {
+      let next;
+      try {
+        next = await readPendingThreadIds();
+      } catch (error) {
+        if (!replyStatusWarned) {
+          replyStatusWarned = true;
+          console.warn('[Zapia Manager] could not read pending replies:', error);
+        }
+        return;
+      }
+      if (!lifetime.signal.aborted && [...next].some((id) => !isKnownThreadId(id))) {
+        void requestThreadChain();
+      }
+      const titles = await titleKeysForUnlabeled([...next]);
+      const signature = `${[...next].sort().join(',')}|${[...titles].sort().join(',')}`;
+      if (lifetime.signal.aborted || signature === pendingSignature()) return;
+      pendingThreadIds = next;
+      pendingTitleKeys = titles;
+      pendingVersion += 1;
+      renderManagerPanel();
+    } finally {
+      pendingRepliesInFlight = false;
     }
-    if (!lifetime.signal.aborted && [...next].some((id) => !isKnownThreadId(id))) {
-      void requestThreadChain();
-    }
-    const titles = await titleKeysForUnlabeled([...next]);
-    const signature = `${[...next].sort().join(',')}|${[...titles].sort().join(',')}`;
-    if (lifetime.signal.aborted || signature === pendingSignature()) return;
-    pendingThreadIds = next;
-    pendingTitleKeys = titles;
-    pendingVersion += 1;
-    renderManagerPanel();
   }
 
   function isReplyPendingForTitle(title) {
@@ -6958,33 +7061,116 @@
     });
   }
 
+  // Pools open IDBDatabase handles per database name while never creating missing databases.
+  function createThreadCachePool({
+    idb = typeof indexedDB !== 'undefined' ? indexedDB : null,
+    storeName = THREAD_CACHE_STORE,
+    signal = null,
+  } = {}) {
+    const openHandles = new Map();
+    const openingPromises = new Map();
+    let closed = false;
+
+    const closeHandle = (name, expectedDb = null) => {
+      const db = openHandles.get(name);
+      if (!db || (expectedDb && db !== expectedDb)) return;
+      openHandles.delete(name);
+      db.onversionchange = null;
+      db.onclose = null;
+      db.onerror = null;
+      try {
+        db.close();
+      } catch {
+        // Ignore errors when closing an already-closed handle.
+      }
+    };
+
+    const closeAll = () => {
+      closed = true;
+      for (const name of [...openHandles.keys()]) closeHandle(name);
+      openingPromises.clear();
+    };
+
+    if (signal && typeof signal.addEventListener === 'function') {
+      if (signal.aborted) closed = true;
+      else signal.addEventListener('abort', closeAll, { once: true });
+    }
+
+    const open = (name = THREAD_CACHE_DB) => {
+      if (closed || signal?.aborted) {
+        return Promise.reject(new DOMException('Userscript instance replaced.', 'AbortError'));
+      }
+      if (!idb) {
+        return Promise.reject(new Error('IndexedDB is unavailable.'));
+      }
+      const existing = openHandles.get(name);
+      if (existing) return Promise.resolve(existing);
+      const pending = openingPromises.get(name);
+      if (pending) return pending;
+
+      const promise = new Promise((resolve, reject) => {
+        const request = idb.open(name);
+        request.onupgradeneeded = () => request.transaction.abort();
+        request.onerror = () => reject(request.error);
+        request.onsuccess = () => {
+          const db = request.result;
+          if (closed || signal?.aborted) {
+            try { db.close(); } catch {}
+            reject(new DOMException('Userscript instance replaced.', 'AbortError'));
+            return;
+          }
+          if (!db.objectStoreNames.contains(storeName)) {
+            try { db.close(); } catch {}
+            reject(new Error('Zapia thread cache store not found.'));
+            return;
+          }
+          const evict = () => closeHandle(name, db);
+          db.onversionchange = evict;
+          db.onclose = evict;
+          db.onerror = evict;
+          openHandles.set(name, db);
+          resolve(db);
+        };
+      });
+
+      openingPromises.set(name, promise);
+      const clearOpening = () => {
+        if (openingPromises.get(name) === promise) openingPromises.delete(name);
+      };
+      promise.then(clearOpening, clearOpening);
+      return promise;
+    };
+
+    return {
+      open,
+      evict: closeHandle,
+      closeAll,
+      size: () => openHandles.size,
+      has: (name) => openHandles.has(name),
+    };
+  }
+
   // Never creates the database: opening a missing one aborts its upgrade.
   function openThreadCache(name = THREAD_CACHE_DB) {
-    return new Promise((resolve, reject) => {
-      const request = indexedDB.open(name);
-      request.onupgradeneeded = () => request.transaction.abort();
-      request.onerror = () => reject(request.error);
-      request.onsuccess = () => {
-        const db = request.result;
-        if (db.objectStoreNames.contains(THREAD_CACHE_STORE)) {
-          resolve(db);
-        } else {
-          db.close();
-          reject(new Error('Zapia thread cache store not found.'));
-        }
-      };
-    });
+    return threadCachePool.open(name);
+  }
+
+  async function withThreadCache(name, operation) {
+    const db = await openThreadCache(name);
+    try {
+      return await operation(db);
+    } catch (error) {
+      if (error?.name === 'InvalidStateError') {
+        threadCachePool.evict(name, db);
+      }
+      throw error;
+    }
   }
 
   async function readThreadCacheKeys() {
-    const db = await openThreadCache();
-    try {
-      return await idbRequest(
-        db.transaction(THREAD_CACHE_STORE, 'readonly').objectStore(THREAD_CACHE_STORE).getAllKeys(),
-      );
-    } finally {
-      db.close();
-    }
+    return withThreadCache(THREAD_CACHE_DB, (db) => idbRequest(
+      db.transaction(THREAD_CACHE_STORE, 'readonly').objectStore(THREAD_CACHE_STORE).getAllKeys(),
+    ));
   }
 
   function scheduleStaleCheck() {
@@ -7028,39 +7214,60 @@
   }
 
   // Backs the raw entries up to localStorage first; nothing is deleted if that fails.
-  async function removeStaleThreadsFromCache(ids) {
-    const db = await openThreadCache();
-    try {
-      const store = (mode) => db.transaction(THREAD_CACHE_STORE, mode).objectStore(THREAD_CACHE_STORE);
-      const entries = [];
-      for (const id of ids) {
-        const value = await idbRequest(store('readonly').get(id));
-        if (value === undefined) continue;
-        if (!(value instanceof ArrayBuffer || ArrayBuffer.isView(value))) {
-          throw new Error(`Unexpected Zapia cache entry format for ${id}.`);
-        }
-        entries.push({ id, base64: bytesToBase64(value) });
+  async function removeStaleThreadsFromCacheWithDb(db, ids, {
+    storage = typeof window !== 'undefined' ? window.localStorage : null,
+    storeName = THREAD_CACHE_STORE,
+    backupKey = STALE_BACKUP_KEY,
+  } = {}) {
+    if (!ids.length) return;
+    const readStore = db.transaction(storeName, 'readonly').objectStore(storeName);
+    const values = await Promise.all(ids.map((id) => idbRequest(readStore.get(id))));
+    const entries = [];
+    for (let index = 0; index < ids.length; index += 1) {
+      const id = ids[index];
+      const value = values[index];
+      if (value === undefined) continue;
+      if (!(value instanceof ArrayBuffer || ArrayBuffer.isView(value))) {
+        throw new Error(`Unexpected Zapia cache entry format for ${id}.`);
       }
-      window.localStorage.setItem(
-        STALE_BACKUP_KEY,
-        JSON.stringify({ savedAt: new Date().toISOString(), entries }),
-      );
-      await new Promise((resolve, reject) => {
-        const tx = db.transaction(THREAD_CACHE_STORE, 'readwrite');
-        const os = tx.objectStore(THREAD_CACHE_STORE);
-        for (const id of ids) os.delete(id);
-        tx.oncomplete = resolve;
-        tx.onerror = () => reject(tx.error);
-        tx.onabort = () => reject(tx.error);
-      });
-    } finally {
-      db.close();
+      entries.push({ id, base64: bytesToBase64(value) });
     }
+    storage.setItem(
+      backupKey,
+      JSON.stringify({ savedAt: new Date().toISOString(), entries }),
+    );
+    await new Promise((resolve, reject) => {
+      const tx = db.transaction(storeName, 'readwrite');
+      const os = tx.objectStore(storeName);
+      for (const id of ids) os.delete(id);
+      tx.oncomplete = resolve;
+      tx.onerror = () => reject(tx.error);
+      tx.onabort = () => reject(tx.error);
+    });
+  }
+
+  async function removeStaleThreadsFromCache(ids) {
+    if (!ids.length) return;
+    return withThreadCache(THREAD_CACHE_DB, (db) => removeStaleThreadsFromCacheWithDb(db, ids));
+  }
+
+  function prepareCandidateTitles(titles) {
+    const unique = new Set();
+    for (const title of titles) {
+      if (title && title.length >= 2) unique.add(title);
+    }
+    return [...unique].sort((a, b) => b.length - a.length);
   }
 
   // The sidebar draws chat titles from the same cache record, so the title of a stale chat
   // appears as text inside its raw bytes. The longest known title found there wins.
-  function titleFromCacheText(text, titles) {
+  function titleFromCacheText(text, titles, { sorted = false } = {}) {
+    if (sorted) {
+      for (const title of titles) {
+        if (title && title.length >= 2 && text.includes(title)) return title;
+      }
+      return null;
+    }
     let best = null;
     for (const title of titles) {
       if (title && title.length >= 2 && text.includes(title) && (!best || title.length > best.length)) best = title;
@@ -7068,24 +7275,25 @@
     return best;
   }
 
+  async function readStaleThreadTitles(db, ids, candidateTitles, { storeName = THREAD_CACHE_STORE } = {}) {
+    if (!ids.length) return [];
+    const store = db.transaction(storeName, 'readonly').objectStore(storeName);
+    const values = await Promise.all(ids.map((id) => idbRequest(store.get(id))));
+    const known = prepareCandidateTitles(candidateTitles);
+    const decoder = new TextDecoder('utf-8');
+    return ids.map((id, index) => {
+      const value = values[index];
+      const bytes = value instanceof ArrayBuffer
+        ? new Uint8Array(value)
+        : ArrayBuffer.isView(value) ? new Uint8Array(value.buffer, value.byteOffset, value.byteLength) : null;
+      return { id, title: bytes ? titleFromCacheText(decoder.decode(bytes), known, { sorted: true }) : null };
+    });
+  }
+
   async function staleThreadTitles(ids) {
-    const db = await openThreadCache();
-    try {
-      const store = db.transaction(THREAD_CACHE_STORE, 'readonly').objectStore(THREAD_CACHE_STORE);
-      const known = [...knownChats.map((chat) => chat.title), ...retainedTitles];
-      const decoder = new TextDecoder('utf-8');
-      const found = [];
-      for (const id of ids) {
-        const value = await idbRequest(store.get(id));
-        const bytes = value instanceof ArrayBuffer
-          ? new Uint8Array(value)
-          : ArrayBuffer.isView(value) ? new Uint8Array(value.buffer, value.byteOffset, value.byteLength) : null;
-        found.push({ id, title: bytes ? titleFromCacheText(decoder.decode(bytes), known) : null });
-      }
-      return found;
-    } finally {
-      db.close();
-    }
+    if (!ids.length) return [];
+    const candidates = [...knownChats.map((chat) => chat.title), ...retainedTitles];
+    return withThreadCache(THREAD_CACHE_DB, (db) => readStaleThreadTitles(db, ids, candidates));
   }
 
   async function purgeStaleThreads() {
@@ -7303,13 +7511,19 @@
     installRadarProtection();
     installRadarKeyboardNavigation();
     installBrowserTabTitleSync();
-    every(() => {
-      if (!document.hidden) void refreshPendingReplies();
-    }, 2000);
+    const pendingRepliesPoller = createVisibilityPoller(refreshPendingReplies, 2000, {
+      doc: document,
+      signal: lifetime.signal,
+      setIntervalFn: every,
+      clearIntervalFn: (id) => {
+        window.clearInterval(id);
+        ownedIntervals.delete(id);
+      },
+    });
+    pendingRepliesPoller.start();
     every(() => {
       if (!document.hidden) reconcileCatalogue();
     }, 1000);
-    if (!document.hidden) void refreshPendingReplies();
     if (knownChats.length) renderManagerPanel();
     installSidebarWheelGuard();
     installVisibilitySync();
