@@ -585,9 +585,26 @@
   }
 
   function selectRootChatRows(candidates) {
-    return candidates.filter((row) =>
-      !candidates.some((other) => other !== row && other.contains(row)),
+    if (candidates.length <= 1) return [...candidates];
+
+    const hasParentPointers = candidates.every(
+      (row) => row && ('parentElement' in row || 'parentNode' in row),
     );
+    if (!hasParentPointers) {
+      return candidates.filter((row) =>
+        !candidates.some((other) => other !== row && other.contains(row)),
+      );
+    }
+
+    const candidateSet = new Set(candidates);
+    return candidates.filter((row) => {
+      let ancestor = row.parentElement ?? row.parentNode ?? null;
+      while (ancestor) {
+        if (candidateSet.has(ancestor)) return false;
+        ancestor = ancestor.parentElement ?? ancestor.parentNode ?? null;
+      }
+      return true;
+    });
   }
 
   function isManagedNode(node) {
@@ -596,6 +613,20 @@
     return Boolean(
       element?.closest?.('[data-zapia-manager-control]'),
     );
+  }
+
+  function hasExternalMutation(records) {
+    return records.some((record) => {
+      if (isManagedNode(record.target)) return false;
+      if (record.type === 'childList') {
+        const changedNodes = [
+          ...(record.addedNodes ?? []),
+          ...(record.removedNodes ?? []),
+        ];
+        return changedNodes.length === 0 || changedNodes.some((node) => !isManagedNode(node));
+      }
+      return true;
+    });
   }
 
   function needsRemount(records) {
@@ -2620,6 +2651,7 @@
     selectedChats,
     assertChatTitle,
     isManagedNode,
+    hasExternalMutation,
     needsRemount,
     shouldShowChatManager,
     requestZapiaCacheRecovery,
@@ -2707,12 +2739,17 @@
     return id;
   }
 
+  let syncLoopTimer = null;
+
   function disposeRuntime() {
     if (lifetime.signal.aborted) return;
     if (chatActionDepth > 0) {
       throw new Error('Wait for the native chat action to finish before replacing the userscript.');
     }
     lifetime.abort();
+    syncLoopTimer = null;
+    browserTabTitleTimer = null;
+    browserTabTitleScheduled = false;
     notificationCenter.dispose();
     for (const id of ownedTimeouts) window.clearTimeout(id);
     for (const id of ownedIntervals) window.clearInterval(id);
@@ -2867,29 +2904,41 @@
     return true;
   }
 
-  function semanticSidebarNavigationVisible() {
-    return [...document.querySelectorAll('flt-semantics[role="button"]')].some((node) => {
-      const rect = node.getBoundingClientRect();
-      return rect.left < 300 && isNavigationActionLabel(semanticLabel(node));
+  function semanticSidebarNavigationVisible(buttonNodes = null) {
+    const buttons = buttonNodes ?? [...document.querySelectorAll('flt-semantics[role="button"]')];
+    return buttons.some((node) => {
+      if (!isNavigationActionLabel(semanticLabel(node))) return false;
+      return node.getBoundingClientRect().left < 300;
     });
   }
 
-  function releaseFlutterTapOverlay() {
+  function readFlutterTapOverlayPlan(buttonNodes = null) {
     const overlay = document.querySelector('flt-semantics-host > flt-semantics > flt-semantics[flt-tappable]');
-    if (!overlay) return;
+    if (!overlay) return null;
 
-    if (shouldReleaseFlutterTapOverlay({
+    const shouldRelease = shouldReleaseFlutterTapOverlay({
       rect: overlay.getBoundingClientRect(),
       viewportWidth: innerWidth,
       viewportHeight: innerHeight,
       role: overlay.getAttribute('role'),
       label: overlay.getAttribute('aria-label'),
-      hasSidebarNavigation: semanticSidebarNavigationVisible(),
-    })) {
+      hasSidebarNavigation: semanticSidebarNavigationVisible(buttonNodes),
+    });
+
+    return { overlay, shouldRelease };
+  }
+
+  function applyFlutterTapOverlayPlan(plan) {
+    if (!plan) return;
+    const { overlay, shouldRelease } = plan;
+
+    if (shouldRelease) {
       if (!('zapiaManagerOriginalPointerEvents' in overlay.dataset)) {
         overlay.dataset.zapiaManagerOriginalPointerEvents = overlay.style.pointerEvents;
       }
-      overlay.style.pointerEvents = 'none';
+      if (overlay.style.pointerEvents !== 'none') {
+        overlay.style.pointerEvents = 'none';
+      }
       return;
     }
 
@@ -2897,6 +2946,10 @@
       overlay.style.pointerEvents = overlay.dataset.zapiaManagerOriginalPointerEvents;
       delete overlay.dataset.zapiaManagerOriginalPointerEvents;
     }
+  }
+
+  function releaseFlutterTapOverlay(buttonNodes = null) {
+    applyFlutterTapOverlayPlan(readFlutterTapOverlayPlan(buttonNodes));
   }
 
   function chatIdentity(row) {
@@ -2918,8 +2971,9 @@
       || `text:${cleanChatTitle(rawText)}`;
   }
 
-  function fallbackSidebarViewport() {
-    const divider = [...document.querySelectorAll('flt-semantics')].find((node) => {
+  function fallbackSidebarViewport(allSemantics = null) {
+    const nodes = allSemantics ?? [...document.querySelectorAll('flt-semantics')];
+    const divider = nodes.find((node) => {
       if (
         node.children.length !== 0
         || normalizeSpace(node.textContent) !== ''
@@ -2959,12 +3013,12 @@
     } : null;
   }
 
-  function getChatViewport() {
-    const nav = document.querySelector(
-      'flt-semantics[aria-label="Menu de navegação"]',
-    );
+  function getChatViewport(allSemantics = null) {
+    const nav = allSemantics
+      ? allSemantics.find((node) => node.getAttribute('aria-label') === 'Menu de navegação')
+      : document.querySelector('flt-semantics[aria-label="Menu de navegação"]');
 
-    if (!nav) return fallbackSidebarViewport();
+    if (!nav) return fallbackSidebarViewport(allSemantics);
 
     const navRect = nav.getBoundingClientRect();
 
@@ -2972,41 +3026,29 @@
       ...nav.querySelectorAll('flt-semantics[role="button"]'),
     ];
 
-    const primaryBottom = buttons.reduce((bottom, button) => {
+    let primaryBottom = HEADER_CLIP_TOP;
+    let detectedProfileTop = window.innerHeight;
+
+    for (const button of buttons) {
       const label = normalizeSpace(
         button.textContent
         || button.getAttribute('aria-label')
         || '',
       );
 
-      if (isPrimaryNavigationLabel(label)) {
-        return Math.max(
-          bottom,
-          button.getBoundingClientRect().bottom,
-        );
-      }
+      const isPrimary = isPrimaryNavigationLabel(label);
+      const isProfile = EMAIL_PATTERN.test(label);
+      if (!isPrimary && !isProfile) continue;
 
-      return bottom;
-    }, HEADER_CLIP_TOP);
-
-    const detectedProfileTop = buttons.reduce((top, button) => {
       const rect = button.getBoundingClientRect();
-
-      const label = normalizeSpace(
-        button.textContent
-        || button.getAttribute('aria-label')
-        || '',
-      );
-
-      if (
-        rect.left > navRect.left + 5
-        && EMAIL_PATTERN.test(label)
-      ) {
-        return Math.min(top, rect.top - PROFILE_BAR_PADDING);
+      if (isPrimary) {
+        primaryBottom = Math.max(primaryBottom, rect.bottom);
       }
+      if (isProfile && rect.left > navRect.left + 5) {
+        detectedProfileTop = Math.min(detectedProfileTop, rect.top - PROFILE_BAR_PADDING);
+      }
+    }
 
-      return top;
-    }, window.innerHeight);
     const profileTop = safeProfileTop(detectedProfileTop, window.innerHeight);
 
     return {
@@ -3062,8 +3104,8 @@
       ),
     ].some((element) => {
       if (
-        !isVisible(element)
-        || !isHoverActionLabel(semanticLabel(element))
+        !isHoverActionLabel(semanticLabel(element))
+        || !isVisible(element)
       ) {
         return false;
       }
@@ -3075,21 +3117,31 @@
     });
   }
 
-  function discoverChatRows(viewport = getChatViewport(), clip = true) {
-    const candidates = [
-      ...document.querySelectorAll(
-        CHAT_ROW_SELECTORS.join(','),
-      ),
-    ]
-      .filter((row) =>
-        isVisible(row)
-        && !row.closest('[data-zapia-manager-control]'),
-      )
-      .filter((row) => normalizeSpace(row.textContent).length > 0)
-      .filter((row) => isFlutterChatRow(row, viewport, clip));
+  function discoverChatRows(viewport = getChatViewport(), clip = true, rowRects = null) {
+    if (!viewport?.nav) return [];
+
+    const cachedRects = rowRects ?? new Map();
+    const candidates = [];
+
+    for (const row of viewport.nav.querySelectorAll('flt-semantics[role="button"]')) {
+      if (row.closest('[data-zapia-manager-control]')) continue;
+      const rawText = normalizeSpace(row.textContent);
+      if (rawText.length === 0) continue;
+
+      const label = rawText || normalizeSpace(row.getAttribute('aria-label') || '');
+      if (isNavigationActionLabel(label) || isHoverActionLabel(label)) continue;
+      if (!isVisible(row)) continue;
+
+      const rowRect = row.getBoundingClientRect();
+      if (rowRect.height < 20 || rowRect.height > 100) continue;
+      if (clip && (rowRect.top < viewport.top || rowRect.bottom > viewport.bottom)) continue;
+
+      cachedRects.set(row, rowRect);
+      candidates.push(row);
+    }
 
     return selectRootChatRows(candidates).sort(
-      (first, second) => first.getBoundingClientRect().top - second.getBoundingClientRect().top,
+      (first, second) => cachedRects.get(first).top - cachedRects.get(second).top,
     );
   }
 
@@ -3128,34 +3180,36 @@
     );
   }
 
+  const BROWSER_TAB_TITLE_THROTTLE_MS = 250;
   let browserTabTitleObserver = null;
   let browserTabTitleScheduled = false;
+  let browserTabTitleTimer = null;
+  let lastBrowserTabTitleSyncAt = 0;
 
-  function currentChatHeaderTitle() {
+  function currentChatHeaderTitle(buttonNodes = null) {
     const heading = [...document.querySelectorAll('h1, h2, h3')].find((element) =>
       isVisible(element) && isChatHeaderGeometry(element.getBoundingClientRect()),
     );
     if (heading) return cleanChatTitle(normalizeSpace(heading.textContent));
 
-    const header = semanticButtons().find((element) => {
-      const rect = element.getBoundingClientRect();
-      return isChatHeaderGeometry(rect)
-        && /informações do chat/iu.test(element.getAttribute('aria-description') ?? '');
-    });
+    const buttons = buttonNodes ?? [...document.querySelectorAll('flt-semantics[role="button"]')];
+    const header = buttons.find((element) =>
+      /informações do chat/iu.test(element.getAttribute('aria-description') ?? '')
+      && !element.closest('[data-zapia-manager-control]')
+      && isVisible(element)
+      && isChatHeaderGeometry(element.getBoundingClientRect()),
+    );
     return header ? cleanChatTitle(normalizeSpace(header.textContent)) : '';
   }
 
-  function getActiveChatTitleForBrowserTab() {
-    const headerTitle = currentChatHeaderTitle();
+  function getActiveChatTitleForBrowserTab(headerTitleOverride = null, buttonNodes = null) {
+    const headerTitle = headerTitleOverride ?? currentChatHeaderTitle(buttonNodes);
     if (headerTitle) return headerTitle.slice(0, 120);
 
     const prefix = 'Informações do chat';
+    const buttons = buttonNodes ?? [...document.querySelectorAll('flt-semantics[role="button"]')];
 
-    const candidates = [
-      ...document.querySelectorAll(
-        'flt-semantics[role="button"]',
-      ),
-    ]
+    const candidates = buttons
       .map((node) =>
         normalizeSpace(
           node.textContent
@@ -3178,41 +3232,62 @@
     ).trim().slice(0, 120);
   }
 
-  function syncBrowserTabTitle() {
-    const nextTitle = browserTabTitle(getActiveChatTitleForBrowserTab());
+  function cancelBrowserTabTitleTimer() {
+    if (browserTabTitleTimer !== null) {
+      window.clearTimeout(browserTabTitleTimer);
+      ownedTimeouts.delete(browserTabTitleTimer);
+      browserTabTitleTimer = null;
+    }
+    browserTabTitleScheduled = false;
+  }
+
+  function applyBrowserTabTitle(activeTitle) {
+    cancelBrowserTabTitleTimer();
+    lastBrowserTabTitleSyncAt = Date.now();
+    const nextTitle = browserTabTitle(activeTitle);
 
     if (document.title !== nextTitle) {
       document.title = nextTitle;
     }
   }
 
+  function syncBrowserTabTitle(activeTitleOverride = null) {
+    const activeTitle = activeTitleOverride ?? getActiveChatTitleForBrowserTab();
+    applyBrowserTabTitle(activeTitle);
+  }
+
   function scheduleBrowserTabTitleSync() {
-    if (browserTabTitleScheduled) return;
+    if (browserTabTitleScheduled || lifetime.signal.aborted || document.hidden) return;
 
     browserTabTitleScheduled = true;
+    const elapsed = Date.now() - lastBrowserTabTitleSyncAt;
+    const delay = Math.max(0, BROWSER_TAB_TITLE_THROTTLE_MS - elapsed);
 
-    frame(() => {
+    browserTabTitleTimer = later(() => {
+      browserTabTitleTimer = null;
       browserTabTitleScheduled = false;
-      syncBrowserTabTitle();
-    });
+      if (!document.hidden) syncBrowserTabTitle();
+    }, delay);
   }
 
   function installBrowserTabTitleSync() {
     if (browserTabTitleObserver) return;
 
     const start = () => {
-      if (!document.documentElement) {
+      const target = document.querySelector('flt-semantics-host') || document.body;
+      if (!target) {
         later(start, 50);
         return;
       }
 
-      browserTabTitleObserver = new MutationObserver(
-        scheduleBrowserTabTitleSync,
-      );
+      browserTabTitleObserver = new MutationObserver((records) => {
+        if (document.hidden || !hasExternalMutation(records)) return;
+        scheduleBrowserTabTitleSync();
+      });
       ownedObservers.add(browserTabTitleObserver);
 
       browserTabTitleObserver.observe(
-        document.documentElement,
+        target,
         {
           childList: true,
           subtree: true,
@@ -3221,18 +3296,11 @@
           attributeFilter: [
             'aria-label',
             'role',
-            'class',
-            'style',
           ],
         },
       );
 
       scheduleBrowserTabTitleSync();
-
-      every(
-        syncBrowserTabTitle,
-        500,
-      );
     };
 
     start();
@@ -3327,16 +3395,19 @@
     ].filter(isVisible);
   }
 
-  function visibleSemanticMenuAction(pattern) {
-    return semanticButtons().filter((element) => {
+  function visibleSemanticMenuAction(pattern, buttonNodes = null) {
+    const buttons = buttonNodes ?? [...document.querySelectorAll('flt-semantics[role="button"]')];
+    return buttons.filter((element) => {
       const group = element.parentElement;
 
       return group?.getAttribute('role') === 'group'
-        && pattern.test(semanticLabel(element));
+        && pattern.test(semanticLabel(element))
+        && !element.closest('[data-zapia-manager-control]')
+        && isVisible(element);
     }).at(-1) ?? null;
   }
 
-  function visibleMenuAction(pattern) {
+  function visibleMenuAction(pattern, buttonNodes = null) {
     for (const menu of visibleMenus()) {
       const action = [
         ...menu.querySelectorAll(
@@ -3354,7 +3425,7 @@
       if (action) return action;
     }
 
-    return visibleSemanticMenuAction(pattern);
+    return visibleSemanticMenuAction(pattern, buttonNodes);
   }
 
   function nativeRenameInput() {
@@ -3667,7 +3738,8 @@
     window.addEventListener('popstate', syncChatInfoTitleCopyButton, { signal: lifetime.signal });
 
     if (document.body && typeof MutationObserver !== 'undefined') {
-      const observer = new MutationObserver(() => {
+      const observer = new MutationObserver((records) => {
+        if (document.hidden || !isChatInfoPath(location.pathname) || !hasExternalMutation(records)) return;
         syncChatInfoTitleCopyButton();
       });
       observer.observe(document.body, { childList: true, subtree: true });
@@ -3675,7 +3747,6 @@
     }
 
     syncChatInfoTitleCopyButton();
-    every(syncChatInfoTitleCopyButton, 500);
   }
 
   async function dismissNativeMenu() {
@@ -3830,28 +3901,64 @@
     chatIdButton = null;
   }
 
-  function syncChatIdButton() {
-    if (lifetime.signal.aborted) return;
-    const navRight = getChatViewport()?.nav?.getBoundingClientRect().right ?? 280;
-    const nodes = [...document.querySelectorAll('flt-semantics')];
+  function readChatIdButtonPlan({
+    viewport = getChatViewport(),
+    allSemantics = null,
+    title = undefined,
+    radarOpen = isRadarOverlayOpen(),
+    hasRenameMenu = undefined,
+    buttonNodes = null,
+  } = {}) {
+    if (lifetime.signal.aborted) return null;
+    const navRight = viewport?.navRect?.right ?? 280;
+    const nodes = allSemantics ?? [...document.querySelectorAll('flt-semantics')];
     const composerTops = nodes
       .filter((node) => semanticLabel(node).startsWith('Adicionar anexo'))
       .map((node) => node.getBoundingClientRect().top);
-    const title = currentChatHeaderTitle();
-    if (!composerTops.length || !title || isRadarOverlayOpen() || visibleMenuAction(MENU_RENAME_ACTION)) {
-      removeChatIdButton();
-      return;
+    const activeTitle = title !== undefined ? title : currentChatHeaderTitle(buttonNodes);
+    const renameMenuOpen = hasRenameMenu !== undefined
+      ? hasRenameMenu
+      : Boolean(visibleMenuAction(MENU_RENAME_ACTION, buttonNodes));
+    if (!composerTops.length || !activeTitle || radarOpen || renameMenuOpen) {
+      return { remove: true };
     }
     const composerTop = Math.min(...composerTops);
     const messages = nodes
+      .filter((node) => (node.getAttribute('aria-label') || node.textContent || '').trim().startsWith('Mensagem de Zapia'))
       .map((node) => ({ node, rect: node.getBoundingClientRect() }))
-      .filter(({ node, rect }) => (node.getAttribute('aria-label') || node.textContent || '').trim().startsWith('Mensagem de Zapia')
-        && rect.left >= navRight && rect.bottom > CHAT_HEADER_BOTTOM && rect.top < composerTop)
+      .filter(({ rect }) => rect.left >= navRight && rect.bottom > CHAT_HEADER_BOTTOM && rect.top < composerTop)
       .sort((a, b) => a.rect.top - b.rect.top);
     const labels = messages.map(({ node }) => node.getAttribute('aria-label') || node.textContent || '');
     const id = latestChatIdMention(labels);
     const route = new URL(location.href).searchParams.get('pulsusNumber');
-    requestTitleSuggestion(route, labels.map((label) => `${label.length}:${label.slice(-60)}`).join('|'));
+    const signature = labels.map((label) => `${label.length}:${label.slice(-60)}`).join('|');
+    const right = messages.length ? Math.max(...messages.map(({ rect }) => rect.right)) : window.innerWidth - 24;
+    return {
+      remove: false,
+      title: activeTitle,
+      id,
+      route,
+      signature,
+      composerTop,
+      right,
+    };
+  }
+
+  function applyChatIdButtonPlan(plan) {
+    if (!plan || lifetime.signal.aborted) return;
+    if (plan.remove) {
+      removeChatIdButton();
+      return;
+    }
+    const {
+      title,
+      id,
+      route,
+      signature,
+      composerTop,
+      right,
+    } = plan;
+    requestTitleSuggestion(route, signature);
     const suggested = titleSuggestion?.route === route && titleSuggestion.title
       && !sameChatTitle(title, titleSuggestion.title) ? titleSuggestion.title : null;
     // A suggested title (applied or not) already settles the chat's id; falling back to the
@@ -3937,9 +4044,12 @@
         ? `Use the title the assistant suggested: ${action.value}`
         : `Set the id of this chat to [${action.value}], keeping its emoji prefix`;
     }
-    const right = messages.length ? Math.max(...messages.map(({ rect }) => rect.right)) : window.innerWidth - 24;
     chatIdButton.style.right = `${Math.max(8, window.innerWidth - Math.min(right, window.innerWidth - 8))}px`;
     chatIdButton.style.bottom = `${Math.max(8, window.innerHeight - composerTop + 10)}px`;
+  }
+
+  function syncChatIdButton() {
+    applyChatIdButtonPlan(readChatIdButtonPlan());
   }
 
   async function deleteChat(row, expectedOverride = '') {
@@ -4038,13 +4148,13 @@
 
   let radarOverlayDetected = false;
   let radarInteractionActive = false;
-  let radarProtectionInterval = null;
+  let radarProtectionInstalled = false;
 
-  function detectRadarOverlay() {
+  function detectRadarOverlay(buttonNodes = null) {
     let hasCloseButton = false;
     let hasRadarPrompt = false;
 
-    const buttons = document.querySelectorAll(
+    const buttons = buttonNodes ?? document.querySelectorAll(
       'flt-semantics[role="button"]',
     );
 
@@ -4108,8 +4218,8 @@
     return null;
   }
 
-  function refreshRadarOverlayState() {
-    const detected = detectRadarOverlay();
+  function refreshRadarOverlayState(buttonNodes = null) {
+    const detected = detectRadarOverlay(buttonNodes);
 
     if (detected) {
       radarOverlayDetected = true;
@@ -4216,7 +4326,8 @@
   }
 
   function installRadarProtection() {
-    if (radarProtectionInterval) return;
+    if (radarProtectionInstalled) return;
+    radarProtectionInstalled = true;
 
     const handlePointerDown = (event) => {
       const kind = radarTargetKind(event.target);
@@ -4268,11 +4379,6 @@
     );
 
     refreshRadarOverlayState();
-
-    radarProtectionInterval = every(
-      refreshRadarOverlayState,
-      500,
-    );
   }
 
   async function runCurrentChatShortcut(action) {
@@ -4716,10 +4822,18 @@
     }
   }
 
-  function nativeChatRecord(row) {
+  function nativeChatRecord(row, rowRects = null, groupOrigins = null) {
     const group = row.parentElement;
     const bounds = nativeSections.get(group);
-    const position = row.getBoundingClientRect().top - group.getBoundingClientRect().top + group.scrollTop;
+    const rowTop = rowRects?.get(row)?.top ?? row.getBoundingClientRect().top;
+    let groupOrigin;
+    if (groupOrigins?.has(group)) {
+      groupOrigin = groupOrigins.get(group);
+    } else {
+      groupOrigin = group.getBoundingClientRect().top - group.scrollTop;
+      groupOrigins?.set(group, groupOrigin);
+    }
+    const position = rowTop - groupOrigin;
     return {
       id: chatIdentity(row), title: chatTitle(row),
       pinned: pinnedBetweenSections(position, bounds?.start, bounds?.end),
@@ -4729,7 +4843,11 @@
   function collectSidebarChats() {
     const viewport = getChatViewport();
     captureNativeSections(viewport);
-    return discoverChatRows(viewport, false).map(nativeChatRecord);
+    const rowRects = new Map();
+    const groupOrigins = new Map();
+    return discoverChatRows(viewport, false, rowRects).map(
+      (row) => nativeChatRecord(row, rowRects, groupOrigins),
+    );
   }
 
   function sidebarSignature() {
@@ -5189,7 +5307,7 @@
     return (await fetch(url, { signal: lifetime.signal })).status;
   }
 
-  function renderManagerPanel({ focusKey: requestedFocusKey = null } = {}) {
+  function renderManagerPanel({ skipLayoutSync = false, previousScroll = null, focusKey: requestedFocusKey = null } = {}) {
     let panel = document.querySelector('[data-zapia-manager-panel]');
     if (!panel) {
       panel = createManagedSurface('section', {
@@ -5200,7 +5318,7 @@
       panel.setAttribute('aria-labelledby', 'zapia-manager-panel-title');
       document.body.append(panel);
     }
-    syncNativeSidebarLayout();
+    if (!skipLayoutSync) syncNativeSidebarLayout();
     const minimized = preferences.panel.minimized;
     if (minimized) notificationCenter.closeDrawer();
     panel.classList.toggle('is-minimized', minimized);
@@ -5231,7 +5349,8 @@
       }
       return;
     }
-    const previousScroll = panel.querySelector('.zapia-manager-chat-list')?.scrollTop
+    const restoredScroll = previousScroll
+      ?? panel.querySelector('.zapia-manager-chat-list')?.scrollTop
       ?? restoredState?.listScroll ?? 0;
     const capturedFocus = captureFocusSnapshot(panel);
     const focusSnapshot = requestedFocusKey
@@ -5534,7 +5653,7 @@
         list.append(option);
       }
       panel.append(list);
-      list.scrollTop = previousScroll;
+      list.scrollTop = restoredScroll;
       list.addEventListener('scroll', () => closeRowMenu({ restoreFocus: false }), { passive: true });
 
       if (selectedChatIds.size) {
@@ -5669,21 +5788,23 @@
     selectedChatIds.delete(id);
     if (activeCatalogueId === id) activeCatalogueId = null;
   }
-  function syncNativeSidebarLayout() {
-    const panel = document.querySelector('[data-zapia-manager-panel]');
-    if (!panel) return;
-    const viewport = getChatViewport();
-    if (nativeNavigationAtHome(viewport)) {
-      sidebarTopOffset = viewport.top - viewport.navRect.top;
+  function readNativeSidebarLayoutPlan({
+    viewport = getChatViewport(),
+    navAtHome = undefined,
+    radarOpen = isRadarOverlayOpen(),
+    renameMenuActionRect = undefined,
+    buttonNodes = null,
+    requirePanel = false,
+  } = {}) {
+    if (requirePanel && !document.querySelector('[data-zapia-manager-panel]')) {
+      return null;
     }
-    if (activeCatalogueUrl !== location.href) {
-      activeCatalogueUrl = location.href;
-      if (!chatActionDepth) activeCatalogueId = null;
-    }
+    const atHome = navAtHome !== undefined ? navAtHome : nativeNavigationAtHome(viewport);
+    const nextSidebarTopOffset = atHome && viewport ? viewport.top - viewport.navRect.top : sidebarTopOffset;
     const bounds = viewport
       ? sidebarPlacement(
         viewport.navRect,
-        viewport.nav ? sidebarTopOffset : viewport.top - viewport.navRect.top,
+        viewport.nav ? nextSidebarTopOffset : viewport.top - viewport.navRect.top,
         viewport.bottom,
         innerWidth,
         innerHeight,
@@ -5693,26 +5814,60 @@
     const nativeEntry = focused instanceof Element
       && !focused.closest('[data-zapia-manager-control]')
       && isEditableTarget(focused)
-      && viewport
+      && Boolean(viewport)
       && focused.getBoundingClientRect().left < viewport.navRect.right;
-    const action = visibleMenuAction(MENU_RENAME_ACTION);
-    const menuOverlaps = Boolean(bounds && action && rectanglesOverlap(bounds, action.getBoundingClientRect()));
-    panel.classList.toggle('is-sidebar-hidden', !bounds || isRadarOverlayOpen() || nativeEntry || menuOverlaps);
-    if (bounds) {
+    let actionRect = renameMenuActionRect;
+    if (actionRect === undefined) {
+      const action = visibleMenuAction(MENU_RENAME_ACTION, buttonNodes);
+      actionRect = action ? action.getBoundingClientRect() : null;
+    }
+    const menuOverlaps = Boolean(bounds && actionRect && rectanglesOverlap(bounds, actionRect));
+    const hidden = !bounds || radarOpen || nativeEntry || menuOverlaps;
+    const shouldScrollHome = Boolean(
+      viewport?.nav && !preferences.panel.minimized && !atHome && !nativeEntry && !radarOpen
+      && !sidebarHomePending && !chatScanRunning && !chatActionDepth,
+    );
+    return {
+      atHome,
+      nextSidebarTopOffset,
+      bounds,
+      hidden,
+      shouldScrollHome,
+    };
+  }
+
+  function applyNativeSidebarLayoutPlan(plan) {
+    if (!plan) return;
+    const panel = document.querySelector('[data-zapia-manager-panel]');
+    if (!panel) return;
+    if (plan.atHome) {
+      sidebarTopOffset = plan.nextSidebarTopOffset;
+    }
+    if (activeCatalogueUrl !== location.href) {
+      activeCatalogueUrl = location.href;
+      if (!chatActionDepth) activeCatalogueId = null;
+    }
+    panel.classList.toggle('is-sidebar-hidden', plan.hidden);
+    if (plan.bounds) {
       for (const [name, value] of Object.entries({
-        left: `${bounds.left}px`, top: `${bounds.top}px`,
-        width: `${bounds.width}px`, height: `${bounds.height}px`,
+        left: `${plan.bounds.left}px`, top: `${plan.bounds.top}px`,
+        width: `${plan.bounds.width}px`, height: `${plan.bounds.height}px`,
       })) {
         if (panel.style[name] !== value) panel.style[name] = value;
       }
     }
-    if (viewport?.nav && !preferences.panel.minimized && !nativeNavigationAtHome(viewport) && !nativeEntry && !isRadarOverlayOpen()
-      && !sidebarHomePending && !chatScanRunning && !chatActionDepth) {
+    if (plan.shouldScrollHome) {
+      sidebarHomePending = true;
       void scrollSidebarToTop().catch((error) => toast(error.message, 'error')).finally(() => {
         sidebarHomePending = false;
         if (!lifetime.signal.aborted) syncNativeSidebarLayout();
       });
     }
+  }
+
+  function syncNativeSidebarLayout() {
+    const plan = readNativeSidebarLayoutPlan({ requirePanel: true });
+    applyNativeSidebarLayoutPlan(plan);
   }
 
   function installSidebarWheelGuard() {
@@ -5727,46 +5882,98 @@
     }, { capture: true, passive: false, signal: lifetime.signal });
   }
 
-  function mountControls() {
-    if (lifetime.signal.aborted) return;
-    syncNativeSidebarLayout();
+  function readMountControlsPlan({
+    viewport = getChatViewport(),
+    focusedTextEntry = hasFocusedTextEntry(),
+    radarOpen = isRadarOverlayOpen(),
+    sidebarLayoutPlan = null,
+  } = {}) {
+    const previousScroll = document.querySelector('[data-zapia-manager-panel] .zapia-manager-chat-list')?.scrollTop ?? null;
+    const layoutPlan = sidebarLayoutPlan ?? readNativeSidebarLayoutPlan({ viewport, radarOpen });
+    if (focusedTextEntry || radarOpen) {
+      return {
+        blocked: true,
+        viewport,
+        layoutPlan,
+        previousScroll,
+      };
+    }
 
-    if (apiSession && !chatScanStarted && !chatScanRunning && chatActionDepth === 0 && !getChatViewport()?.nav) {
+    const hasAccessibilityPlaceholder = Boolean(
+      document.querySelector('flt-semantics-placeholder[aria-label="Enable accessibility"]'),
+    );
+    const rowRects = new Map();
+    const rows = discoverChatRows(viewport, true, rowRects);
+    const hoverActionOpen = hasChatHoverAction(viewport);
+    captureNativeSections(viewport);
+    const groupOrigins = new Map();
+    const rowRecords = !chatScanRunning && !hoverActionOpen
+      ? rows.map((row) => nativeChatRecord(row, rowRects, groupOrigins))
+      : null;
+
+    return {
+      blocked: false,
+      viewport,
+      layoutPlan,
+      previousScroll,
+      hasAccessibilityPlaceholder,
+      rows,
+      hoverActionOpen,
+      rowRecords,
+    };
+  }
+
+  function applyMountControlsPlan(plan, { forceRender = false } = {}) {
+    if (!plan || lifetime.signal.aborted) return;
+    const {
+      blocked,
+      viewport,
+      layoutPlan,
+      previousScroll,
+      hasAccessibilityPlaceholder,
+      rows,
+      hoverActionOpen,
+      rowRecords,
+    } = plan;
+
+    if (apiSession && !chatScanStarted && !chatScanRunning && chatActionDepth === 0 && !viewport?.nav) {
       chatScanStarted = true;
       void scanAllChats().catch((error) => toast(error.message, 'error'));
     }
 
-    if (
-      hasFocusedTextEntry()
-      || isRadarOverlayOpen()
-    ) {
+    if (blocked) {
+      if (forceRender) {
+        renderManagerPanel({ skipLayoutSync: true, previousScroll });
+      }
+      applyNativeSidebarLayoutPlan(layoutPlan);
       return;
     }
 
-    enableFlutterSemantics();
-
-    const viewport = getChatViewport();
-    const rows = discoverChatRows(viewport);
-    const hoverActionOpen = hasChatHoverAction(viewport);
-    captureNativeSections(viewport);
+    if (hasAccessibilityPlaceholder) {
+      enableFlutterSemantics();
+    }
 
     if (!shouldShowChatManager(rows) && !knownChats.length) {
       if (!hoverActionOpen) {
         removeManagerPanel();
+      } else {
+        applyNativeSidebarLayoutPlan(layoutPlan);
       }
-
       return;
     }
 
     if (hoverActionOpen) {
-      if (knownChats.length) renderManagerPanel();
+      if (knownChats.length) {
+        renderManagerPanel({ skipLayoutSync: true, previousScroll });
+      }
+      applyNativeSidebarLayoutPlan(layoutPlan);
       return;
     }
 
-    if (!chatScanRunning) {
+    if (!chatScanRunning && rowRecords) {
       const merged = mergeChatList(
         knownChats,
-        rows.map(nativeChatRecord).filter(isOnServer),
+        rowRecords.filter(isOnServer),
       );
 
       if (merged.length !== knownChats.length
@@ -5780,7 +5987,13 @@
       void scanAllChats().catch((error) => toast(error.message, 'error'));
     }
 
-    renderManagerPanel();
+    renderManagerPanel({ skipLayoutSync: true, previousScroll });
+    applyNativeSidebarLayoutPlan(layoutPlan);
+  }
+
+  function mountControls() {
+    if (lifetime.signal.aborted) return;
+    applyMountControlsPlan(readMountControlsPlan());
   }
 
   function scheduleMount() {
@@ -5833,14 +6046,16 @@
     return next;
   }
 
-  function syncOpenThreadRead() {
+  function syncOpenThreadRead({ deferRender = false } = {}) {
     const id = new URL(location.href).searchParams.get('pulsusNumber');
-    if (!id || id === routeThreadId) return;
+    if (!id || id === routeThreadId) return false;
     routeThreadId = id;
     if ((unreadByThreadId.get(id) ?? 0) > 0) {
       unreadByThreadId = mergeUnreadCounts(unreadByThreadId, [], { openId: id });
-      renderManagerPanel();
+      if (!deferRender) renderManagerPanel();
+      return true;
     }
+    return false;
   }
   const SESSION_PARAMS = ['contact_number', 'device_id', 'user_email', 'auth_token'];
   let apiSession = null;
@@ -6045,26 +6260,33 @@
     return !keys || keys.has(matchKey(chat.title));
   }
 
+  let untitledRefreshPending = false;
+
   function reconcileCatalogue({ allowDuringScan = false } = {}) {
     if ((!allowDuringScan && chatScanRunning) || chatActionDepth > 0) return;
+    const key = `${chatListVersion}:${threadsVersion}`;
+    if (key === reconciledKey && !untitledRefreshPending) return;
+    const server = threadListFromPages([...threadPages.values()]);
+    const keys = server ? serverLabelKeys() : null;
     // Zapia delivers the generated title without refetching the list, so ask for it ourselves
     // while a new chat is untitled (every 4 s, at most 40 times).
-    if (threadListFromPages([...threadPages.values()]) && !serverLabelKeys()) {
+    if (server && !keys) {
+      untitledRefreshPending = true;
       if (apiSession && untitledRefreshes < 40 && Date.now() - lastUntitledRefresh >= 4000) {
         untitledRefreshes += 1;
         lastUntitledRefresh = Date.now();
         void fetchThreadChain().catch(() => {});
       }
-    } else {
-      untitledRefreshes = 0;
+      if (key === reconciledKey) return;
+      chainAttempts = 0;
+      reconciledKey = key;
+      return;
     }
-    const key = `${chatListVersion}:${threadsVersion}`;
-    if (key === reconciledKey) return;
-    const server = threadListFromPages([...threadPages.values()]);
-    if (!server) return;
+    untitledRefreshPending = false;
+    untitledRefreshes = 0;
+    if (key === reconciledKey || !server) return;
     chainAttempts = 0;
     reconciledKey = key;
-    if (!serverLabelKeys()) return;
 
     const { next, dropped } = reconcileChatList(knownChats, server.values());
     const signature = (list) => list.map((chat) => `${chat.id}|${chat.pinned}|${chat.threadId ?? ''}|${chat.duplicate ? 1 : 0}`).join('\n');
@@ -6460,6 +6682,28 @@
     );
   }
 
+  function cancelSyncLoopTimer() {
+    if (syncLoopTimer !== null) {
+      window.clearTimeout(syncLoopTimer);
+      ownedTimeouts.delete(syncLoopTimer);
+      syncLoopTimer = null;
+    }
+  }
+
+  function installVisibilitySync() {
+    document.addEventListener('visibilitychange', () => {
+      if (lifetime.signal.aborted) return;
+      if (document.hidden) {
+        cancelSyncLoopTimer();
+        cancelBrowserTabTitleTimer();
+        return;
+      }
+      reconcileCatalogue();
+      void refreshPendingReplies();
+      syncLoop();
+    }, { signal: lifetime.signal });
+  }
+
   function boot() {
     if (!location.pathname.startsWith('/chat')) return;
     console.info('[Zapia Manager] started', { version: SCRIPT_VERSION, path: location.pathname });
@@ -6469,7 +6713,12 @@
     installStyles();
     notificationCenter.mount();
     installChatInfoTitleCopy();
-    if (isChatInfoPath(location.pathname)) return;
+    if (isChatInfoPath(location.pathname)) {
+      every(() => {
+        if (!document.hidden) syncChatInfoTitleCopyButton();
+      }, 500);
+      return;
+    }
 
     installKeyboardShortcuts();
     installMessageClickGuard();
@@ -6477,23 +6726,75 @@
     installRadarProtection();
     installRadarKeyboardNavigation();
     installBrowserTabTitleSync();
-    every(refreshPendingReplies, 2000);
-    every(reconcileCatalogue, 1000);
-    void refreshPendingReplies();
+    every(() => {
+      if (!document.hidden) void refreshPendingReplies();
+    }, 2000);
+    every(() => {
+      if (!document.hidden) reconcileCatalogue();
+    }, 1000);
+    if (!document.hidden) void refreshPendingReplies();
     if (knownChats.length) renderManagerPanel();
     installSidebarWheelGuard();
-    syncNativeSidebarLayout();
+    installVisibilitySync();
     syncLoop();
   }
 
   function syncLoop() {
-    syncOpenThreadRead();
-    syncChatIdButton();
-    releaseFlutterTapOverlay();
-    if (!hasFocusedTextEntry() && !isRadarOverlayOpen()) mountControls();
-    else syncNativeSidebarLayout();
+    cancelSyncLoopTimer();
+    if (lifetime.signal.aborted || document.hidden) return;
 
-    later(syncLoop, 500);
+    // Phase 1: DOM reads only (no style/class/DOM mutations)
+    const openThreadReadChanged = syncOpenThreadRead({ deferRender: true });
+    const allSemantics = [...document.querySelectorAll('flt-semantics')];
+    const buttonNodes = allSemantics.filter((node) => node.getAttribute('role') === 'button');
+    refreshRadarOverlayState(buttonNodes);
+    const radarOpen = isRadarOverlayOpen();
+    const focusedTextEntry = hasFocusedTextEntry();
+    const viewport = getChatViewport(allSemantics);
+    const navAtHome = nativeNavigationAtHome(viewport);
+    const headerTitle = currentChatHeaderTitle(buttonNodes);
+    const activeTabTitle = getActiveChatTitleForBrowserTab(headerTitle, buttonNodes);
+    const renameMenuAction = visibleMenuAction(MENU_RENAME_ACTION, buttonNodes);
+    const renameMenuActionRect = renameMenuAction ? renameMenuAction.getBoundingClientRect() : null;
+    const tapOverlayPlan = readFlutterTapOverlayPlan(buttonNodes);
+    const chatIdPlan = readChatIdButtonPlan({
+      viewport,
+      allSemantics,
+      title: headerTitle,
+      radarOpen,
+      hasRenameMenu: Boolean(renameMenuAction),
+      buttonNodes,
+    });
+    const sidebarLayoutPlan = readNativeSidebarLayoutPlan({
+      viewport,
+      navAtHome,
+      radarOpen,
+      renameMenuActionRect,
+      buttonNodes,
+    });
+    const mountPlan = readMountControlsPlan({
+      viewport,
+      focusedTextEntry,
+      radarOpen,
+      sidebarLayoutPlan,
+    });
+
+    // Phase 2: DOM writes only (no geometry reads)
+    if (Date.now() - lastBrowserTabTitleSyncAt >= BROWSER_TAB_TITLE_THROTTLE_MS) {
+      applyBrowserTabTitle(activeTabTitle);
+    }
+    applyFlutterTapOverlayPlan(tapOverlayPlan);
+    applyChatIdButtonPlan(chatIdPlan);
+    applyMountControlsPlan(mountPlan, { forceRender: openThreadReadChanged });
+    if (isChatInfoPath(location.pathname)) {
+      syncChatInfoTitleCopyButton();
+    } else if (chatInfoTitleCopyButton) {
+      removeChatInfoTitleCopyButton();
+    }
+
+    if (!lifetime.signal.aborted && !document.hidden) {
+      syncLoopTimer = later(syncLoop, 500);
+    }
   }
   window.__zapiaManager = Object.freeze({
     version: SCRIPT_VERSION,
