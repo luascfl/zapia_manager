@@ -45,13 +45,13 @@ test('a delete candidate is safe only in a native menu', () => {
   assert.equal(manager.canActivateDeleteCandidate({ containerRole: 'menu', label: 'Salvar' }), false);
 });
 
-test('current-chat shortcuts accept both Alt and Alt+Shift chords while rejecting unmodified or browser keys', () => {
+test('current-chat shortcuts require exact Shift matching for delete while accepting Alt and Alt+Shift for prefixes', () => {
   assert.equal(manager.currentChatShortcut({ altKey: true, shiftKey: false, ctrlKey: false, metaKey: false, repeat: false, code: 'KeyC' }), 'prefix-check');
   assert.equal(manager.currentChatShortcut({ altKey: true, shiftKey: true, ctrlKey: false, metaKey: false, repeat: false, code: 'KeyC' }), 'prefix-check');
   assert.equal(manager.currentChatShortcut({ altKey: true, shiftKey: false, ctrlKey: false, metaKey: false, repeat: false, code: 'KeyY' }), 'prefix-yellow');
   assert.equal(manager.currentChatShortcut({ altKey: true, shiftKey: true, ctrlKey: false, metaKey: false, repeat: false, code: 'KeyY' }), 'prefix-yellow');
   assert.equal(manager.currentChatShortcut({ altKey: true, shiftKey: false, ctrlKey: false, metaKey: false, repeat: false, code: 'KeyX' }), 'delete');
-  assert.equal(manager.currentChatShortcut({ altKey: true, shiftKey: true, ctrlKey: false, metaKey: false, repeat: false, code: 'KeyX' }), 'delete');
+  assert.equal(manager.currentChatShortcut({ altKey: true, shiftKey: true, ctrlKey: false, metaKey: false, repeat: false, code: 'KeyX' }), null);
   assert.equal(manager.currentChatShortcut({ altKey: false, shiftKey: false, ctrlKey: true, metaKey: false, repeat: false, code: 'KeyC' }), null);
   assert.equal(manager.currentChatShortcut({ altKey: true, shiftKey: false, ctrlKey: false, metaKey: false, repeat: true, code: 'KeyX' }), null);
 });
@@ -977,6 +977,80 @@ test('deletion is offered only when the server answers 404 for the chat', () => 
   assert.equal(manager.shouldOfferChatDeletion(undefined), false);
 });
 
+test('toastDurationForKind keeps warning and error notices open for 10 seconds and info notices for 4.5 seconds', () => {
+  assert.equal(manager.toastDurationForKind('info'), 4500);
+  assert.equal(manager.toastDurationForKind('warning'), 10000);
+  assert.equal(manager.toastDurationForKind('error'), 10000);
+});
+
+test('deleteConfirmationSpec builds clear single-chat and batch confirmation copy', () => {
+  assert.deepEqual(manager.deleteConfirmationSpec(['Weekly sync']), {
+    title: 'Delete chat?',
+    message: 'This permanently removes this chat from Zapia and cannot be undone.',
+    items: ['Weekly sync'],
+  });
+
+  assert.deepEqual(manager.deleteConfirmationSpec(['Weekly sync', 'Project roadmap', 'Draft notes']), {
+    title: 'Delete 3 selected chats?',
+    message: 'This permanently removes these chats from Zapia and cannot be undone.',
+    items: ['Weekly sync', 'Project roadmap', 'Draft notes'],
+  });
+});
+
+test('writeClipboardText uses navigator.clipboard first and falls back to execCommand copy when clipboard rejects', async () => {
+  const written = [];
+  await manager.writeClipboardText('hello', {
+    clipboard: { writeText: async (value) => { written.push(value); } },
+    doc: null,
+  });
+  assert.deepEqual(written, ['hello']);
+
+  const events = [];
+  const fakeTextarea = {
+    value: '',
+    style: { cssText: '' },
+    setAttribute: (name, value) => events.push(['attr', name, value]),
+    select: () => events.push(['select', fakeTextarea.value]),
+    remove: () => events.push(['remove']),
+  };
+  const openDialog = {
+    append: (el) => events.push(['append-dialog', el === fakeTextarea]),
+  };
+  const fakeDoc = {
+    body: { append: () => events.push(['append-body']) },
+    querySelector: (selector) => (selector === 'dialog[open]' ? openDialog : null),
+    createElement: (tag) => {
+      assert.equal(tag, 'textarea');
+      return fakeTextarea;
+    },
+    execCommand: (cmd) => {
+      events.push(['execCommand', cmd]);
+      return true;
+    },
+  };
+
+  await manager.writeClipboardText('fallback text', {
+    clipboard: { writeText: async () => { throw new Error('NotAllowedError'); } },
+    doc: fakeDoc,
+  });
+
+  assert.deepEqual(events, [
+    ['attr', 'aria-hidden', 'true'],
+    ['append-dialog', true],
+    ['select', 'fallback text'],
+    ['execCommand', 'copy'],
+    ['remove'],
+  ]);
+
+  await assert.rejects(
+    () => manager.writeClipboardText('fail', {
+      clipboard: { writeText: async () => { throw new Error('NotAllowedError'); } },
+      doc: { ...fakeDoc, execCommand: () => false },
+    }),
+    /Clipboard unavailable/,
+  );
+});
+
 function createFakeDom() {
   class FakeClassList {
     constructor(owner) {
@@ -1502,5 +1576,3 @@ test('keyboard chat info copy button activates on Enter and Space and announces 
   assert.equal(notices[0].getAttribute('role'), 'status');
   assert.equal(notices[0].textContent, '✓ Copied');
 });
-
-
