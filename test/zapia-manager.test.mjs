@@ -70,6 +70,41 @@ test('reserved browser shortcuts are rejected while custom chords are accepted',
   assert.equal(manager.shortcutValidationError(manager.parseShortcut('Alt+C')), null);
 });
 
+test('shortcut inputs pass through Tab, Shift+Tab, Escape, and bare modifiers while capturing chords and invalid keys', () => {
+  assert.equal(manager.shouldPassThroughShortcutKey({ key: 'Tab', code: 'Tab', ctrlKey: false, altKey: false, shiftKey: false, metaKey: false }), true);
+  assert.equal(manager.shouldPassThroughShortcutKey({ key: 'Tab', code: 'Tab', ctrlKey: false, altKey: false, shiftKey: true, metaKey: false }), true);
+  assert.equal(manager.shouldPassThroughShortcutKey({ key: 'Escape', code: 'Escape', ctrlKey: false, altKey: false, shiftKey: false, metaKey: false }), true);
+
+  for (const modifier of [
+    { key: 'Shift', code: 'ShiftLeft', shiftKey: true },
+    { key: 'Control', code: 'ControlLeft', ctrlKey: true },
+    { key: 'Alt', code: 'AltLeft', altKey: true },
+    { key: 'Meta', code: 'MetaLeft', metaKey: true },
+    { key: 'Shift', code: 'ShiftRight', ctrlKey: true, shiftKey: true },
+  ]) {
+    assert.equal(manager.shouldPassThroughShortcutKey(modifier), true);
+  }
+
+  for (const captured of [
+    { key: 'Tab', code: 'Tab', ctrlKey: true, altKey: false, shiftKey: false, metaKey: false },
+    { key: 'Tab', code: 'Tab', ctrlKey: false, altKey: true, shiftKey: false, metaKey: false },
+    { key: 'Tab', code: 'Tab', ctrlKey: false, altKey: false, shiftKey: false, metaKey: true },
+    { key: 'Escape', code: 'Escape', ctrlKey: false, altKey: false, shiftKey: true, metaKey: false },
+    { key: 'Escape', code: 'Escape', ctrlKey: false, altKey: true, shiftKey: false, metaKey: false },
+    { key: 'Escape', code: 'Escape', ctrlKey: true, altKey: false, shiftKey: false, metaKey: false },
+    { key: 'Escape', code: 'Escape', ctrlKey: false, altKey: false, shiftKey: false, metaKey: true },
+    { key: 'c', code: 'KeyC', ctrlKey: false, altKey: true, shiftKey: false, metaKey: false },
+    { key: 'Y', code: 'KeyY', ctrlKey: false, altKey: true, shiftKey: true, metaKey: false },
+    { key: 'F4', code: 'F4', ctrlKey: false, altKey: true, shiftKey: false, metaKey: false },
+    { key: 'a', code: 'KeyA', ctrlKey: false, altKey: false, shiftKey: false, metaKey: false },
+    { key: 'Enter', code: 'Enter', ctrlKey: false, altKey: false, shiftKey: false, metaKey: false },
+  ]) {
+    assert.equal(manager.shouldPassThroughShortcutKey(captured), false);
+  }
+
+  assert.equal(manager.shouldPassThroughShortcutKey(null), false);
+});
+
 test('native menu actions match only their exact label, never link text', () => {
   assert.equal(manager.MENU_RENAME_ACTION.test('Renomear'), true);
   assert.equal(manager.MENU_DELETE_ACTION.test('Excluir'), true);
@@ -524,6 +559,7 @@ test('loadPreferences restores view options and default panel state', () => {
     prioritizeIds: true,
     hideCompleted: false,
     onlyUnprefixed: false,
+    pauseAnimations: false,
   });
   assert.deepEqual(loaded.panel, { minimized: false });
 
@@ -942,36 +978,76 @@ test('deletion is offered only when the server answers 404 for the chat', () => 
   assert.equal(manager.shouldOfferChatDeletion(undefined), false);
 });
 
+test('loadPreferences defaults pauseAnimations to false and persists true across reloads', () => {
+  const defaults = manager.loadPreferences({ getItem: () => null });
+  assert.equal(defaults.view.pauseAnimations, false);
+
+  const stored = {
+    prefixes: ['✔', '🟡'],
+    shortcuts: {
+      'prefix-check': { altKey: true, shiftKey: false, ctrlKey: false, metaKey: false, code: 'KeyC' },
+      'prefix-yellow': { altKey: true, shiftKey: false, ctrlKey: false, metaKey: false, code: 'KeyY' },
+      delete: { altKey: true, shiftKey: false, ctrlKey: false, metaKey: false, code: 'KeyX' },
+    },
+    view: { pauseAnimations: true },
+  };
+  const restored = manager.loadPreferences({ getItem: () => JSON.stringify(stored) });
+  assert.equal(restored.view.pauseAnimations, true);
+
+  const nonBoolean = manager.loadPreferences({
+    getItem: () => JSON.stringify({ ...stored, view: { pauseAnimations: 'yes' } }),
+  });
+  assert.equal(nonBoolean.view.pauseAnimations, false);
+});
+
+test('SIDEBAR_STYLES enforces 24px minimum targets, header action spacing, and 280px sidebar width', () => {
+  const css = manager.SIDEBAR_STYLES;
+  assert.match(css, /\.zapia-manager-sidebar\s*\{[^}]*width:\s*280px;/);
+  assert.match(css, /\.zapia-manager-panel-heading-actions\s*\{[^}]*display:\s*flex;[^}]*gap:\s*4px;/);
+  assert.match(
+    css,
+    /\.zapia-manager-settings-trigger,\s*\.zapia-manager-minimize-trigger\s*\{[^}]*inline-size:\s*24px;[^}]*block-size:\s*24px;[^}]*min-inline-size:\s*24px;[^}]*min-block-size:\s*24px;/,
+  );
+  assert.match(css, /\.zapia-manager-view-options label\s*\{[^}]*min-block-size:\s*24px;/);
+  assert.match(
+    css,
+    /\.zapia-manager-chat-select\s*\{[^}]*display:\s*inline-flex;[^}]*inline-size:\s*24px;[^}]*block-size:\s*24px;/,
+  );
+  assert.match(css, /\.zapia-manager-chat-menu\s*\{[^}]*min-inline-size:\s*24px;/);
+});
+
+test('SIDEBAR_STYLES stops pending spinner under prefers-reduced-motion and is-animations-paused', () => {
+  const css = manager.SIDEBAR_STYLES;
+  assert.match(css, /\.zapia-manager-pending\s*\{[^}]*animation:\s*zapia-manager-spin\b/);
+  assert.match(css, /\.zapia-manager-sidebar\.is-animations-paused\s+\.zapia-manager-pending\s*\{\s*animation:\s*none;\s*\}/);
+  assert.match(
+    css,
+    /@media\s*\(prefers-reduced-motion:\s*reduce\)\s*\{\s*\.zapia-manager-pending\s*\{\s*animation:\s*none;\s*\}\s*\}/,
+  );
+});
+
 function createFakeDom() {
   class FakeClassList {
-    constructor(el) {
-      this.el = el;
-    }
-    _tokens() {
-      return (this.el.className || '').split(/\s+/).filter(Boolean);
-    }
-    _write(tokens) {
-      this.el.className = tokens.join(' ');
+    constructor(owner) {
+      this.owner = owner;
+      this.set = new Set();
     }
     add(...names) {
-      const tokens = this._tokens();
-      for (const name of names) {
-        if (!tokens.includes(name)) tokens.push(name);
-      }
-      this._write(tokens);
+      for (const name of names) if (name) this.set.add(name);
+      this.owner._className = [...this.set].join(' ');
     }
     remove(...names) {
-      this._write(this._tokens().filter((t) => !names.includes(t)));
+      for (const name of names) this.set.delete(name);
+      this.owner._className = [...this.set].join(' ');
     }
     toggle(name, force) {
-      const has = this.contains(name);
-      const next = force === undefined ? !has : Boolean(force);
+      const next = force === undefined ? !this.set.has(name) : Boolean(force);
       if (next) this.add(name);
       else this.remove(name);
       return next;
     }
     contains(name) {
-      return this._tokens().includes(name);
+      return this.set.has(name);
     }
   }
 
@@ -979,53 +1055,51 @@ function createFakeDom() {
     constructor(tagName, ownerDocument) {
       this.tagName = tagName.toUpperCase();
       this.ownerDocument = ownerDocument;
-      this.attributes = new Map();
-      this.dataset = new Proxy({}, {
-        set: (target, prop, value) => {
-          target[prop] = String(value);
-          const attr = `data-${String(prop).replace(/[A-Z]/g, (c) => `-${c.toLowerCase()}`)}`;
-          this.attributes.set(attr, String(value));
-          return true;
-        },
-        get: (target, prop) => target[prop],
-      });
       this.children = [];
       this.parentNode = null;
-      this.className = '';
-      this.classList = new FakeClassList(this);
-      this.textContent = '';
-      this.id = '';
-      this.open = false;
+      this.attributes = new Map();
       this.listeners = new Map();
+      this.style = {};
+      this.disabled = false;
+      this.textContent = '';
+      this.title = '';
+      this.type = '';
+      this.value = '';
+      this.id = '';
+      this.tabIndex = 0;
+      this.open = false;
       this.focused = false;
       this.focusCount = 0;
+      this._className = '';
+      this.classList = new FakeClassList(this);
+      this.focusCalls = [];
+      this.selectionCalls = [];
+      this.dataset = new Proxy({}, {
+        get: (_, prop) => this.attributes.get(`data-${String(prop).replace(/[A-Z]/g, (m) => `-${m.toLowerCase()}`)}`),
+        set: (_, prop, value) => {
+          this.attributes.set(`data-${String(prop).replace(/[A-Z]/g, (m) => `-${m.toLowerCase()}`)}`, String(value));
+          return true;
+        },
+      });
+    }
+    get className() {
+      return this._className;
+    }
+    set className(value) {
+      this.classList.set = new Set(String(value).split(/\s+/).filter(Boolean));
+      this._className = [...this.classList.set].join(' ');
     }
     get isConnected() {
-      let cur = this;
-      while (cur) {
-        if (cur === this.ownerDocument.body) return true;
-        cur = cur.parentNode;
+      let current = this;
+      while (current) {
+        if (current === this.ownerDocument.body) return true;
+        current = current.parentNode;
       }
       return false;
     }
-    setAttribute(name, value) {
-      const str = String(value);
-      this.attributes.set(name, str);
-      if (name === 'id') this.id = str;
-      if (name === 'class') this.className = str;
-      if (name === 'open') this.open = true;
-    }
-    getAttribute(name) {
-      if (name === 'id') return this.id || null;
-      if (name === 'class') return this.className || null;
-      return this.attributes.has(name) ? this.attributes.get(name) : null;
-    }
-    removeAttribute(name) {
-      this.attributes.delete(name);
-      if (name === 'open') this.open = false;
-    }
     append(...nodes) {
       for (const node of nodes) {
+        if (!node) continue;
         if (node.parentNode) node.remove();
         node.parentNode = this;
         this.children.push(node);
@@ -1035,28 +1109,34 @@ function createFakeDom() {
       if (!this.parentNode) return;
       const idx = this.parentNode.children.indexOf(this);
       if (idx >= 0) this.parentNode.children.splice(idx, 1);
+      if (this.ownerDocument.activeElement === this || this.contains(this.ownerDocument.activeElement)) {
+        this.ownerDocument.activeElement = this.ownerDocument.body;
+      }
       this.parentNode = null;
     }
-    addEventListener(type, listener, options = {}) {
-      const list = this.listeners.get(type) ?? [];
-      list.push({ listener, once: Boolean(options?.once) });
-      this.listeners.set(type, list);
-    }
-    dispatchEvent(event) {
-      const list = [...(this.listeners.get(event.type) ?? [])];
-      for (const entry of list) {
-        if (entry.once) {
-          const cur = this.listeners.get(event.type) ?? [];
-          const i = cur.indexOf(entry);
-          if (i >= 0) cur.splice(i, 1);
-        }
-        entry.listener(event);
+    contains(node) {
+      let current = node;
+      while (current) {
+        if (current === this) return true;
+        current = current.parentNode;
       }
+      return false;
     }
-    focus() {
-      this.focused = true;
-      this.focusCount += 1;
-      this.ownerDocument.activeElement = this;
+    setAttribute(name, value) {
+      const str = String(value);
+      if (name === 'id') this.id = str;
+      if (name === 'class') this.className = str;
+      if (name === 'open') this.open = true;
+      this.attributes.set(name, str);
+    }
+    getAttribute(name) {
+      if (name === 'id' && this.id) return this.id;
+      if (name === 'class') return this.className || null;
+      return this.attributes.has(name) ? this.attributes.get(name) : null;
+    }
+    removeAttribute(name) {
+      this.attributes.delete(name);
+      if (name === 'open') this.open = false;
     }
     showModal() {
       this.open = true;
@@ -1068,6 +1148,7 @@ function createFakeDom() {
       this.dispatchEvent({ type: 'close' });
     }
     matches(selector) {
+      if (selector === '[data-focus-key]') return this.attributes.has('data-focus-key');
       if (selector === '[data-zapia-manager-live-status]') {
         return this.attributes.has('data-zapia-manager-live-status');
       }
@@ -1080,7 +1161,16 @@ function createFakeDom() {
       if (selector === 'dialog[open].zapia-manager-settings') {
         return this.tagName === 'DIALOG' && this.open && this.classList.contains('zapia-manager-settings');
       }
+      if (selector.startsWith('.')) return this.classList.contains(selector.slice(1));
       return false;
+    }
+    closest(selector) {
+      let current = this;
+      while (current) {
+        if (current.matches(selector)) return current;
+        current = current.parentNode;
+      }
+      return null;
     }
     querySelectorAll(selector) {
       const results = [];
@@ -1096,9 +1186,52 @@ function createFakeDom() {
     querySelector(selector) {
       return this.querySelectorAll(selector)[0] ?? null;
     }
+    addEventListener(type, listener, options = {}) {
+      if (!this.listeners.has(type)) this.listeners.set(type, []);
+      this.listeners.get(type).push({ listener, once: Boolean(options?.once) });
+    }
+    dispatchEvent(event) {
+      event.target = event.target ?? this;
+      event.preventDefault = event.preventDefault ?? (() => { event.defaultPrevented = true; });
+      event.stopPropagation = event.stopPropagation ?? (() => { event.propagationStopped = true; });
+      const list = [...(this.listeners.get(event.type) ?? [])];
+      for (const entry of list) {
+        if (entry.once) {
+          const cur = this.listeners.get(event.type) ?? [];
+          const i = cur.indexOf(entry);
+          if (i >= 0) cur.splice(i, 1);
+        }
+        entry.listener(event);
+      }
+      if (!event.propagationStopped && this.parentNode) {
+        this.parentNode.dispatchEvent(event);
+      }
+      return !event.defaultPrevented;
+    }
+    focus(options) {
+      if (this.disabled) return;
+      this.focused = true;
+      this.focusCount += 1;
+      this.focusCalls.push(options ?? null);
+      this.ownerDocument.activeElement = this;
+    }
+    click() {
+      if (this.disabled) return;
+      this.dispatchEvent({ type: 'click' });
+    }
+    setSelectionRange(start, end, direction = 'none') {
+      this.selectionStart = start;
+      this.selectionEnd = end;
+      this.selectionDirection = direction;
+      this.selectionCalls.push([start, end, direction]);
+    }
+    getBoundingClientRect() {
+      return { left: 20, top: 40, right: 240, bottom: 72, width: 220, height: 32 };
+    }
   }
 
   const doc = {
+    body: null,
     activeElement: null,
     createElement(tag) {
       return new FakeElement(tag, doc);
@@ -1287,3 +1420,352 @@ test('routeToast reuses a persistent body live region when no modal is open and 
   managed.close();
 });
 
+test('focus snapshot ignores focus outside the managed panel and captures row index and text selection inside', () => {
+  const doc = createFakeDom();
+  const panel = doc.createElement('section');
+  const outsideInput = doc.createElement('textarea');
+  doc.body.append(panel, outsideInput);
+
+  // Focus in native Zapia composer outside panel must never be captured.
+  outsideInput.focus();
+  assert.equal(manager.captureFocusSnapshot(panel, doc.activeElement), null);
+
+  // Focus inside search input captures focusKey and selection range.
+  const filters = doc.createElement('div');
+  filters.className = 'zapia-manager-filters';
+  const search = doc.createElement('input');
+  search.dataset.focusKey = 'filter:search-input';
+  search.value = 'zapia';
+  search.selectionStart = 2;
+  search.selectionEnd = 4;
+  search.selectionDirection = 'forward';
+  filters.append(search);
+
+  const row0 = doc.createElement('div');
+  row0.className = 'zapia-manager-chat-option';
+  row0.dataset.rowIndex = '0';
+  const row1 = doc.createElement('div');
+  row1.className = 'zapia-manager-chat-option';
+  row1.dataset.rowIndex = '1';
+  const open1 = doc.createElement('button');
+  open1.dataset.focusKey = 'row:open:chat-2';
+  row1.append(open1);
+  panel.append(filters, row0, row1);
+
+  search.focus();
+  assert.deepEqual(manager.captureFocusSnapshot(panel, doc.activeElement), {
+    key: 'filter:search-input',
+    rowRole: null,
+    rowIndex: -1,
+    selectionStart: 2,
+    selectionEnd: 4,
+    selectionDirection: 'forward',
+  });
+
+  open1.focus();
+  assert.deepEqual(manager.captureFocusSnapshot(panel, doc.activeElement), {
+    key: 'row:open:chat-2',
+    rowRole: 'open',
+    rowIndex: 1,
+    selectionStart: null,
+    selectionEnd: null,
+    selectionDirection: null,
+  });
+});
+
+test('resolveFocusTargetKey and restoreFocusSnapshot preserve exact focus, selection, and deterministic fallbacks', () => {
+  const baseControls = [
+    { key: 'panel:minimize', disabled: false, hidden: false, rowRole: null, rowIndex: -1, inToolbar: false },
+    { key: 'filter:unprefixed', disabled: false, hidden: false, rowRole: null, rowIndex: -1, inToolbar: true },
+    { key: 'filter:search-toggle', disabled: false, hidden: false, rowRole: null, rowIndex: -1, inToolbar: true },
+    { key: 'row:select:chat-1', disabled: false, hidden: false, rowRole: 'select', rowIndex: 0, inToolbar: false },
+    { key: 'row:open:chat-1', disabled: false, hidden: false, rowRole: 'open', rowIndex: 0, inToolbar: false },
+    { key: 'row:select:chat-3', disabled: false, hidden: false, rowRole: 'select', rowIndex: 1, inToolbar: false },
+    { key: 'row:open:chat-3', disabled: false, hidden: false, rowRole: 'open', rowIndex: 1, inToolbar: false },
+  ];
+
+  // Exact match
+  assert.equal(
+    manager.resolveFocusTargetKey({ key: 'filter:unprefixed', rowRole: null, rowIndex: -1 }, baseControls),
+    'filter:unprefixed',
+  );
+
+  // Middle row disappeared -> same control role on next surviving row at same index
+  assert.equal(
+    manager.resolveFocusTargetKey({ key: 'row:open:chat-2', rowRole: 'open', rowIndex: 1 }, baseControls),
+    'row:open:chat-3',
+  );
+
+  // Last row disappeared -> previous surviving row with same role
+  assert.equal(
+    manager.resolveFocusTargetKey({ key: 'row:select:chat-4', rowRole: 'select', rowIndex: 2 }, baseControls),
+    'row:select:chat-3',
+  );
+
+  // Empty list -> filter toolbar fallback
+  const emptyListControls = baseControls.slice(0, 3);
+  assert.equal(
+    manager.resolveFocusTargetKey({ key: 'row:open:chat-1', rowRole: 'open', rowIndex: 0 }, emptyListControls),
+    'filter:unprefixed',
+  );
+
+  // Search input closed -> search toggle button
+  assert.equal(
+    manager.resolveFocusTargetKey({ key: 'filter:search-input', rowRole: null, rowIndex: -1 }, emptyListControls),
+    'filter:search-toggle',
+  );
+
+  // Minimized panel -> panel:minimize
+  assert.equal(
+    manager.resolveFocusTargetKey(
+      { key: 'panel:minimize', rowRole: null, rowIndex: -1 },
+      [
+        { key: 'panel:settings', disabled: false, hidden: true, rowRole: null, rowIndex: -1, inToolbar: false },
+        { key: 'panel:minimize', disabled: false, hidden: false, rowRole: null, rowIndex: -1, inToolbar: false },
+      ],
+      { minimized: true },
+    ),
+    'panel:minimize',
+  );
+
+  // DOM restoration preserves search selection range with preventScroll
+  const doc = createFakeDom();
+  const panel = doc.createElement('section');
+  const filters = doc.createElement('div');
+  filters.className = 'zapia-manager-filters';
+  const search = doc.createElement('input');
+  search.dataset.focusKey = 'filter:search-input';
+  search.value = 'zapia';
+  filters.append(search);
+  panel.append(filters);
+  doc.body.append(panel);
+
+  const restored = manager.restoreFocusSnapshot(panel, {
+    key: 'filter:search-input',
+    rowRole: null,
+    rowIndex: -1,
+    selectionStart: 1,
+    selectionEnd: 3,
+    selectionDirection: 'forward',
+  });
+  assert.equal(restored, search);
+  assert.equal(doc.activeElement, search);
+  assert.deepEqual(search.focusCalls, [{ preventScroll: true }]);
+  assert.deepEqual(search.selectionCalls, [[1, 3, 'forward']]);
+});
+
+test('configureButtonElement applies ARIA attributes, role, tabIndex, and focusKey on shared button helper', () => {
+  const doc = createFakeDom();
+  const el = manager.configureButtonElement(
+    doc.createElement('button'),
+    '⋯',
+    'More actions for Alpha',
+    {
+      id: 'trigger-alpha',
+      className: 'zapia-manager-chat-menu',
+      focusKey: 'row:menu:alpha',
+      role: 'menuitem',
+      tabIndex: -1,
+      aria: { haspopup: 'menu', expanded: 'false', controls: null },
+    },
+  );
+  assert.equal(el.type, 'button');
+  assert.equal(el.id, 'trigger-alpha');
+  assert.equal(el.dataset.focusKey, 'row:menu:alpha');
+  assert.equal(el.getAttribute('role'), 'menuitem');
+  assert.equal(el.tabIndex, -1);
+  assert.equal(el.getAttribute('aria-haspopup'), 'menu');
+  assert.equal(el.getAttribute('aria-expanded'), 'false');
+  assert.equal(el.getAttribute('aria-controls'), null);
+  assert.equal(el.classList.contains('zapia-manager-button'), true);
+  assert.equal(el.classList.contains('zapia-manager-chat-menu'), true);
+});
+
+test('WAI-ARIA row menu controller manages ARIA state, wrapping keyboard navigation, and focus restoration across re-renders', () => {
+  const doc = createFakeDom();
+  const panel = doc.createElement('section');
+  doc.body.append(panel);
+
+  const makeTrigger = () => {
+    const btn = manager.configureButtonElement(
+      doc.createElement('button'),
+      '⋯',
+      'More actions for Alpha',
+      {
+        id: manager.safeDomId('zapia-manager-row-menu-trigger', 'chat-alpha'),
+        className: 'zapia-manager-chat-menu',
+        focusKey: 'row:menu:chat-alpha',
+        aria: { haspopup: 'menu', expanded: 'false' },
+      },
+    );
+    return btn;
+  };
+
+  let trigger = makeTrigger();
+  panel.append(trigger);
+
+  const controller = manager.createAriaMenuController({
+    resolveTrigger: (focusKey) => manager.findControlByFocusKey(panel, focusKey),
+    doc,
+    win: { innerHeight: 800 },
+  });
+
+  const activated = [];
+  const buildItems = () => ['Rename', 'Prefix 0', 'Prefix 1', 'Delete'].map((label) => {
+    const item = manager.configureButtonElement(doc.createElement('button'), label, label);
+    item.addEventListener('click', () => activated.push(label));
+    return item;
+  });
+
+  // Closed state
+  assert.equal(trigger.getAttribute('aria-haspopup'), 'menu');
+  assert.equal(trigger.getAttribute('aria-expanded'), 'false');
+  assert.equal(trigger.getAttribute('aria-controls'), null);
+
+  // Trigger ArrowDown opens menu and focuses first menuitem
+  let openedInitial = null;
+  controller.handleTriggerKeydown({ key: 'ArrowDown', preventDefault() {}, stopPropagation() {} }, (initial) => {
+    openedInitial = initial;
+    controller.open({
+      triggerButton: trigger,
+      chatId: 'chat-alpha',
+      triggerFocusKey: 'row:menu:chat-alpha',
+      items: buildItems(),
+      initialFocus: initial,
+    });
+  });
+
+  assert.equal(openedInitial, 'first');
+  const menu = controller.menuElement();
+  assert.ok(menu);
+  assert.equal(menu.getAttribute('role'), 'menu');
+  assert.equal(menu.getAttribute('aria-labelledby'), trigger.id);
+  assert.equal(trigger.getAttribute('aria-expanded'), 'true');
+  assert.equal(trigger.getAttribute('aria-controls'), menu.id);
+  assert.equal(menu.children.length, 4);
+  for (const item of menu.children) {
+    assert.equal(item.getAttribute('role'), 'menuitem');
+    assert.equal(item.tabIndex, -1);
+  }
+  assert.equal(doc.activeElement, menu.children[0]);
+
+  // ArrowDown / ArrowUp / End / Home wrapping
+  menu.dispatchEvent({ type: 'keydown', key: 'ArrowDown' });
+  assert.equal(doc.activeElement, menu.children[1]);
+  menu.dispatchEvent({ type: 'keydown', key: 'End' });
+  assert.equal(doc.activeElement, menu.children[3]);
+  menu.dispatchEvent({ type: 'keydown', key: 'ArrowDown' });
+  assert.equal(doc.activeElement, menu.children[0]);
+  menu.dispatchEvent({ type: 'keydown', key: 'ArrowUp' });
+  assert.equal(doc.activeElement, menu.children[3]);
+  menu.dispatchEvent({ type: 'keydown', key: 'Home' });
+  assert.equal(doc.activeElement, menu.children[0]);
+
+  // Enter activates focused menuitem
+  menu.dispatchEvent({ type: 'keydown', key: 'Enter' });
+  assert.deepEqual(activated, ['Rename']);
+
+  // Simulate background panel re-render replacing the trigger node while menu is open
+  trigger.remove();
+  const rebuiltTrigger = makeTrigger();
+  rebuiltTrigger.setAttribute('aria-expanded', 'true');
+  rebuiltTrigger.setAttribute('aria-controls', menu.id);
+  panel.append(rebuiltTrigger);
+
+  // Escape closes menu and restores focus to the re-rendered trigger resolved by data-focus-key
+  menu.dispatchEvent({ type: 'keydown', key: 'Escape' });
+  assert.equal(controller.isOpen(), false);
+  assert.equal(rebuiltTrigger.getAttribute('aria-expanded'), 'false');
+  assert.equal(rebuiltTrigger.getAttribute('aria-controls'), null);
+  assert.equal(doc.activeElement, rebuiltTrigger);
+
+  // ArrowUp on trigger opens menu and focuses last item; Tab closes and returns focus to trigger
+  controller.handleTriggerKeydown({ key: 'ArrowUp', preventDefault() {}, stopPropagation() {} }, (initial) => {
+    controller.open({
+      triggerButton: rebuiltTrigger,
+      chatId: 'chat-alpha',
+      triggerFocusKey: 'row:menu:chat-alpha',
+      items: buildItems(),
+      initialFocus: initial,
+    });
+  });
+  const secondMenu = controller.menuElement();
+  assert.equal(doc.activeElement, secondMenu.children[3]);
+  secondMenu.dispatchEvent({ type: 'keydown', key: 'Tab' });
+  assert.equal(controller.isOpen(), false);
+  assert.equal(doc.activeElement, rebuiltTrigger);
+});
+
+test('chatInfoCopyButtonPosition anchors the keyboard copy button next to the title within viewport bounds', () => {
+  assert.deepEqual(
+    manager.chatInfoCopyButtonPosition(
+      { left: 320, right: 540, top: 12, bottom: 40, height: 28 },
+      { width: 80, height: 26 },
+      1280,
+    ),
+    { left: 548, top: 13 },
+  );
+
+  // Clamps to right viewport edge on narrow screens
+  assert.deepEqual(
+    manager.chatInfoCopyButtonPosition(
+      { left: 300, right: 620, top: 12, bottom: 40, height: 28 },
+      { width: 80, height: 26 },
+      640,
+    ),
+    { left: 552, top: 13 },
+  );
+
+  assert.equal(manager.chatInfoCopyButtonPosition(null, null, 1280), null);
+});
+
+test('keyboard chat info copy button activates on Enter and Space and announces copied status', async () => {
+  const doc = createFakeDom();
+  const copied = [];
+  const notices = [];
+
+  const titleNode = doc.createElement('h1');
+  titleNode.textContent = '🟡 [2] Accessibility Audit';
+  doc.body.append(titleNode);
+
+  const copyBtn = manager.configureButtonElement(
+    doc.createElement('button'),
+    'Copy title',
+    `Copy chat title: ${titleNode.textContent}`,
+    {
+      className: 'zapia-manager-chat-info-copy-button',
+      focusKey: 'chat-info:copy-title',
+    },
+  );
+  copyBtn.addEventListener('click', async () => {
+    copied.push(titleNode.textContent);
+    const notice = doc.createElement('output');
+    notice.className = 'zapia-manager-chat-info-copy-feedback';
+    notice.setAttribute('role', 'status');
+    notice.textContent = '✓ Copied';
+    doc.body.append(notice);
+    notices.push(notice);
+  });
+  copyBtn.addEventListener('keydown', (event) => {
+    if (event.key !== 'Enter' && event.key !== ' ') return;
+    event.preventDefault();
+    event.stopPropagation();
+    copyBtn.click();
+  });
+  doc.body.append(copyBtn);
+
+  copyBtn.focus();
+  assert.equal(doc.activeElement, copyBtn);
+
+  copyBtn.dispatchEvent({ type: 'keydown', key: 'Enter' });
+  copyBtn.dispatchEvent({ type: 'keydown', key: ' ' });
+
+  assert.deepEqual(copied, [
+    '🟡 [2] Accessibility Audit',
+    '🟡 [2] Accessibility Audit',
+  ]);
+  assert.equal(notices.length, 2);
+  assert.equal(notices[0].tagName, 'OUTPUT');
+  assert.equal(notices[0].getAttribute('role'), 'status');
+  assert.equal(notices[0].textContent, '✓ Copied');
+});
