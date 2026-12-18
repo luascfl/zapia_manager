@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
 import { createRequire } from 'node:module';
 import test from 'node:test';
+import vm from 'node:vm';
 
 const require = createRequire(import.meta.url);
 const manager = require('../zapia-manager.user.js');
@@ -940,4 +942,699 @@ test('deletion is offered only when the server answers 404 for the chat', () => 
   assert.equal(manager.shouldOfferChatDeletion(null), false);
   assert.equal(manager.shouldOfferChatDeletion(500), false);
   assert.equal(manager.shouldOfferChatDeletion(undefined), false);
+});
+
+const USERSCRIPT_SOURCE = fs.readFileSync(
+  new URL('../zapia-manager.user.js', import.meta.url),
+  'utf8',
+);
+
+function createRuntimeHarness({
+  pathname = '/chat',
+  totalNodes = 500,
+  sidebarButtons = 150,
+  minimized = false,
+} = {}) {
+  const counters = {
+    getBoundingClientRect: 0,
+    getComputedStyle: 0,
+    getClientRects: 0,
+    querySelectorAll: 0,
+    querySelector: 0,
+    fltSemanticsScans: 0,
+  };
+  const copiedTexts = [];
+  const observers = [];
+
+  class MockElement {
+    constructor(tagName, { attrs = {}, textContent = '', rect = null, parent = null } = {}) {
+      this.tagName = tagName.toUpperCase();
+      this.attrs = new Map(Object.entries(attrs));
+      this.textContent = textContent;
+      this._rect = rect ?? { left: 0, top: 0, right: 0, bottom: 0, width: 0, height: 0 };
+      this.parentElement = parent;
+      this.children = [];
+      this.dataset = {};
+      this.style = {};
+      this._classes = new Set();
+      this.isConnected = true;
+      this.classList = {
+        add: (...names) => names.forEach((n) => this._classes.add(n)),
+        remove: (...names) => names.forEach((n) => this._classes.delete(n)),
+        contains: (name) => this._classes.has(name),
+        toggle: (name, force) => {
+          const next = force === undefined ? !this._classes.has(name) : Boolean(force);
+          if (next) this._classes.add(name);
+          else this._classes.delete(name);
+          return next;
+        },
+      };
+      this._listeners = new Map();
+    }
+
+    get className() {
+      return [...this._classes].join(' ');
+    }
+
+    set className(value) {
+      this._classes = new Set(String(value ?? '').split(/\s+/).filter(Boolean));
+    }
+
+    append(...nodes) {
+      for (const node of nodes) {
+        if (node && typeof node === 'object') {
+          node.parentElement = this;
+          node.isConnected = this.isConnected;
+          this.children.push(node);
+        }
+      }
+    }
+
+    replaceChildren(...nodes) {
+      this.children = [];
+      this.append(...nodes);
+    }
+
+    remove() {
+      if (this.parentElement) {
+        const idx = this.parentElement.children.indexOf(this);
+        if (idx >= 0) this.parentElement.children.splice(idx, 1);
+      }
+      this.parentElement = null;
+      this.isConnected = false;
+    }
+
+    getAttribute(name) {
+      if (name === 'data-zapia-manager-control' && this.dataset.zapiaManagerControl) {
+        return this.dataset.zapiaManagerControl;
+      }
+      if (name === 'data-zapia-manager-panel' && this.dataset.zapiaManagerPanel) {
+        return this.dataset.zapiaManagerPanel;
+      }
+      return this.attrs.has(name) ? this.attrs.get(name) : null;
+    }
+
+    setAttribute(name, value) {
+      this.attrs.set(name, String(value));
+    }
+
+    removeAttribute(name) {
+      this.attrs.delete(name);
+    }
+
+    hasAttribute(name) {
+      return this.attrs.has(name);
+    }
+
+    contains(other) {
+      let cur = other;
+      while (cur) {
+        if (cur === this) return true;
+        cur = cur.parentElement;
+      }
+      return false;
+    }
+
+    matches(selector) {
+      return selector.split(',').some((part) => {
+        const s = part.trim();
+        if (s === 'flt-semantics') return this.tagName === 'FLT-SEMANTICS';
+        if (s === 'flt-semantics[role="button"]') {
+          return this.tagName === 'FLT-SEMANTICS' && this.getAttribute('role') === 'button';
+        }
+        if (s === '[data-zapia-manager-control]') {
+          return Boolean(this.dataset.zapiaManagerControl || this.attrs.has('data-zapia-manager-control'));
+        }
+        if (s === '[data-zapia-manager-panel]') {
+          return Boolean(this.dataset.zapiaManagerPanel || this.attrs.has('data-zapia-manager-panel'));
+        }
+        if (s === 'h1' || s === 'h2' || s === 'h3') return this.tagName === s.toUpperCase();
+        if (s === '.zapia-manager-sidebar:not(.is-sidebar-hidden):not(.is-minimized)') {
+          return this._classes.has('zapia-manager-sidebar')
+            && !this._classes.has('is-sidebar-hidden')
+            && !this._classes.has('is-minimized');
+        }
+        if (s === 'flt-semantics[aria-label="Menu de navegação"]') {
+          return this.tagName === 'FLT-SEMANTICS' && this.getAttribute('aria-label') === 'Menu de navegação';
+        }
+        if (s === '.zapia-manager-minimize-trigger') {
+          return this.className.split(/\s+/).includes('zapia-manager-minimize-trigger')
+            || this._classes.has('zapia-manager-minimize-trigger');
+        }
+        return false;
+      });
+    }
+
+    closest(selector) {
+      let cur = this;
+      while (cur) {
+        if (typeof cur.matches === 'function' && cur.matches(selector)) return cur;
+        cur = cur.parentElement;
+      }
+      return null;
+    }
+
+    getBoundingClientRect() {
+      counters.getBoundingClientRect += 1;
+      return { ...this._rect };
+    }
+
+    getClientRects() {
+      counters.getClientRects += 1;
+      return this._rect.width > 0 && this._rect.height > 0 ? [{ ...this._rect }] : [];
+    }
+
+    querySelectorAll(selector) {
+      counters.querySelectorAll += 1;
+      if (selector.includes('flt-semantics')) counters.fltSemanticsScans += 1;
+      const out = [];
+      const walk = (node) => {
+        for (const child of node.children ?? []) {
+          if (typeof child.matches === 'function') {
+            if (child.matches(selector)) out.push(child);
+            walk(child);
+          }
+        }
+      };
+      walk(this);
+      return out;
+    }
+
+    querySelector(selector) {
+      counters.querySelector += 1;
+      return this.querySelectorAll(selector)[0] ?? null;
+    }
+
+    addEventListener(type, fn, opts) {
+      if (!this._listeners.has(type)) this._listeners.set(type, []);
+      this._listeners.get(type).push({ fn, opts });
+    }
+
+    removeEventListener(type, fn) {
+      const list = this._listeners.get(type);
+      if (!list) return;
+      this._listeners.set(type, list.filter((entry) => entry.fn !== fn));
+    }
+
+    focus() {}
+    select() {}
+  }
+
+  function makeEventTarget() {
+    const listeners = [];
+    return {
+      listeners,
+      addEventListener(type, fn, opts = {}) {
+        const capture = typeof opts === 'boolean' ? opts : Boolean(opts?.capture);
+        const passive = typeof opts === 'object' && opts !== null ? opts.passive : undefined;
+        const entry = { type, fn, capture, passive, opts };
+        listeners.push(entry);
+        if (opts && typeof opts === 'object' && opts.signal) {
+          opts.signal.addEventListener('abort', () => {
+            const idx = listeners.indexOf(entry);
+            if (idx >= 0) listeners.splice(idx, 1);
+          }, { once: true });
+        }
+      },
+      removeEventListener(type, fn, opts = {}) {
+        const capture = typeof opts === 'boolean' ? opts : Boolean(opts?.capture);
+        for (let i = listeners.length - 1; i >= 0; i -= 1) {
+          const e = listeners[i];
+          if (e.type === type && e.fn === fn && e.capture === capture) {
+            listeners.splice(i, 1);
+          }
+        }
+      },
+      dispatch(type, event) {
+        const matching = listeners.filter((e) => e.type === type);
+        const ordered = [
+          ...matching.filter((e) => e.capture),
+          ...matching.filter((e) => !e.capture),
+        ];
+        for (const entry of ordered) {
+          if (event._stoppedImmediate) break;
+          entry.fn(event);
+        }
+      },
+    };
+  }
+
+  const docTarget = makeEventTarget();
+  const winTarget = makeEventTarget();
+
+  const html = new MockElement('html');
+  const head = new MockElement('head');
+  const body = new MockElement('body');
+  html.append(head, body);
+
+  const nav = new MockElement('flt-semantics', {
+    attrs: { 'aria-label': 'Menu de navegação' },
+    rect: { left: 0, top: 0, right: 280, bottom: 900, width: 280, height: 900 },
+  });
+  body.append(nav);
+
+  const primaryLabels = ['Novo Chat', 'Artefatos', 'Rotinas', 'Radar', 'Conectar'];
+  primaryLabels.forEach((label, i) => {
+    nav.append(new MockElement('flt-semantics', {
+      attrs: { role: 'button', 'aria-label': label },
+      textContent: label,
+      rect: { left: 10, top: 50 + i * 40, right: 260, bottom: 86 + i * 40, width: 250, height: 36 },
+    }));
+  });
+
+  const chatCount = Math.max(0, sidebarButtons - primaryLabels.length - 1);
+  for (let i = 0; i < chatCount; i += 1) {
+    nav.append(new MockElement('flt-semantics', {
+      attrs: { role: 'button', 'aria-label': `Chat ${i}` },
+      textContent: `Chat ${i}`,
+      rect: { left: 10, top: 300 + i * 36, right: 260, bottom: 332 + i * 36, width: 250, height: 32 },
+    }));
+  }
+
+  nav.append(new MockElement('flt-semantics', {
+    attrs: { role: 'button', 'aria-label': 'user@example.com' },
+    textContent: 'user@example.com',
+    rect: { left: 12, top: 840, right: 260, bottom: 880, width: 248, height: 40 },
+  }));
+
+  const remaining = Math.max(4, totalNodes - sidebarButtons - 1);
+  let composerNode = null;
+  let titleNode = null;
+  let messageNode = null;
+  for (let i = 0; i < remaining; i += 1) {
+    let textContent = `Message node ${i}`;
+    let rect = { left: 320, top: 100 + (i % 20) * 30, right: 1100, bottom: 125 + (i % 20) * 30, width: 780, height: 25 };
+    if (i === remaining - 2) {
+      textContent = 'Adicionar anexo';
+      rect = { left: 320, top: 800, right: 360, bottom: 840, width: 40, height: 40 };
+    }
+    if (pathname === '/chat-info' && i === remaining - 1) {
+      textContent = 'My Chat Info Title';
+      rect = { left: 340, top: 12, right: 620, bottom: 44, width: 280, height: 32 };
+    }
+    const node = new MockElement('flt-semantics', { textContent, rect });
+    if (i === 0) messageNode = node;
+    if (i === remaining - 2) composerNode = node;
+    if (pathname === '/chat-info' && i === remaining - 1) titleNode = node;
+    body.append(node);
+  }
+
+  const storage = new Map();
+  if (minimized) {
+    storage.set('zapia_manager_preferences_v1', JSON.stringify({ panel: { minimized: true } }));
+  }
+  const mockStorage = {
+    getItem: (k) => (storage.has(k) ? storage.get(k) : null),
+    setItem: (k, v) => storage.set(k, String(v)),
+    removeItem: (k) => storage.delete(k),
+  };
+
+  let currentSelection = {
+    rangeCount: 0,
+    toString: () => '',
+    getRangeAt: () => ({
+      getBoundingClientRect: () => ({ left: 0, top: 0, right: 0, bottom: 0, width: 0, height: 0 }),
+    }),
+  };
+
+  const document = {
+    documentElement: html,
+    head,
+    body,
+    title: 'Zapia',
+    activeElement: null,
+    createElement: (tag) => new MockElement(tag),
+    createTextNode: (text) => ({ nodeType: 3, textContent: String(text) }),
+    querySelector: (sel) => html.querySelector(sel),
+    querySelectorAll: (sel) => html.querySelectorAll(sel),
+    addEventListener: docTarget.addEventListener,
+    removeEventListener: docTarget.removeEventListener,
+    execCommand: () => true,
+  };
+
+  const location = {
+    href: `https://app.zapia.com${pathname}`,
+    pathname,
+    origin: 'https://app.zapia.com',
+    search: '',
+  };
+
+  const windowObj = {
+    innerWidth: 1400,
+    innerHeight: 900,
+    location,
+    document,
+    localStorage: mockStorage,
+    sessionStorage: mockStorage,
+    navigator: {
+      clipboard: {
+        writeText: async (text) => { copiedTexts.push(text); },
+      },
+    },
+    addEventListener: winTarget.addEventListener,
+    removeEventListener: winTarget.removeEventListener,
+    getComputedStyle: () => {
+      counters.getComputedStyle += 1;
+      return { display: 'block', visibility: 'visible' };
+    },
+    getSelection: () => currentSelection,
+    setTimeout: () => 1,
+    clearTimeout: () => {},
+    setInterval: () => 1,
+    clearInterval: () => {},
+    requestAnimationFrame: () => 1,
+    cancelAnimationFrame: () => {},
+  };
+
+  class MockMutationObserver {
+    constructor(cb) {
+      this.cb = cb;
+      this.connected = false;
+      observers.push(this);
+    }
+
+    observe() { this.connected = true; }
+    disconnect() { this.connected = false; }
+  }
+
+  const sandbox = {
+    window: windowObj,
+    document,
+    location,
+    localStorage: mockStorage,
+    sessionStorage: mockStorage,
+    navigator: windowObj.navigator,
+    Element: MockElement,
+    MutationObserver: MockMutationObserver,
+    AbortController,
+    DOMException,
+    URL,
+    Event: class {},
+    PopStateEvent: class {},
+    KeyboardEvent: class {},
+    console: { info() {}, warn() {}, error() {}, log() {} },
+    innerWidth: 1400,
+    innerHeight: 900,
+    structuredClone,
+    queueMicrotask: () => {},
+    setTimeout: windowObj.setTimeout,
+    clearTimeout: windowObj.clearTimeout,
+    setInterval: windowObj.setInterval,
+    clearInterval: windowObj.clearInterval,
+    requestAnimationFrame: windowObj.requestAnimationFrame,
+    cancelAnimationFrame: windowObj.cancelAnimationFrame,
+    performance,
+    Date,
+  };
+  windowObj.window = windowObj;
+
+  vm.runInNewContext(USERSCRIPT_SOURCE, sandbox);
+
+  const resetCounters = () => {
+    for (const key of Object.keys(counters)) counters[key] = 0;
+  };
+
+  const makeEvent = (overrides = {}) => ({
+    isTrusted: true,
+    defaultPrevented: false,
+    _stoppedImmediate: false,
+    preventDefault() { this.defaultPrevented = true; },
+    stopImmediatePropagation() { this._stoppedImmediate = true; },
+    stopPropagation() {},
+    ...overrides,
+  });
+
+  const nonPassiveWheelListeners = () => docTarget.listeners.filter(
+    (l) => l.type === 'wheel' && l.passive === false,
+  );
+
+  return {
+    MockElement,
+    counters,
+    resetCounters,
+    copiedTexts,
+    observers,
+    docTarget,
+    winTarget,
+    location,
+    body,
+    nav,
+    panel: document.querySelector('[data-zapia-manager-panel]'),
+    composerNode,
+    titleNode,
+    messageNode,
+    setSelection: (sel) => { currentSelection = sel; },
+    makeEvent,
+    nonPassiveWheelListeners,
+    dispose: () => windowObj.__zapiaManager?.dispose(),
+  };
+}
+
+test('pointer-region wheel guard attaches passive:false wheel listener only inside visible sidebar and reads zero layout on wheel', () => {
+  const env = createRuntimeHarness({ pathname: '/chat' });
+  try {
+    assert.ok(env.panel, 'manager panel should be mounted');
+    // No non-passive wheel listener at rest
+    assert.equal(env.nonPassiveWheelListeners().length, 0);
+
+    // Moving pointer in the main chat area keeps wheel listeners detached
+    env.docTarget.dispatch('pointermove', env.makeEvent({ clientX: 600, clientY: 300 }));
+    assert.equal(env.nonPassiveWheelListeners().length, 0);
+
+    // Moving pointer into sidebar bounds attaches a single passive:false capture wheel listener
+    env.docTarget.dispatch('pointermove', env.makeEvent({ clientX: 100, clientY: 100 }));
+    assert.equal(env.nonPassiveWheelListeners().length, 1);
+    assert.equal(env.nonPassiveWheelListeners()[0].capture, true);
+
+    // Trusted wheel over native sidebar is prevented with 0 getBoundingClientRect calls
+    env.resetCounters();
+    const sidebarWheel = env.makeEvent({ clientX: 100, clientY: 100, target: env.body });
+    env.docTarget.dispatch('wheel', sidebarWheel);
+    assert.equal(sidebarWheel.defaultPrevented, true);
+    assert.equal(sidebarWheel._stoppedImmediate, true);
+    assert.equal(env.counters.getBoundingClientRect, 0);
+
+    // Wheel inside managed panel is not prevented
+    const panelWheel = env.makeEvent({ clientX: 100, clientY: 400, target: env.panel });
+    env.docTarget.dispatch('wheel', panelWheel);
+    assert.equal(panelWheel.defaultPrevented, false);
+
+    // Moving pointer out of sidebar immediately removes the wheel listener
+    env.docTarget.dispatch('pointermove', env.makeEvent({ clientX: 500, clientY: 300 }));
+    assert.equal(env.nonPassiveWheelListeners().length, 0);
+
+    // Re-entering and triggering pointerleave removes the wheel listener
+    env.docTarget.dispatch('pointermove', env.makeEvent({ clientX: 100, clientY: 100 }));
+    assert.equal(env.nonPassiveWheelListeners().length, 1);
+    env.docTarget.dispatch('pointerleave', env.makeEvent());
+    assert.equal(env.nonPassiveWheelListeners().length, 0);
+
+    // Minimizing the panel while pointer is inside sidebar immediately detaches the wheel listener
+    env.docTarget.dispatch('pointermove', env.makeEvent({ clientX: 100, clientY: 100 }));
+    assert.equal(env.nonPassiveWheelListeners().length, 1);
+    const minTrigger = env.panel.querySelector('.zapia-manager-minimize-trigger');
+    assert.ok(minTrigger);
+    minTrigger._listeners.get('click')[0].fn(env.makeEvent({ target: minTrigger }));
+    assert.equal(env.panel.classList.contains('is-minimized'), true);
+    assert.equal(env.nonPassiveWheelListeners().length, 0);
+
+    // protectManagedSurface wheel listener stays passive
+    const panelWheelListeners = env.panel._listeners.get('wheel') ?? [];
+    assert.ok(panelWheelListeners.length > 0);
+    assert.equal(panelWheelListeners.every((entry) => entry.opts?.passive === true), true);
+  } finally {
+    env.dispose();
+  }
+});
+
+test('getChatViewport short-circuits button layout reads for non-primary, non-email buttons', () => {
+  const env = createRuntimeHarness({ pathname: '/chat', sidebarButtons: 150 });
+  try {
+    // Invalidate cache via resize, then move pointer into sidebar to trigger a single getChatViewport()
+    env.winTarget.dispatch('resize', env.makeEvent());
+    env.resetCounters();
+    env.docTarget.dispatch('pointermove', env.makeEvent({ clientX: 100, clientY: 100 }));
+    // 1 nav + 5 primary nav buttons + 1 email button = 7 layout reads (not 156)
+    assert.ok(
+      env.counters.getBoundingClientRect <= 10,
+      `expected <= 10 getBoundingClientRect calls, got ${env.counters.getBoundingClientRect}`,
+    );
+  } finally {
+    env.dispose();
+  }
+});
+
+test('message click guard and selected chat text copy use fast preconditions and cached geometry', () => {
+  const env = createRuntimeHarness({ pathname: '/chat' });
+  try {
+    // Header click exits immediately with 0 scans and 0 layout reads
+    env.resetCounters();
+    const headerClick = env.makeEvent({ clientX: 500, clientY: 40, target: env.messageNode });
+    env.docTarget.dispatch('click', headerClick);
+    assert.equal(headerClick.defaultPrevented, false);
+    assert.equal(env.counters.getBoundingClientRect, 0);
+    assert.equal(env.counters.fltSemanticsScans, 0);
+
+    // Sidebar click exits with 0 scans and 0 layout reads
+    env.resetCounters();
+    const sidebarClick = env.makeEvent({ clientX: 100, clientY: 200, target: env.messageNode });
+    env.docTarget.dispatch('click', sidebarClick);
+    assert.equal(sidebarClick.defaultPrevented, false);
+    assert.equal(env.counters.getBoundingClientRect, 0);
+    assert.equal(env.counters.fltSemanticsScans, 0);
+
+    // First body click populates composer cache and swallows click
+    const coldBodyClick = env.makeEvent({ clientX: 500, clientY: 200, target: env.messageNode });
+    env.docTarget.dispatch('click', coldBodyClick);
+    assert.equal(coldBodyClick.defaultPrevented, true);
+
+    // Subsequent body clicks do 0 getBoundingClientRect and 0 flt-semantics scans
+    env.resetCounters();
+    const cachedBodyClick = env.makeEvent({ clientX: 500, clientY: 200, target: env.messageNode });
+    env.docTarget.dispatch('click', cachedBodyClick);
+    assert.equal(cachedBodyClick.defaultPrevented, true);
+    assert.equal(env.counters.getBoundingClientRect, 0);
+    assert.equal(env.counters.fltSemanticsScans, 0);
+
+    // Empty selection on Ctrl+C / copy does 0 layout reads and 0 scans
+    env.resetCounters();
+    const emptyCopy = env.makeEvent({ clipboardData: { setData() {} } });
+    env.docTarget.dispatch('copy', emptyCopy);
+    assert.equal(emptyCopy.defaultPrevented, false);
+    assert.equal(env.counters.getBoundingClientRect, 0);
+    assert.equal(env.counters.fltSemanticsScans, 0);
+
+    // Valid body selection copies on copy and Ctrl+C with 0 DOM layout reads and 0 scans
+    env.setSelection({
+      rangeCount: 1,
+      toString: () => 'Copied body text',
+      getRangeAt: () => ({
+        getBoundingClientRect: () => ({ left: 400, top: 300, right: 560, bottom: 320, width: 160, height: 20 }),
+      }),
+    });
+    let clipboardText = '';
+    env.resetCounters();
+    const copyEvent = env.makeEvent({
+      clipboardData: { setData: (_type, value) => { clipboardText = value; } },
+    });
+    env.docTarget.dispatch('copy', copyEvent);
+    assert.equal(copyEvent.defaultPrevented, true);
+    assert.equal(clipboardText, 'Copied body text');
+    assert.equal(env.counters.getBoundingClientRect, 0);
+    assert.equal(env.counters.fltSemanticsScans, 0);
+
+    env.resetCounters();
+    const keyCopy = env.makeEvent({ ctrlKey: true, metaKey: false, altKey: false, key: 'c' });
+    env.docTarget.dispatch('keydown', keyCopy);
+    assert.equal(keyCopy.defaultPrevented, true);
+    assert.deepEqual(env.copiedTexts, ['Copied body text']);
+    assert.equal(env.counters.getBoundingClientRect, 0);
+    assert.equal(env.counters.fltSemanticsScans, 0);
+  } finally {
+    env.dispose();
+  }
+});
+
+test('/chat-info title copy exits in O(1) on body clicks and reuses pointerdown hit for click', () => {
+  const env = createRuntimeHarness({ pathname: '/chat-info' });
+  try {
+    // Body click (clientY > 70) performs 0 layout reads and 0 flt-semantics scans
+    env.resetCounters();
+    env.winTarget.dispatch('pointerdown', env.makeEvent({ clientX: 500, clientY: 300 }));
+    env.winTarget.dispatch('click', env.makeEvent({ clientX: 500, clientY: 300 }));
+    assert.equal(env.counters.getBoundingClientRect, 0);
+    assert.equal(env.counters.getComputedStyle, 0);
+    assert.equal(env.counters.getClientRects, 0);
+    assert.equal(env.counters.fltSemanticsScans, 0);
+
+    // Sidebar header click (clientX < navRight) does 0 flt-semantics scans after navRight is cached
+    env.winTarget.dispatch('pointerdown', env.makeEvent({ clientX: 100, clientY: 25 }));
+    env.resetCounters();
+    env.winTarget.dispatch('pointerdown', env.makeEvent({ clientX: 100, clientY: 25 }));
+    env.winTarget.dispatch('click', env.makeEvent({ clientX: 100, clientY: 25 }));
+    assert.equal(env.counters.getBoundingClientRect, 0);
+    assert.equal(env.counters.getComputedStyle, 0);
+    assert.equal(env.counters.getClientRects, 0);
+    assert.equal(env.counters.fltSemanticsScans, 0);
+
+    // Cold title click scans once on pointerdown, then reuses hit on click with 0 scans/layout reads
+    const pd = env.makeEvent({ clientX: 400, clientY: 25 });
+    env.winTarget.dispatch('pointerdown', pd);
+    assert.equal(pd.defaultPrevented, true);
+    assert.deepEqual(env.copiedTexts, ['My Chat Info Title']);
+
+    env.resetCounters();
+    const clk = env.makeEvent({ clientX: 400, clientY: 25 });
+    env.winTarget.dispatch('click', clk);
+    assert.equal(clk.defaultPrevented, true);
+    assert.equal(env.counters.getBoundingClientRect, 0);
+    assert.equal(env.counters.getComputedStyle, 0);
+    assert.equal(env.counters.getClientRects, 0);
+    assert.equal(env.counters.fltSemanticsScans, 0);
+
+    // Warm title click uses cached title rect with 0 scans and 0 layout reads across both events
+    env.resetCounters();
+    const pd2 = env.makeEvent({ clientX: 400, clientY: 25 });
+    const clk2 = env.makeEvent({ clientX: 400, clientY: 25 });
+    env.winTarget.dispatch('pointerdown', pd2);
+    env.winTarget.dispatch('click', clk2);
+    assert.equal(pd2.defaultPrevented, true);
+    assert.equal(clk2.defaultPrevented, true);
+    assert.equal(env.counters.getBoundingClientRect, 0);
+    assert.equal(env.counters.getComputedStyle, 0);
+    assert.equal(env.counters.getClientRects, 0);
+    assert.equal(env.counters.fltSemanticsScans, 0);
+  } finally {
+    env.dispose();
+  }
+});
+
+test('layout geometry cache invalidates on resize, route change, and relevant DOM updates', () => {
+  const env = createRuntimeHarness({ pathname: '/chat' });
+  try {
+    // Populate composerTop = 800
+    const firstClick = env.makeEvent({ clientX: 500, clientY: 750, target: env.messageNode });
+    env.docTarget.dispatch('click', firstClick);
+    assert.equal(firstClick.defaultPrevented, true);
+
+    // Move composer up to top=600 and trigger resize invalidation
+    env.composerNode._rect.top = 600;
+    env.winTarget.dispatch('resize', env.makeEvent());
+
+    // Now y=750 is below composerTop=600, so click should NOT be swallowed
+    const afterResizeClick = env.makeEvent({ clientX: 500, clientY: 750, target: env.messageNode });
+    env.docTarget.dispatch('click', afterResizeClick);
+    assert.equal(afterResizeClick.defaultPrevented, false);
+
+    // Move composer back to 800 and trigger MutationObserver with a relevant flt-semantics mutation
+    env.composerNode._rect.top = 800;
+    const geometryObserver = env.observers.find((obs) => obs.connected);
+    assert.ok(geometryObserver);
+    geometryObserver.cb([{
+      type: 'attributes',
+      target: env.composerNode,
+      addedNodes: [],
+      removedNodes: [],
+    }]);
+
+    const afterMutationClick = env.makeEvent({ clientX: 500, clientY: 750, target: env.messageNode });
+    env.docTarget.dispatch('click', afterMutationClick);
+    assert.equal(afterMutationClick.defaultPrevented, true);
+
+    // Managed-panel mutations do not invalidate the cache
+    env.resetCounters();
+    geometryObserver.cb([{
+      type: 'childList',
+      target: env.panel,
+      addedNodes: [new env.MockElement('div')],
+      removedNodes: [],
+    }]);
+    const stillCachedClick = env.makeEvent({ clientX: 500, clientY: 750, target: env.messageNode });
+    env.docTarget.dispatch('click', stillCachedClick);
+    assert.equal(stillCachedClick.defaultPrevented, true);
+    assert.equal(env.counters.getBoundingClientRect, 0);
+    assert.equal(env.counters.fltSemanticsScans, 0);
+  } finally {
+    env.dispose();
+  }
 });

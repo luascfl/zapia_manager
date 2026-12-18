@@ -1001,12 +1001,200 @@
     return id;
   }
 
+  const DEFAULT_NAV_RIGHT = 280;
+  const layoutGeometryCache = {
+    viewport: undefined,
+    navRect: undefined,
+    navRight: undefined,
+    composerTop: undefined,
+    composerNode: null,
+    chatInfoTitle: undefined,
+    route: null,
+  };
+  let lastPointerX = null;
+  let lastPointerY = null;
+  let pointerInSidebar = false;
+  let sidebarWheelGuardAttached = false;
+  let pendingChatInfoTitleHit = null;
+  let layoutGeometryObserver = null;
+
+  function invalidateLayoutGeometryCache(scope = 'all') {
+    if (scope === 'all' || scope === 'sidebar') {
+      layoutGeometryCache.viewport = undefined;
+      layoutGeometryCache.navRect = undefined;
+      layoutGeometryCache.navRight = undefined;
+    }
+    if (scope === 'all' || scope === 'composer') {
+      layoutGeometryCache.composerTop = undefined;
+      layoutGeometryCache.composerNode = null;
+    }
+    if (scope === 'all' || scope === 'chatInfoTitle') {
+      layoutGeometryCache.chatInfoTitle = undefined;
+      pendingChatInfoTitleHit = null;
+    }
+  }
+
+  function syncGeometryRoute() {
+    const href = location.href;
+    if (layoutGeometryCache.route !== href) {
+      layoutGeometryCache.route = href;
+      invalidateLayoutGeometryCache('all');
+    }
+  }
+
+  function updateSidebarGeometryCache(viewport) {
+    layoutGeometryCache.route = location.href;
+    layoutGeometryCache.viewport = viewport ?? null;
+    layoutGeometryCache.navRect = viewport?.nav ? viewport.navRect : null;
+    layoutGeometryCache.navRight = viewport?.nav ? viewport.navRect.right : DEFAULT_NAV_RIGHT;
+  }
+
+  function getCachedSidebarViewport() {
+    syncGeometryRoute();
+    if (
+      layoutGeometryCache.viewport !== undefined
+      && (!layoutGeometryCache.viewport?.nav || layoutGeometryCache.viewport.nav.isConnected)
+    ) {
+      return layoutGeometryCache.viewport;
+    }
+    const viewport = getChatViewport();
+    updateSidebarGeometryCache(viewport);
+    return viewport;
+  }
+
+  function getNavRight() {
+    syncGeometryRoute();
+    if (
+      layoutGeometryCache.navRight !== undefined
+      && (!layoutGeometryCache.viewport?.nav || layoutGeometryCache.viewport.nav.isConnected)
+    ) {
+      return layoutGeometryCache.navRight;
+    }
+    if (
+      layoutGeometryCache.navRect
+      && Number.isFinite(layoutGeometryCache.navRect.right)
+    ) {
+      layoutGeometryCache.navRight = layoutGeometryCache.navRect.right;
+      return layoutGeometryCache.navRight;
+    }
+    const nav = document.querySelector(
+      'flt-semantics[aria-label="Menu de navegação"]',
+    );
+    if (nav) {
+      const rect = nav.getBoundingClientRect();
+      layoutGeometryCache.navRect = rect;
+      layoutGeometryCache.navRight = rect.right;
+      return rect.right;
+    }
+    layoutGeometryCache.navRect = null;
+    layoutGeometryCache.navRight = DEFAULT_NAV_RIGHT;
+    return DEFAULT_NAV_RIGHT;
+  }
+
+  function getCachedComposerTop() {
+    syncGeometryRoute();
+    if (
+      layoutGeometryCache.composerTop !== undefined
+      && (!layoutGeometryCache.composerNode || layoutGeometryCache.composerNode.isConnected)
+    ) {
+      return layoutGeometryCache.composerTop;
+    }
+    let minTop = Infinity;
+    let composerNode = null;
+    for (const node of document.querySelectorAll('flt-semantics')) {
+      const raw = node.textContent || node.getAttribute('aria-label') || '';
+      if (!raw.includes('Adicionar anexo')) continue;
+      if (!semanticLabel(node).startsWith('Adicionar anexo')) continue;
+      const top = node.getBoundingClientRect().top;
+      if (top < minTop) {
+        minTop = top;
+        composerNode = node;
+      }
+    }
+    layoutGeometryCache.composerTop = Number.isFinite(minTop) ? minTop : null;
+    layoutGeometryCache.composerNode = composerNode;
+    return layoutGeometryCache.composerTop;
+  }
+
+  function isRelevantGeometryMutation(mutation) {
+    if (mutation.target instanceof Element && mutation.target.closest('[data-zapia-manager-control]')) {
+      return false;
+    }
+    if (mutation.type === 'attributes') {
+      return mutation.target instanceof Element && mutation.target.tagName === 'FLT-SEMANTICS';
+    }
+    if (mutation.type === 'childList') {
+      for (const node of [...mutation.addedNodes, ...mutation.removedNodes]) {
+        if (!(node instanceof Element)) continue;
+        if (node.closest('[data-zapia-manager-control]')) continue;
+        if (
+          node.tagName === 'FLT-SEMANTICS'
+          || node.tagName === 'FLUTTER-VIEW'
+          || node.tagName === 'H1'
+          || node.tagName === 'H2'
+          || node.tagName === 'H3'
+          || node.querySelector?.('flt-semantics, h1, h2, h3')
+        ) {
+          return true;
+        }
+      }
+    }
+    return false;
+  }
+
+  function installLayoutGeometryInvalidation() {
+    layoutGeometryCache.route = location.href;
+    const handleViewportChange = () => {
+      invalidateLayoutGeometryCache('all');
+      syncSidebarWheelGuard();
+    };
+    window.addEventListener('resize', handleViewportChange, { passive: true, signal: lifetime.signal });
+    window.addEventListener('popstate', handleViewportChange, { passive: true, signal: lifetime.signal });
+    window.addEventListener('hashchange', handleViewportChange, { passive: true, signal: lifetime.signal });
+
+    if (layoutGeometryObserver || !document.documentElement) return;
+    layoutGeometryObserver = new MutationObserver((mutations) => {
+      let invalidateContent = false;
+      let invalidateSidebar = false;
+      for (const mutation of mutations) {
+        if (!isRelevantGeometryMutation(mutation)) continue;
+        invalidateContent = true;
+        if (
+          !layoutGeometryCache.viewport?.nav
+          || !layoutGeometryCache.viewport.nav.isConnected
+          || mutation.target === layoutGeometryCache.viewport.nav
+        ) {
+          invalidateSidebar = true;
+        }
+      }
+      if (invalidateSidebar) {
+        invalidateLayoutGeometryCache('all');
+      } else if (invalidateContent) {
+        invalidateLayoutGeometryCache('composer');
+        invalidateLayoutGeometryCache('chatInfoTitle');
+      }
+    });
+    ownedObservers.add(layoutGeometryObserver);
+    layoutGeometryObserver.observe(document.documentElement, {
+      childList: true,
+      subtree: true,
+      attributes: true,
+      attributeFilter: ['aria-label'],
+    });
+  }
+
   function disposeRuntime() {
     if (lifetime.signal.aborted) return;
     if (chatActionDepth > 0) {
       throw new Error('Wait for the native chat action to finish before replacing the userscript.');
     }
     lifetime.abort();
+    sidebarWheelGuardAttached = false;
+    pointerInSidebar = false;
+    lastPointerX = null;
+    lastPointerY = null;
+    layoutGeometryObserver = null;
+    invalidateLayoutGeometryCache('all');
     for (const id of ownedTimeouts) window.clearTimeout(id);
     for (const id of ownedIntervals) window.clearInterval(id);
     for (const id of ownedFrames) window.cancelAnimationFrame(id);
@@ -1265,7 +1453,10 @@
       ...nav.querySelectorAll('flt-semantics[role="button"]'),
     ];
 
-    const primaryBottom = buttons.reduce((bottom, button) => {
+    let primaryBottom = HEADER_CLIP_TOP;
+    let detectedProfileTop = window.innerHeight;
+
+    for (const button of buttons) {
       const label = normalizeSpace(
         button.textContent
         || button.getAttribute('aria-label')
@@ -1273,33 +1464,20 @@
       );
 
       if (isPrimaryNavigationLabel(label)) {
-        return Math.max(
-          bottom,
+        primaryBottom = Math.max(
+          primaryBottom,
           button.getBoundingClientRect().bottom,
         );
+      } else if (EMAIL_PATTERN.test(label)) {
+        const rect = button.getBoundingClientRect();
+        if (rect.left > navRect.left + 5) {
+          detectedProfileTop = Math.min(
+            detectedProfileTop,
+            rect.top - PROFILE_BAR_PADDING,
+          );
+        }
       }
-
-      return bottom;
-    }, HEADER_CLIP_TOP);
-
-    const detectedProfileTop = buttons.reduce((top, button) => {
-      const rect = button.getBoundingClientRect();
-
-      const label = normalizeSpace(
-        button.textContent
-        || button.getAttribute('aria-label')
-        || '',
-      );
-
-      if (
-        rect.left > navRect.left + 5
-        && EMAIL_PATTERN.test(label)
-      ) {
-        return Math.min(top, rect.top - PROFILE_BAR_PADDING);
-      }
-
-      return top;
-    }, window.innerHeight);
+    }
     const profileTop = safeProfileTop(detectedProfileTop, window.innerHeight);
 
     return {
@@ -1796,28 +1974,46 @@
     later(() => notice.remove(), 4500);
   }
 
-  function chatInfoSemanticTitleNode() {
+  function chatInfoSemanticTitleEntry(navRight = getNavRight()) {
     if (!isChatInfoPath(location.pathname)) return null;
-    const navRight = getChatViewport()?.nav?.getBoundingClientRect().right ?? 280;
-    return [...document.querySelectorAll('flt-semantics')]
-      .find((node) => {
-        if (!isVisible(node) || node.closest('[data-zapia-manager-control]')) return false;
-        const rect = node.getBoundingClientRect();
-        const title = semanticLabel(node);
-        return rect.left >= navRight
-          && rect.top >= 0
-          && rect.bottom <= 56
-          && title.length >= 3
-          && title !== 'Voltar';
-      }) ?? null;
+    for (const node of document.querySelectorAll('flt-semantics')) {
+      const title = semanticLabel(node);
+      if (title.length < 3 || title === 'Voltar') continue;
+      if (node.closest('[data-zapia-manager-control]')) continue;
+      if (!isVisible(node)) continue;
+      const rect = node.getBoundingClientRect();
+      if (rect.left >= navRight && rect.top >= 0 && rect.bottom <= 56) {
+        return { node, rect };
+      }
+    }
+    return null;
+  }
+
+  function getCachedChatInfoTitle(navRight = getNavRight()) {
+    syncGeometryRoute();
+    if (!isChatInfoPath(location.pathname)) return null;
+    if (layoutGeometryCache.chatInfoTitle !== undefined) {
+      const cached = layoutGeometryCache.chatInfoTitle;
+      if (!cached || cached.node?.isConnected) return cached;
+    }
+    for (const node of document.querySelectorAll('h1, h2, h3')) {
+      if (!isVisible(node)) continue;
+      const rect = node.getBoundingClientRect();
+      if (isChatHeaderGeometry(rect)) {
+        layoutGeometryCache.chatInfoTitle = { node, rect };
+        return layoutGeometryCache.chatInfoTitle;
+      }
+    }
+    layoutGeometryCache.chatInfoTitle = chatInfoSemanticTitleEntry(navRight);
+    return layoutGeometryCache.chatInfoTitle;
+  }
+
+  function chatInfoSemanticTitleNode() {
+    return chatInfoSemanticTitleEntry()?.node ?? null;
   }
 
   function chatInfoTitleNode() {
-    if (!isChatInfoPath(location.pathname)) return null;
-    const heading = [...document.querySelectorAll('h1, h2, h3')].find((node) =>
-      isVisible(node) && isChatHeaderGeometry(node.getBoundingClientRect()),
-    );
-    return heading ?? chatInfoSemanticTitleNode();
+    return getCachedChatInfoTitle()?.node ?? null;
   }
 
   async function copyChatInfoTitle(title) {
@@ -1837,40 +2033,73 @@
     }
   }
 
-  function showChatInfoTitleCopied(node) {
-    const rect = node.getBoundingClientRect();
+  function showChatInfoTitleCopied(node, rect = null) {
+    const targetRect = rect ?? node.getBoundingClientRect();
     const notice = document.createElement('output');
     notice.className = 'zapia-manager-chat-info-copy-feedback';
     notice.dataset.zapiaManagerControl = 'true';
     notice.textContent = '✓ Copied';
-    notice.style.left = `${rect.left + rect.width / 2}px`;
-    notice.style.top = `${rect.bottom + 8}px`;
+    notice.style.left = `${targetRect.left + targetRect.width / 2}px`;
+    notice.style.top = `${targetRect.bottom + 8}px`;
     document.body.append(notice);
     later(() => notice.remove(), 1800);
   }
 
-  function isChatInfoTitleEvent(event) {
-    if (!event.isTrusted || !isChatInfoPath(location.pathname)) return null;
-    const node = chatInfoTitleNode();
-    return node && pointInRect(node.getBoundingClientRect(), event.clientX, event.clientY)
-      ? node
+  function chatInfoTitleHit(event) {
+    if (
+      !event.isTrusted
+      || !isChatInfoPath(location.pathname)
+      || event.clientY > CHAT_HEADER_BOTTOM
+    ) {
+      return null;
+    }
+    const navRight = getNavRight();
+    if (event.clientX < navRight) return null;
+    const entry = getCachedChatInfoTitle(navRight);
+    return entry && pointInRect(entry.rect, event.clientX, event.clientY)
+      ? entry
       : null;
+  }
+
+  function isChatInfoTitleEvent(event) {
+    return chatInfoTitleHit(event)?.node ?? null;
   }
 
   function installChatInfoTitleCopy() {
     window.addEventListener('pointerdown', (event) => {
-      const node = isChatInfoTitleEvent(event);
-      if (!node) return;
+      pendingChatInfoTitleHit = null;
+      const hit = chatInfoTitleHit(event);
+      if (!hit) return;
+      pendingChatInfoTitleHit = { node: hit.node, rect: hit.rect, timestamp: Date.now() };
       event.preventDefault();
       event.stopImmediatePropagation();
-      const title = semanticLabel(node);
+      const title = semanticLabel(hit.node);
       void copyChatInfoTitle(title)
-        .then(() => showChatInfoTitleCopied(node))
+        .then(() => showChatInfoTitleCopied(hit.node, hit.rect))
         .catch(() => toast('Could not copy the chat title.', 'error'));
     }, { capture: true, signal: lifetime.signal });
 
     window.addEventListener('click', (event) => {
-      if (!isChatInfoTitleEvent(event)) return;
+      if (
+        !event.isTrusted
+        || !isChatInfoPath(location.pathname)
+        || event.clientY > CHAT_HEADER_BOTTOM
+      ) {
+        pendingChatInfoTitleHit = null;
+        return;
+      }
+      const pending = pendingChatInfoTitleHit;
+      pendingChatInfoTitleHit = null;
+      if (
+        pending
+        && Date.now() - pending.timestamp < 1000
+        && pointInRect(pending.rect, event.clientX, event.clientY)
+      ) {
+        event.preventDefault();
+        event.stopImmediatePropagation();
+        return;
+      }
+      if (!chatInfoTitleHit(event)) return;
       event.preventDefault();
       event.stopImmediatePropagation();
     }, { capture: true, signal: lifetime.signal });
@@ -2681,19 +2910,23 @@
   // pointer position, so neither is affected.
   function installMessageClickGuard() {
     document.addEventListener('click', (event) => {
-      if (!event.isTrusted || event.target?.tagName !== 'FLT-SEMANTICS' || isRadarOverlayOpen()) return;
-      const composerTops = [...document.querySelectorAll('flt-semantics')]
-        .filter((node) => semanticLabel(node).startsWith('Adicionar anexo'))
-        .map((node) => node.getBoundingClientRect().top);
+      if (
+        !event.isTrusted
+        || event.target?.tagName !== 'FLT-SEMANTICS'
+        || event.clientY < CHAT_HEADER_BOTTOM
+        || isRadarOverlayOpen()
+      ) return;
+      const navRight = getNavRight();
+      if (event.clientX < navRight) return;
+      const composerTop = getCachedComposerTop();
       // No chat composer means this is not a conversation view (Radar, empty states):
       // every control there is meant to be clicked, so the guard stays out of the way.
-      if (!composerTops.length) return;
-      const navRight = getChatViewport()?.nav?.getBoundingClientRect().right ?? 280;
+      if (composerTop === null) return;
       if (isChatBodyPoint({
         clientX: event.clientX,
         clientY: event.clientY,
         navRight,
-        composerTop: Math.min(...composerTops),
+        composerTop,
       })) {
         event.stopImmediatePropagation();
         event.preventDefault();
@@ -2703,17 +2936,24 @@
 
   function installSelectedChatTextCopy() {
     const selectedChatText = () => {
+      if (location.pathname !== '/chat') return null;
       const selection = window.getSelection();
       if (!selection?.rangeCount) return null;
-      const composerTop = [...document.querySelectorAll('flt-semantics')]
-        .filter((node) => semanticLabel(node).startsWith('Adicionar anexo'))
-        .map((node) => node.getBoundingClientRect().top)
-        .sort((first, second) => first - second)[0];
-      const navRight = getChatViewport()?.nav?.getBoundingClientRect().right ?? 280;
+      const text = selection.toString();
+      if (!text.trim()) return null;
+      const rect = selection.getRangeAt(0).getBoundingClientRect();
+      if (!rect) return null;
+      const clientY = rect.top + rect.height / 2;
+      if (clientY < CHAT_HEADER_BOTTOM) return null;
+      const navRight = getNavRight();
+      const clientX = rect.left + rect.width / 2;
+      if (clientX < navRight) return null;
+      const composerTop = getCachedComposerTop();
+      if (composerTop === null) return null;
       return selectedChatTextForCopy({
         pathname: location.pathname,
-        text: selection.toString(),
-        rect: selection.getRangeAt(0).getBoundingClientRect(),
+        text,
+        rect,
         navRight,
         composerTop,
       });
@@ -3392,6 +3632,7 @@
     syncNativeSidebarLayout();
     const minimized = preferences.panel.minimized;
     panel.classList.toggle('is-minimized', minimized);
+    syncSidebarWheelGuard();
     const state = [
       JSON.stringify(preferences),
       catalogueSearchOpen,
@@ -3664,6 +3905,7 @@
     document.querySelector(
       '[data-zapia-manager-panel]',
     )?.remove();
+    syncSidebarWheelGuard();
   }
 
   // Opens a chat for a native action. When its thread id is known the router is driven
@@ -3747,8 +3989,12 @@
   }
   function syncNativeSidebarLayout() {
     const panel = document.querySelector('[data-zapia-manager-panel]');
-    if (!panel) return;
+    if (!panel) {
+      syncSidebarWheelGuard();
+      return;
+    }
     const viewport = getChatViewport();
+    updateSidebarGeometryCache(viewport);
     if (nativeNavigationAtHome(viewport)) {
       sidebarTopOffset = viewport.top - viewport.navRect.top;
     }
@@ -3774,6 +4020,10 @@
     const action = visibleMenuAction(MENU_RENAME_ACTION);
     const menuOverlaps = Boolean(bounds && action && rectanglesOverlap(bounds, action.getBoundingClientRect()));
     panel.classList.toggle('is-sidebar-hidden', !bounds || isRadarOverlayOpen() || nativeEntry || menuOverlaps);
+    if (lastPointerX !== null && lastPointerY !== null) {
+      pointerInSidebar = pointInChatViewport(viewport, lastPointerX, lastPointerY);
+    }
+    syncSidebarWheelGuard();
     if (bounds) {
       for (const [name, value] of Object.entries({
         left: `${bounds.left}px`, top: `${bounds.top}px`,
@@ -3791,16 +4041,66 @@
     }
   }
 
+  function activeSidebarPanel() {
+    return document.querySelector('.zapia-manager-sidebar:not(.is-sidebar-hidden):not(.is-minimized)');
+  }
+
+  function handleSidebarWheel(event) {
+    if (!event.isTrusted || event.target?.closest?.('[data-zapia-manager-control]')) return;
+    if (!activeSidebarPanel()) {
+      pointerInSidebar = false;
+      syncSidebarWheelGuard();
+      return;
+    }
+    const viewport = getCachedSidebarViewport();
+    if (pointInChatViewport(viewport, event.clientX, event.clientY)) {
+      event.preventDefault();
+      event.stopImmediatePropagation();
+    } else {
+      pointerInSidebar = false;
+      syncSidebarWheelGuard();
+    }
+  }
+
+  function syncSidebarWheelGuard() {
+    const shouldAttach = Boolean(
+      !lifetime.signal.aborted
+      && pointerInSidebar
+      && activeSidebarPanel(),
+    );
+    if (shouldAttach && !sidebarWheelGuardAttached) {
+      document.addEventListener('wheel', handleSidebarWheel, {
+        capture: true,
+        passive: false,
+        signal: lifetime.signal,
+      });
+      sidebarWheelGuardAttached = true;
+    } else if (!shouldAttach && sidebarWheelGuardAttached) {
+      document.removeEventListener('wheel', handleSidebarWheel, { capture: true });
+      sidebarWheelGuardAttached = false;
+    }
+  }
+
   function installSidebarWheelGuard() {
-    document.addEventListener('wheel', (event) => {
-      if (!event.isTrusted || event.target?.closest?.('[data-zapia-manager-control]')) return;
-      const panel = document.querySelector('.zapia-manager-sidebar:not(.is-sidebar-hidden):not(.is-minimized)');
-      const viewport = getChatViewport();
-      if (panel && pointInChatViewport(viewport, event.clientX, event.clientY)) {
-        event.preventDefault();
-        event.stopImmediatePropagation();
+    document.addEventListener('pointermove', (event) => {
+      lastPointerX = event.clientX;
+      lastPointerY = event.clientY;
+      if (!activeSidebarPanel()) {
+        pointerInSidebar = false;
+        syncSidebarWheelGuard();
+        return;
       }
-    }, { capture: true, passive: false, signal: lifetime.signal });
+      const viewport = getCachedSidebarViewport();
+      pointerInSidebar = pointInChatViewport(viewport, event.clientX, event.clientY);
+      syncSidebarWheelGuard();
+    }, { capture: true, passive: true, signal: lifetime.signal });
+
+    document.addEventListener('pointerleave', () => {
+      lastPointerX = null;
+      lastPointerY = null;
+      pointerInSidebar = false;
+      syncSidebarWheelGuard();
+    }, { passive: true, signal: lifetime.signal });
   }
 
   function mountControls() {
@@ -4631,6 +4931,7 @@
     enableFlutterSemantics();
     releaseFlutterTapOverlay();
     installStyles();
+    installLayoutGeometryInvalidation();
     installChatInfoTitleCopy();
     if (isChatInfoPath(location.pathname)) return;
 
