@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
 import { createRequire } from 'node:module';
 import test from 'node:test';
 
@@ -976,6 +977,83 @@ test('deletion is offered only when the server answers 404 for the chat', () => 
   assert.equal(manager.shouldOfferChatDeletion(null), false);
   assert.equal(manager.shouldOfferChatDeletion(500), false);
   assert.equal(manager.shouldOfferChatDeletion(undefined), false);
+});
+
+test('textButton rejects blank visible labels and applies optional pressed state metadata', () => {
+  const fakeDoc = {
+    createElement(tag) {
+      const attrs = new Map();
+      const classes = new Set();
+      return {
+        tagName: tag.toUpperCase(),
+        type: '',
+        className: '',
+        dataset: {},
+        textContent: '',
+        title: '',
+        classList: {
+          add(...names) { names.forEach((n) => classes.add(n)); },
+          toggle(name, force) {
+            const on = force === undefined ? !classes.has(name) : Boolean(force);
+            if (on) classes.add(name);
+            else classes.delete(name);
+            return on;
+          },
+          contains(name) { return classes.has(name); },
+        },
+        setAttribute(name, value) { attrs.set(name, String(value)); },
+        getAttribute(name) { return attrs.has(name) ? attrs.get(name) : null; },
+        addEventListener() {},
+      };
+    },
+  };
+  const { textButton } = manager.createButtonHelpers(fakeDoc);
+
+  for (const blank of ['', '   ', '\u00a0', '\t\n', null, undefined]) {
+    assert.throws(() => textButton(blank, 'Invalid', () => {}), /non-blank visible label/);
+  }
+
+  const plain = textButton('Plain', 'Show only unprefixed chats', () => {}, { pressed: true });
+  assert.equal(plain.textContent, 'Plain');
+  assert.equal(plain.getAttribute('aria-description'), 'Show only unprefixed chats');
+  assert.equal(plain.getAttribute('aria-pressed'), 'true');
+  assert.equal(plain.classList.contains('is-active'), true);
+
+  const inactive = textButton('[nº]', 'Show numbered chats', () => {}, { pressed: false });
+  assert.equal(inactive.getAttribute('aria-pressed'), 'false');
+  assert.equal(inactive.classList.contains('is-active'), false);
+
+  const regular = textButton('Refresh', 'Refresh list', () => {});
+  assert.equal(regular.getAttribute('aria-pressed'), null);
+  assert.equal(regular.classList.contains('is-active'), false);
+});
+
+test('sidebar markup uses semantic heading, list, visible Plain filter, and accessible unread counts', () => {
+  const source = fs.readFileSync(new URL('../zapia-manager.user.js', import.meta.url), 'utf8');
+
+  assert.match(source, /panel\.setAttribute\('aria-labelledby',\s*'zapia-manager-panel-title'\)/);
+  assert.match(source, /const title = document\.createElement\('h2'\);[\s\S]*title\.id = 'zapia-manager-panel-title';/);
+  assert.doesNotMatch(source, /(?:text|icon)?[Bb]utton\(\s*'\\u00a0'/);
+  assert.match(source, /const unprefixed = textButton\(\s*'Plain',\s*'Show only chats without a prefix while keeping pinned chats'/);
+  assert.match(source, /const list = document\.createElement\('ul'\);[\s\S]*list\.setAttribute\('role', 'list'\);/);
+  assert.match(source, /const empty = document\.createElement\('li'\);/);
+  assert.match(source, /const option = document\.createElement\('li'\);/);
+  assert.match(source, /visibleCount\.setAttribute\('aria-hidden', 'true'\);[\s\S]*srCount\.className = 'zapia-manager-sr-only';/);
+  assert.doesNotMatch(source, /badge\.setAttribute\('aria-label'/);
+  assert.match(source, /spinner\.setAttribute\('role', 'img'\);/);
+});
+
+test('sidebar styles include wrapping filter toolbar, non-color active cues, list resets, and sr-only utility', () => {
+  const source = fs.readFileSync(new URL('../zapia-manager.user.js', import.meta.url), 'utf8');
+
+  assert.match(source, /\.zapia-manager-panel-heading-copy h2\s*\{[^}]*margin:\s*0;/);
+  assert.match(source, /\.zapia-manager-filters\s*\{[^}]*flex-wrap:\s*wrap;[^}]*align-items:\s*center;/);
+  assert.match(source, /\.zapia-manager-filter\.is-active\s*\{[^}]*font-weight:\s*700;[^}]*box-shadow:\s*inset 0 -2px 0 0/);
+  assert.match(source, /\.zapia-manager-filter\.is-active::before\s*\{[^}]*content:\s*'\\\\2713';/);
+  assert.match(source, /\.zapia-manager-chat-list\s*\{[^}]*margin:\s*0;[^}]*list-style:\s*none;/);
+  assert.match(source, /\.zapia-manager-chat-option\.is-current\s*\{[^}]*box-shadow:\s*inset 3px 0 0 0/);
+  assert.match(source, /\.zapia-manager-chat-option\.is-current \.zapia-manager-chat-title\s*\{[^}]*font-weight:\s*700;/);
+  assert.match(source, /\.zapia-manager-sr-only\s*\{[^}]*position:\s*absolute;[^}]*overflow:\s*hidden;/);
 });
 
 test('resolveUserContentLang reads valid host BCP 47 tags and falls back to empty string', () => {
