@@ -95,8 +95,6 @@
   const FALLBACK_SIDEBAR_TOP = 320;
   const PROFILE_SAFE_BOTTOM_GUTTER = 80;
   const PROFILE_BAR_PADDING = 20;
-  let observerScheduled = false;
-  let settingsOpen = false;
 
   function normalizeSpace(value) {
     return String(value ?? '').replace(/\s+/gu, ' ').trim();
@@ -6579,17 +6577,6 @@
   function mountControls() {
     if (lifetime.signal.aborted) return;
     applyMountControlsPlan(readMountControlsPlan());
-  }
-
-  function scheduleMount() {
-    if (observerScheduled) return;
-
-    observerScheduled = true;
-
-    queueMicrotask(() => {
-      observerScheduled = false;
-      mountControls();
-    });
   }
 
   function installStyles(doc = document) {
