@@ -890,6 +890,125 @@
   }
 
 
+  function createAbortError(message = 'Operation canceled.') {
+    const error = new Error(message);
+    error.name = 'AbortError';
+    return error;
+  }
+
+  function formatCopyProgress(copyState) {
+    if (!copyState || !copyState.totalChats) return '';
+    const page = copyState.page > 0 ? copyState.page : 1;
+    return `${copyState.chatIndex}/${copyState.totalChats}, page ${page}`;
+  }
+
+  function formatProgressBanner({
+    scanning = false,
+    scanFound = 0,
+    copyState = null,
+    batchProgress = '',
+    activeRowAction = null,
+  } = {}) {
+    if (scanning) {
+      const count = Math.max(0, Number(scanFound) || 0);
+      return {
+        visible: true,
+        text: `Scanning chats: ${count} found`,
+        cancelable: true,
+        indeterminate: true,
+        percent: null,
+      };
+    }
+    if (copyState && copyState.totalChats > 0) {
+      const chatIndex = Math.max(1, Number(copyState.chatIndex) || 1);
+      const totalChats = Math.max(1, Number(copyState.totalChats) || 1);
+      const page = Math.max(1, Number(copyState.page) || 1);
+      return {
+        visible: true,
+        text: `Copying ${chatIndex}/${totalChats}, page ${page}`,
+        cancelable: true,
+        indeterminate: false,
+        percent: Math.min(100, Math.max(8, Math.round((chatIndex / totalChats) * 100))),
+      };
+    }
+    if (batchProgress) {
+      const match = /(\d+)\s*\/\s*(\d+)/.exec(batchProgress);
+      const percent = match && Number(match[2]) > 0
+        ? Math.min(100, Math.max(8, Math.round((Number(match[1]) / Number(match[2])) * 100)))
+        : null;
+      return {
+        visible: true,
+        text: `${batchProgress}…`,
+        cancelable: false,
+        indeterminate: percent === null,
+        percent,
+      };
+    }
+    if (activeRowAction?.label) {
+      return {
+        visible: true,
+        text: activeRowAction.label,
+        cancelable: false,
+        indeterminate: true,
+        percent: null,
+      };
+    }
+    return {
+      visible: false,
+      text: '',
+      cancelable: false,
+      indeterminate: false,
+      percent: null,
+    };
+  }
+
+  function computeControlLocks({
+    chatScanRunning = false,
+    chatActionDepth = 0,
+    copyRunning = false,
+    onlyUnprefixed = false,
+  } = {}) {
+    const actionRunning = chatActionDepth > 0;
+    const mutatingLocked = Boolean(chatScanRunning || actionRunning || copyRunning);
+    return {
+      readLocked: false,
+      searchLocked: false,
+      filtersLocked: false,
+      viewOptionLocked(key) {
+        return Boolean(onlyUnprefixed && String(key).startsWith('prioritize'));
+      },
+      refreshLocked: Boolean(chatScanRunning || actionRunning || copyRunning),
+      mutatingLocked,
+      rowActionLocked: mutatingLocked,
+      copyLocked: Boolean(copyRunning || actionRunning),
+    };
+  }
+
+  function planRowReconciliation(previousIds, nextIds) {
+    const prevSet = new Set(previousIds);
+    const nextSet = new Set(nextIds);
+    const removed = previousIds.filter((id) => !nextSet.has(id));
+    const added = nextIds.filter((id) => !prevSet.has(id));
+    const kept = nextIds.filter((id) => prevSet.has(id));
+    return { removed, added, kept, order: [...nextIds] };
+  }
+
+  function runWithSidebarHomeLock(lockState, task, onFinally = null) {
+    if (lockState.sidebarHomePending) return null;
+    lockState.sidebarHomePending = true;
+    let pending;
+    try {
+      pending = Promise.resolve(task());
+    } catch (error) {
+      pending = Promise.reject(error);
+    }
+    return pending.finally(() => {
+      lockState.sidebarHomePending = false;
+      if (typeof onFinally === 'function') onFinally();
+    });
+  }
+
+
   const testApi = {
     existingThreadUrl,
     normalizeSpace,
@@ -964,6 +1083,12 @@
     shortcutFromEvent,
     shortcutValidationError,
     loadPreferences,
+    createAbortError,
+    formatCopyProgress,
+    formatProgressBanner,
+    computeControlLocks,
+    planRowReconciliation,
+    runWithSidebarHomeLock,
     MENU_RENAME_ACTION,
     MENU_DELETE_ACTION,
   };
@@ -1033,6 +1158,11 @@
       throw new Error('Wait for the native chat action to finish before replacing the userscript.');
     }
     lifetime.abort();
+    scanAbortController?.abort();
+    copyAbortController?.abort();
+    closeRowMenu();
+    panelShell = null;
+    chatRowNodes.clear();
     for (const id of ownedTimeouts) window.clearTimeout(id);
     for (const id of ownedIntervals) window.clearInterval(id);
     for (const id of ownedFrames) window.cancelAnimationFrame(id);
@@ -2809,6 +2939,14 @@
   let knownChats = restoredState?.chats ?? [];
   let chatListVersion = 0;
   let chatScanRunning = false;
+  let scanFoundCount = 0;
+  let scanAbortController = null;
+  let copyAbortController = null;
+  let copyState = null;
+  let activeRowAction = null;
+  let isSearchComposing = false;
+  let panelShell = null;
+  const chatRowNodes = new Map();
   let catalogueComplete = Boolean(restoredState?.complete
     && knownChats.every((chat) => typeof chat.pinned === 'boolean'));
   let chatScanStarted = catalogueComplete;
@@ -2937,7 +3075,8 @@
     }`;
   }
 
-  async function scrollSidebar(deltaY, timeoutMs = 600) {
+  async function scrollSidebar(deltaY, timeoutMs = 600, signal = null) {
+    if (signal?.aborted) throw createAbortError('Chat scan canceled.');
     const viewport = getChatViewport();
     const view = document.querySelector('flutter-view');
 
@@ -2957,10 +3096,13 @@
 
     while (performance.now() < deadline) {
       await nextFrame();
+      if (signal?.aborted) throw createAbortError('Chat scan canceled.');
 
       if (sidebarSignature() !== before) {
         await nextFrame();
+        if (signal?.aborted) throw createAbortError('Chat scan canceled.');
         await nextFrame();
+        if (signal?.aborted) throw createAbortError('Chat scan canceled.');
         return true;
       }
     }
@@ -2968,10 +3110,11 @@
     return false;
   }
 
-  async function scrollSidebarStep(deltaY) {
-    if (await scrollSidebar(deltaY, 800)) return true;
+  async function scrollSidebarStep(deltaY, signal = null) {
+    if (signal?.aborted) throw createAbortError('Chat scan canceled.');
+    if (await scrollSidebar(deltaY, 800, signal)) return true;
 
-    return scrollSidebar(deltaY, 1800);
+    return scrollSidebar(deltaY, 1800, signal);
   }
 
   function nativeNavigationAtHome(viewport = getChatViewport()) {
@@ -2981,10 +3124,11 @@
     return Boolean(first && first.getBoundingClientRect().top >= viewport.navRect.top + HEADER_CLIP_TOP);
   }
 
-  async function scrollSidebarToTop() {
+  async function scrollSidebarToTop(signal = null) {
     if (!getChatViewport()?.nav) return;
     while (!nativeNavigationAtHome()) {
-      if (!(await scrollSidebarStep(-SIDEBAR_SCROLL_STEP * 8))) return;
+      if (signal?.aborted) throw createAbortError('Chat scan canceled.');
+      if (!(await scrollSidebarStep(-SIDEBAR_SCROLL_STEP * 8, signal))) return;
     }
   }
 
@@ -3025,42 +3169,90 @@
     throw new Error(`Zapia did not render chat ${id}.`);
   }
 
+  function createLinkedAbortController() {
+    const controller = new AbortController();
+    const onLifetimeAbort = () => controller.abort();
+    if (lifetime.signal.aborted) {
+      controller.abort();
+    } else {
+      lifetime.signal.addEventListener('abort', onLifetimeAbort, { once: true });
+    }
+    return {
+      controller,
+      cleanup() {
+        lifetime.signal.removeEventListener('abort', onLifetimeAbort);
+      },
+    };
+  }
+
+  function cancelActiveOperation() {
+    if (scanAbortController) {
+      scanAbortController.abort();
+      return;
+    }
+    if (copyAbortController) {
+      copyAbortController.abort();
+    }
+  }
+
   async function scanAllChats() {
     if (chatScanRunning || chatActionDepth > 0) return;
 
+    const { controller, cleanup } = createLinkedAbortController();
+    const { signal } = controller;
+    scanAbortController = controller;
     chatScanRunning = true;
+    scanFoundCount = 0;
     nativeSections = new WeakMap();
     chatListVersion += 1;
+    renderManagerPanel();
+
+    let found = [];
+    let aborted = false;
 
     try {
       if (!getChatViewport()?.nav) {
         if (apiSession) {
           chainAttempts = 0;
           lastThreadListRefresh = 0;
-          await fetchThreadChain();
-          reconcileCatalogue({ allowDuringScan: true });
+          await fetchThreadChain({
+            signal,
+            onProgress: (count) => {
+              scanFoundCount = count;
+              renderManagerPanel();
+            },
+          });
+          if (!signal.aborted) reconcileCatalogue({ allowDuringScan: true });
         }
         return;
       }
 
-
-      await scrollSidebarToTop();
-
-      let found = [];
+      await scrollSidebarToTop(signal);
 
       for (;;) {
+        if (signal.aborted) throw createAbortError('Chat scan canceled.');
         found = mergeChatList(found, collectSidebarChats());
+        if (found.length !== scanFoundCount) {
+          scanFoundCount = found.length;
+          renderManagerPanel();
+        }
 
-        if (!(await scrollSidebarStep(SIDEBAR_SCROLL_STEP))) break;
+        if (!(await scrollSidebarStep(SIDEBAR_SCROLL_STEP, signal))) break;
       }
 
       for (;;) {
+        if (signal.aborted) throw createAbortError('Chat scan canceled.');
         found = mergeChatList(found, collectSidebarChats());
+        if (found.length !== scanFoundCount) {
+          scanFoundCount = found.length;
+          renderManagerPanel();
+        }
 
-        if (!(await scrollSidebarStep(-SIDEBAR_SCROLL_STEP))) break;
+        if (!(await scrollSidebarStep(-SIDEBAR_SCROLL_STEP, signal))) break;
       }
 
       found = mergeChatList(found, collectSidebarChats());
+      scanFoundCount = found.length;
 
       if (found.length) {
         setKnownChats(found);
@@ -3068,13 +3260,27 @@
         pruneSelection();
       }
 
-      await scrollSidebarToTop();
+      await scrollSidebarToTop(signal);
     } catch (error) {
-      if (error.name !== 'AbortError') throw error;
+      if (error?.name === 'AbortError') {
+        aborted = true;
+        if (found.length) {
+          setKnownChats(mergeChatList(knownChats, found));
+          pruneSelection();
+        }
+      } else {
+        throw error;
+      }
     } finally {
+      cleanup();
+      scanAbortController = null;
       chatScanRunning = false;
+      scanFoundCount = 0;
       chatListVersion += 1;
-      if (!lifetime.signal.aborted) mountControls();
+      if (!lifetime.signal.aborted) {
+        if (aborted) renderManagerPanel();
+        else mountControls();
+      }
     }
   }
 
@@ -3087,7 +3293,7 @@
     }, 2500);
   }
 
-  async function runChatAction(task, { refresh = true } = {}) {
+  async function runChatAction(task, { refresh = true, chatId = null, label = '' } = {}) {
     assertRuntimeActive();
     if (chatScanRunning) {
       throw new Error(
@@ -3099,12 +3305,16 @@
     }
 
     chatActionDepth += 1;
+    activeRowAction = chatId || label
+      ? { chatId, label: label || 'Working…', rowLabel: 'Working…' }
+      : null;
     renderManagerPanel();
 
     try {
       await task();
     } finally {
       chatActionDepth -= 1;
+      if (chatActionDepth === 0) activeRowAction = null;
       if (refresh) refreshAfterAction();
       renderManagerPanel();
     }
@@ -3262,8 +3472,10 @@
   }
 
   function togglePanelMinimized() {
+    const nextMinimized = !preferences.panel.minimized;
+    if (nextMinimized) closeRowMenu();
     savePreferences(
-      { ...preferences, panel: { ...preferences.panel, minimized: !preferences.panel.minimized } },
+      { ...preferences, panel: { ...preferences.panel, minimized: nextMinimized } },
       window.localStorage,
     );
     renderManagerPanel();
@@ -3272,15 +3484,13 @@
   function openCatalogueSearch() {
     catalogueSearchOpen = true;
     renderManagerPanel();
-    queueMicrotask(() => {
-      const input = document.querySelector('.zapia-manager-search-input');
-      input?.focus();
-    });
+    panelShell?.searchInput?.focus();
   }
 
   function clearCatalogueSearch() {
     catalogueSearchOpen = false;
     catalogueSearchQuery = '';
+    isSearchComposing = false;
     pruneHiddenSelection();
     renderManagerPanel();
   }
@@ -3289,12 +3499,6 @@
     catalogueSearchQuery = query;
     pruneHiddenSelection();
     renderManagerPanel();
-    queueMicrotask(() => {
-      const input = document.querySelector('.zapia-manager-search-input');
-      if (!input) return;
-      input.focus();
-      input.setSelectionRange(input.value.length, input.value.length);
-    });
   }
 
   let activeRowMenu = null;
@@ -3331,21 +3535,21 @@
           'the native rename action',
         );
         editAction.click();
-      }, { refresh: false });
+      }, { refresh: false, chatId: chat.id, label: `Renaming "${chat.title}"…` });
     });
 
     const prefix0Item = button(`${preferences.prefixes[0]} Prefix`, `Prefix with ${preferences.prefixes[0]}`, async () => {
       closeRowMenu();
       await runChatAction(async () => {
         await rediscoverAndApply(chat.id, `${preferences.prefixes[0]} `);
-      });
+      }, { chatId: chat.id, label: `Prefixing "${chat.title}"…` });
     });
 
     const prefix1Item = button(`${preferences.prefixes[1]} Prefix`, `Prefix with ${preferences.prefixes[1]}`, async () => {
       closeRowMenu();
       await runChatAction(async () => {
         await rediscoverAndApply(chat.id, `${preferences.prefixes[1]} `);
-      });
+      }, { chatId: chat.id, label: `Prefixing "${chat.title}"…` });
     });
 
     const deleteItem = button('Delete', 'Delete chat', async () => {
@@ -3353,7 +3557,7 @@
       assertChatTitle(chat.title);
       await runChatAction(async () => {
         await rediscoverAndDelete(chat.id);
-      });
+      }, { chatId: chat.id, label: `Deleting "${chat.title}"…` });
     });
     deleteItem.classList.add('is-danger');
 
@@ -3371,6 +3575,7 @@
   }
 
   async function openCatalogueChat(id) {
+    const targetChat = knownChats.find((candidate) => candidate.id === id);
     try {
       await runChatAction(async () => {
         try {
@@ -3379,7 +3584,7 @@
         } finally {
           await scrollSidebarToTop();
         }
-      }, { refresh: false });
+      }, { refresh: false, chatId: id, label: targetChat ? `Opening "${targetChat.title}"…` : 'Opening chat…' });
     } catch (error) {
       if (!isUnavailableChatError(error)) throw error;
       const chat = knownChats.find((candidate) => candidate.id === id);
@@ -3406,6 +3611,354 @@
     }
   }
 
+  function createChatRowNode(chat) {
+    const option = document.createElement('div');
+    option.className = 'zapia-manager-chat-option';
+    option.dataset.chatId = chat.id;
+
+    const select = document.createElement('input');
+    select.type = 'checkbox';
+
+    const entry = {
+      chat,
+      option,
+      select,
+      open: null,
+      status: null,
+      pending: null,
+      unread: null,
+      menu: null,
+    };
+
+    const selectRange = (checked) => {
+      const ids = chatRangeIds(filteredChats(), selectionAnchorId, entry.chat.id);
+      if (!ids) return false;
+      for (const id of ids) {
+        if (checked) selectedChatIds.add(id);
+        else selectedChatIds.delete(id);
+      }
+      return true;
+    };
+
+    select.addEventListener('click', (event) => {
+      const checked = select.checked;
+      if (!(event.shiftKey && selectRange(checked))) {
+        if (checked) selectedChatIds.add(entry.chat.id);
+        else selectedChatIds.delete(entry.chat.id);
+        selectionAnchorId = entry.chat.id;
+      }
+      renderManagerPanel();
+    });
+
+    // Shift+click must extend the selection, not select the text of the rows in between.
+    option.addEventListener('mousedown', (event) => {
+      if (event.shiftKey) event.preventDefault();
+    });
+
+    const open = button(chat.title, `Open ${chat.title}`, () => openCatalogueChat(entry.chat.id));
+    open.removeAttribute('title');
+    open.classList.add('zapia-manager-chat-title');
+    open.addEventListener('click', (event) => {
+      if (!event.shiftKey) return;
+      event.preventDefault();
+      event.stopImmediatePropagation();
+      if (!selectRange(true)) {
+        selectedChatIds.add(entry.chat.id);
+        selectionAnchorId = entry.chat.id;
+      }
+      renderManagerPanel();
+    }, true);
+
+    const status = document.createElement('span');
+    status.className = 'zapia-manager-row-status';
+    status.hidden = true;
+
+    const menu = button('⋯', `More actions for ${chat.title}`, () => openRowMenu(menu, entry.chat));
+    menu.classList.add('zapia-manager-chat-menu');
+
+    entry.open = open;
+    entry.status = status;
+    entry.menu = menu;
+
+    option.append(select, open, status, menu);
+    return entry;
+  }
+
+  function updateChatRowNode(entry, chat, locks) {
+    entry.chat = chat;
+    const isCurrent = chat.id === activeCatalogueId;
+    const isWorking = activeRowAction?.chatId === chat.id;
+
+    entry.option.classList.toggle('is-current', isCurrent);
+    entry.option.classList.toggle('is-working', isWorking);
+    entry.option.dataset.chatId = chat.id;
+    entry.option.dataset.pinned = String(chat.pinned);
+
+    entry.select.checked = selectedChatIds.has(chat.id);
+    entry.select.disabled = locks.rowActionLocked;
+    entry.select.setAttribute('aria-label', `Select ${chat.title}`);
+
+    if (entry.open.textContent !== chat.title) {
+      entry.open.textContent = chat.title;
+    }
+    entry.open.setAttribute('aria-label', `Open ${chat.title}`);
+    entry.open.disabled = locks.rowActionLocked;
+    if (isCurrent) entry.open.setAttribute('aria-current', 'page');
+    else entry.open.removeAttribute('aria-current');
+
+    entry.status.hidden = !isWorking;
+    if (isWorking) {
+      const label = activeRowAction.rowLabel || 'Working…';
+      if (entry.status.textContent !== label) entry.status.textContent = label;
+    }
+
+    if (chat.pending && !isWorking) {
+      if (!entry.pending) {
+        const spinner = document.createElement('span');
+        spinner.className = 'zapia-manager-pending';
+        spinner.textContent = '\u21bb';
+        spinner.setAttribute('role', 'img');
+        spinner.setAttribute('aria-label', 'Zapia is replying');
+        spinner.title = 'Zapia is replying';
+        entry.pending = spinner;
+      }
+      if (!entry.pending.isConnected) {
+        entry.option.insertBefore(entry.pending, entry.unread?.isConnected ? entry.unread : entry.menu);
+      }
+    } else if (entry.pending?.isConnected) {
+      entry.pending.remove();
+    }
+
+    if (chat.unread > 0 && !isWorking) {
+      if (!entry.unread) {
+        const badge = document.createElement('span');
+        badge.className = 'zapia-manager-unread';
+        entry.unread = badge;
+      }
+      const badgeText = chat.unread > 99 ? '99+' : String(chat.unread);
+      if (entry.unread.textContent !== badgeText) entry.unread.textContent = badgeText;
+      entry.unread.setAttribute('aria-label', `${chat.unread} unread message${chat.unread === 1 ? '' : 's'}`);
+      if (!entry.unread.isConnected) {
+        entry.option.insertBefore(entry.unread, entry.menu);
+      }
+    } else if (entry.unread?.isConnected) {
+      entry.unread.remove();
+    }
+
+    entry.menu.setAttribute('aria-label', `More actions for ${chat.title}`);
+    entry.menu.title = `More actions for ${chat.title}`;
+    entry.menu.disabled = locks.rowActionLocked;
+  }
+
+  function mountManagerPanelShell(panel) {
+    const heading = document.createElement('div');
+    heading.className = 'zapia-manager-panel-heading';
+    const headingCopy = document.createElement('div');
+    headingCopy.className = 'zapia-manager-panel-heading-copy';
+    const title = document.createElement('strong');
+    title.textContent = 'Chats';
+    const summary = document.createElement('span');
+    summary.setAttribute('role', 'status');
+    headingCopy.append(title, document.createTextNode(' '), summary);
+
+    const headingActions = document.createElement('div');
+    headingActions.className = 'zapia-manager-panel-heading-actions';
+    const settings = button('⚙', 'Configure emojis and shortcuts', configurePreferences);
+    settings.classList.add('zapia-manager-settings-trigger');
+    const minimize = button('-', 'Minimize chat panel', togglePanelMinimized);
+    minimize.classList.add('zapia-manager-minimize-trigger');
+    headingActions.append(settings, minimize);
+    heading.append(headingCopy, headingActions);
+
+    const staleNotice = document.createElement('div');
+    staleNotice.className = 'zapia-manager-stale-notice';
+    staleNotice.hidden = true;
+    const staleMessage = document.createElement('span');
+    const staleClean = button(
+      'Clean up',
+      'Remove these chats from the Zapia cache stored in this browser',
+      purgeStaleThreads,
+    );
+    staleNotice.append(staleMessage, staleClean);
+
+    const filters = document.createElement('div');
+    filters.className = 'zapia-manager-filters';
+
+    const filterChips = document.createElement('div');
+    filterChips.className = 'zapia-manager-filter-chips';
+    const unprefixed = button(
+      '\u00a0',
+      'Show only chats without a prefix while keeping pinned chats',
+      () => setViewOption('onlyUnprefixed', !preferences.view.onlyUnprefixed),
+    );
+    unprefixed.classList.add('zapia-manager-filter', 'zapia-manager-unprefixed-filter');
+    filterChips.append(unprefixed);
+
+    const chipButtons = new Map();
+    for (const [key, label, hint] of [
+      ['numbered', '[nº]', 'Show chats with a numeric [id]'],
+      ['prefix-0', preferences.prefixes[0], 'Show chats with the first emoji'],
+      ['prefix-1', preferences.prefixes[1], 'Show chats with the second emoji'],
+      ['unread', '●', 'Show only chats with unread messages'],
+    ]) {
+      const chip = button(label, hint, () => toggleFilter(key));
+      chip.classList.add('zapia-manager-filter');
+      if (key === 'unread') chip.classList.add('zapia-manager-unread-filter');
+      chipButtons.set(key, chip);
+      filterChips.append(chip);
+    }
+
+    const searchInput = document.createElement('input');
+    searchInput.className = 'zapia-manager-search-input';
+    searchInput.dataset.zapiaManagerControl = 'true';
+    searchInput.type = 'search';
+    searchInput.placeholder = 'Search chats';
+    searchInput.setAttribute('aria-label', 'Search chats');
+    searchInput.hidden = true;
+    searchInput.addEventListener('compositionstart', () => {
+      isSearchComposing = true;
+    });
+    searchInput.addEventListener('compositionend', () => {
+      isSearchComposing = false;
+      setCatalogueSearchQuery(searchInput.value);
+    });
+    searchInput.addEventListener('input', () => {
+      if (isSearchComposing) return;
+      setCatalogueSearchQuery(searchInput.value);
+    });
+    searchInput.addEventListener('keydown', (event) => {
+      if (event.key !== 'Escape') return;
+      event.preventDefault();
+      clearCatalogueSearch();
+    });
+
+    const searchToggle = button('🔍', 'Search chats', () => {
+      if (catalogueSearchOpen) clearCatalogueSearch();
+      else openCatalogueSearch();
+    });
+    searchToggle.classList.add('zapia-manager-search');
+
+    const refresh = button('↻', 'Refresh the complete chat list', scanAllChats);
+    refresh.classList.add('zapia-manager-refresh');
+
+    filters.append(filterChips, searchInput, searchToggle, refresh);
+
+    const progressBanner = document.createElement('div');
+    progressBanner.className = 'zapia-manager-progress-banner';
+    progressBanner.setAttribute('role', 'status');
+    progressBanner.setAttribute('aria-live', 'polite');
+    progressBanner.hidden = true;
+    const progressRow = document.createElement('div');
+    progressRow.className = 'zapia-manager-progress-row';
+    const progressText = document.createElement('span');
+    progressText.className = 'zapia-manager-progress-text';
+    const progressCancel = button('Cancel', 'Cancel the current operation', cancelActiveOperation);
+    progressCancel.classList.add('zapia-manager-progress-cancel');
+    progressRow.append(progressText, progressCancel);
+    const progressTrack = document.createElement('div');
+    progressTrack.className = 'zapia-manager-progress-track';
+    const progressBar = document.createElement('div');
+    progressBar.className = 'zapia-manager-progress-bar';
+    progressTrack.append(progressBar);
+    progressBanner.append(progressRow, progressTrack);
+
+    const advanced = document.createElement('details');
+    advanced.className = 'zapia-manager-view-options';
+    advanced.open = panel.dataset.viewOptionsOpen === 'true';
+    const advancedTitle = document.createElement('summary');
+    advanced.append(advancedTitle);
+    advanced.addEventListener('toggle', () => {
+      panel.dataset.viewOptionsOpen = String(advanced.open);
+    });
+    const viewOptionControls = new Map();
+    for (const key of ['prioritizeAgents', 'prioritizeIds', 'hideCompleted']) {
+      const field = document.createElement('label');
+      const input = document.createElement('input');
+      input.type = 'checkbox';
+      input.dataset.viewOption = key;
+      input.addEventListener('change', () => setViewOption(key, input.checked));
+      const textNode = document.createTextNode('');
+      field.append(input, textNode);
+      advanced.append(field);
+      viewOptionControls.set(key, { input, textNode });
+    }
+
+    const list = document.createElement('div');
+    list.className = 'zapia-manager-chat-list';
+    list.addEventListener('scroll', closeRowMenu, { passive: true });
+    const empty = document.createElement('span');
+    empty.className = 'zapia-manager-empty';
+    empty.hidden = true;
+    list.append(empty);
+
+    const actions = document.createElement('div');
+    actions.className = 'zapia-manager-panel-actions';
+    actions.hidden = true;
+    const copyContext = button(
+      'Copy context',
+      'Copy the title and full conversation of the selected chats to the clipboard',
+      copySelectedChatsContext,
+    );
+    copyContext.classList.add('zapia-manager-copy-context');
+    const prefixOk = button(
+      '',
+      'Apply the first prefix to selected chats',
+      () => applyPrefixToSelectedChats(`${preferences.prefixes[0]} `),
+    );
+    const prefixYellow = button(
+      '',
+      'Apply the second prefix to selected chats',
+      () => applyPrefixToSelectedChats(`${preferences.prefixes[1]} `),
+    );
+    const remove = button('', 'Delete selected chats', deleteSelectedChats);
+    const clear = button('Clear selection', 'Clear chat selection', () => {
+      selectedChatIds.clear();
+      selectionAnchorId = null;
+      deletionQueue = [];
+      renderManagerPanel();
+    });
+    actions.append(copyContext, prefixOk, prefixYellow, remove, clear);
+
+    panel.append(heading, staleNotice, filters, progressBanner, advanced, list, actions);
+
+    if (restoredState?.listScroll) {
+      list.scrollTop = restoredState.listScroll;
+      restoredState.listScroll = 0;
+    }
+
+    return {
+      panel,
+      summary,
+      settings,
+      minimize,
+      staleNotice,
+      staleMessage,
+      staleClean,
+      filters,
+      filterChips,
+      unprefixed,
+      chipButtons,
+      searchInput,
+      searchToggle,
+      refresh,
+      progressBanner,
+      progressText,
+      progressCancel,
+      progressBar,
+      advanced,
+      advancedTitle,
+      viewOptionControls,
+      list,
+      empty,
+      actions,
+      copyContext,
+      prefixOk,
+      prefixYellow,
+      remove,
+      clear,
+    };
+  }
+
   function renderManagerPanel() {
     let panel = document.querySelector('[data-zapia-manager-panel]');
     if (!panel) {
@@ -3416,17 +3969,28 @@
       panel.setAttribute('aria-label', 'Chats');
       protectManagedSurface(panel);
       document.body.append(panel);
+      chatRowNodes.clear();
+      panelShell = mountManagerPanelShell(panel);
+    } else if (!panelShell || panelShell.panel !== panel) {
+      panel.replaceChildren();
+      chatRowNodes.clear();
+      panelShell = mountManagerPanelShell(panel);
     }
+
     syncNativeSidebarLayout();
     const minimized = preferences.panel.minimized;
     panel.classList.toggle('is-minimized', minimized);
+    if (minimized) closeRowMenu();
+
     const state = [
       JSON.stringify(preferences),
       catalogueSearchOpen,
       catalogueSearchQuery,
       [...activeFilters].sort().join(','),
       chatScanRunning,
+      scanFoundCount,
       chatActionDepth > 0,
+      activeRowAction ? `${activeRowAction.chatId ?? ''}:${activeRowAction.label ?? ''}` : '',
       chatListVersion,
       activeCatalogueId,
       [...selectedChatIds].join('\u0001'),
@@ -3437,258 +4001,160 @@
       pendingSignature(),
     ].join('|');
     if (panel.dataset.zapiaManagerState === state) return;
-    const previousScroll = panel.querySelector('.zapia-manager-chat-list')?.scrollTop
-      ?? restoredState?.listScroll ?? 0;
     panel.dataset.zapiaManagerState = state;
-    panel.replaceChildren();
+
+    const shell = panelShell;
     const chats = filteredChats();
-    const busy = chatScanRunning || chatActionDepth > 0;
+    const copyRunning = Boolean(copyState || copyProgress);
+    const locks = computeControlLocks({
+      chatScanRunning,
+      chatActionDepth,
+      copyRunning,
+      onlyUnprefixed: preferences.view.onlyUnprefixed,
+    });
+    const banner = formatProgressBanner({
+      scanning: chatScanRunning,
+      scanFound: scanFoundCount,
+      copyState,
+      batchProgress,
+      activeRowAction,
+    });
 
-    const heading = document.createElement('div');
-    heading.className = 'zapia-manager-panel-heading';
-    const headingCopy = document.createElement('div');
-    headingCopy.className = 'zapia-manager-panel-heading-copy';
-    const title = document.createElement('strong');
-    title.textContent = 'Chats';
-    const summary = document.createElement('span');
-    summary.setAttribute('role', 'status');
-    summary.textContent = batchProgress ? `${batchProgress}…` : chatScanRunning ? 'Loading…'
-      : selectedChatIds.size ? `${selectedChatIds.size} selected`
-        : activeFilters.size || preferences.view.onlyUnprefixed || catalogueSearchQuery ? `${chats.length} of ${knownChats.length}` : String(knownChats.length);
-    headingCopy.append(title, document.createTextNode(' '), summary);
-    const headingActions = document.createElement('div');
-    headingActions.className = 'zapia-manager-panel-heading-actions';
-    const settings = button('⚙', 'Configure emojis and shortcuts', configurePreferences);
-    settings.classList.add('zapia-manager-settings-trigger');
-    settings.disabled = busy;
-    const minimize = button(
-      minimized ? '+' : '-',
-      minimized ? 'Expand chat panel' : 'Minimize chat panel',
-      togglePanelMinimized,
-    );
-    minimize.classList.add('zapia-manager-minimize-trigger');
-    headingActions.append(settings, minimize);
-    heading.append(headingCopy, headingActions);
-    panel.append(heading);
-    if (minimized) return;
+    shell.summary.textContent = selectedChatIds.size
+      ? `${selectedChatIds.size} selected`
+      : activeFilters.size || preferences.view.onlyUnprefixed || catalogueSearchQuery
+        ? `${chats.length} of ${knownChats.length}`
+        : String(knownChats.length);
 
-    if (staleThreadIds.length) {
-      const notice = document.createElement('div');
-      notice.className = 'zapia-manager-stale-notice';
-      const message = document.createElement('span');
-      message.textContent = `${staleThreadIds.length} chat${staleThreadIds.length === 1 ? '' : 's'} no longer exist${staleThreadIds.length === 1 ? 's' : ''} on Zapia and cannot open.`;
-      const clean = button(
-        'Clean up',
-        'Remove these chats from the Zapia cache stored in this browser',
-        purgeStaleThreads,
-      );
-      clean.disabled = busy;
-      notice.append(message, clean);
-      panel.append(notice);
+    shell.settings.disabled = locks.mutatingLocked;
+    shell.minimize.textContent = minimized ? '+' : '-';
+    const minimizeLabel = minimized ? 'Expand chat panel' : 'Minimize chat panel';
+    shell.minimize.title = minimizeLabel;
+    shell.minimize.setAttribute('aria-label', minimizeLabel);
+
+    if (minimized) {
+      shell.staleNotice.hidden = true;
+      shell.filters.hidden = true;
+      shell.progressBanner.hidden = true;
+      shell.advanced.hidden = true;
+      shell.list.hidden = true;
+      shell.actions.hidden = true;
+      return;
     }
 
-    const filters = document.createElement('div');
-    filters.className = 'zapia-manager-filters';
-    if (catalogueSearchOpen) {
-      const input = document.createElement('input');
-      input.className = 'zapia-manager-search-input';
-      input.dataset.zapiaManagerControl = 'true';
-      input.type = 'search';
-      input.value = catalogueSearchQuery;
-      input.placeholder = 'Search chats';
-      input.setAttribute('aria-label', 'Search chats');
-      input.disabled = busy;
-      input.addEventListener('input', () => setCatalogueSearchQuery(input.value));
-      input.addEventListener('keydown', (event) => {
-        if (event.key !== 'Escape') return;
-        event.preventDefault();
-        clearCatalogueSearch();
-      });
-      filters.append(input);
-    } else {
-      const unprefixed = button(
-        '\u00a0',
-        'Show only chats without a prefix while keeping pinned chats',
-        () => setViewOption('onlyUnprefixed', !preferences.view.onlyUnprefixed),
-      );
-      unprefixed.classList.add('zapia-manager-filter', 'zapia-manager-unprefixed-filter');
-      unprefixed.classList.toggle('is-active', preferences.view.onlyUnprefixed);
-      unprefixed.setAttribute('aria-pressed', String(preferences.view.onlyUnprefixed));
-      filters.append(unprefixed);
-      for (const [key, label, hint] of [
-        ['numbered', '[nº]', 'Show chats with a numeric [id]'],
-        ['prefix-0', preferences.prefixes[0], 'Show chats with the first emoji'],
-        ['prefix-1', preferences.prefixes[1], 'Show chats with the second emoji'],
-        ['unread', '●', 'Show only chats with unread messages'],
-      ]) {
-        const chip = button(label, hint, () => toggleFilter(key));
-        chip.classList.add('zapia-manager-filter');
-        if (key === 'unread') chip.classList.add('zapia-manager-unread-filter');
-        chip.classList.toggle('is-active', activeFilters.has(key));
-        chip.setAttribute('aria-pressed', String(activeFilters.has(key)));
-        filters.append(chip);
-      }
+    const hasStale = staleThreadIds.length > 0;
+    shell.staleNotice.hidden = !hasStale;
+    if (hasStale) {
+      shell.staleMessage.textContent = `${staleThreadIds.length} chat${staleThreadIds.length === 1 ? '' : 's'} no longer exist${staleThreadIds.length === 1 ? 's' : ''} on Zapia and cannot open.`;
+      shell.staleClean.disabled = locks.mutatingLocked;
     }
-    const search = button(
-      catalogueSearchOpen ? '×' : '🔍',
-      catalogueSearchOpen ? 'Clear search' : 'Search chats',
-      catalogueSearchOpen ? clearCatalogueSearch : openCatalogueSearch,
-    );
-    search.classList.add('zapia-manager-search');
-    search.classList.toggle('is-clear', catalogueSearchOpen);
-    search.disabled = busy;
-    const refresh = button('↻', 'Refresh the complete chat list', scanAllChats);
-    refresh.classList.add('zapia-manager-refresh');
-    refresh.disabled = busy;
-    filters.append(search, refresh);
-    panel.append(filters);
 
-    const advanced = document.createElement('details');
-    advanced.className = 'zapia-manager-view-options';
-    advanced.open = panel.dataset.viewOptionsOpen === 'true';
-    const advancedTitle = document.createElement('summary');
-    advancedTitle.textContent = `Filters and priorities${Object.entries(preferences.view)
+    shell.filters.hidden = false;
+    shell.filterChips.hidden = catalogueSearchOpen;
+    shell.searchInput.hidden = !catalogueSearchOpen;
+    shell.searchInput.disabled = locks.searchLocked;
+    if (!isSearchComposing && shell.searchInput.value !== catalogueSearchQuery) {
+      shell.searchInput.value = catalogueSearchQuery;
+    }
+
+    shell.unprefixed.classList.toggle('is-active', preferences.view.onlyUnprefixed);
+    shell.unprefixed.setAttribute('aria-pressed', String(preferences.view.onlyUnprefixed));
+    shell.unprefixed.disabled = locks.filtersLocked;
+
+    for (const [key, chip] of shell.chipButtons.entries()) {
+      if (key === 'prefix-0') chip.textContent = preferences.prefixes[0];
+      else if (key === 'prefix-1') chip.textContent = preferences.prefixes[1];
+      chip.classList.toggle('is-active', activeFilters.has(key));
+      chip.setAttribute('aria-pressed', String(activeFilters.has(key)));
+      chip.disabled = locks.filtersLocked;
+    }
+
+    shell.searchToggle.textContent = catalogueSearchOpen ? '×' : '🔍';
+    const searchLabel = catalogueSearchOpen ? 'Clear search' : 'Search chats';
+    shell.searchToggle.title = searchLabel;
+    shell.searchToggle.setAttribute('aria-label', searchLabel);
+    shell.searchToggle.classList.toggle('is-clear', catalogueSearchOpen);
+    shell.searchToggle.disabled = locks.searchLocked;
+
+    shell.refresh.disabled = locks.refreshLocked;
+
+    shell.progressBanner.hidden = !banner.visible;
+    if (banner.visible) {
+      shell.progressText.textContent = banner.text;
+      shell.progressCancel.hidden = !banner.cancelable;
+      shell.progressCancel.disabled = false;
+      shell.progressBar.classList.toggle('is-indeterminate', banner.indeterminate);
+      shell.progressBar.style.width = banner.percent === null ? '' : `${banner.percent}%`;
+    }
+
+    shell.advanced.hidden = false;
+    shell.advancedTitle.textContent = `Filters and priorities${Object.entries(preferences.view)
       .some(([key, value]) => key !== 'onlyUnprefixed' && value) ? ' • active' : ''}`;
-    advanced.append(advancedTitle);
-    advanced.addEventListener('toggle', () => { panel.dataset.viewOptionsOpen = String(advanced.open); });
-    for (const [key, label] of [
-      ['prioritizeAgents', `Prioritize agents and skills (${preferences.prefixes[1]})`],
-      ['prioritizeIds', 'Prioritize pending IDs'],
-      ['hideCompleted', `Hide completed (${preferences.prefixes[0]})`],
-    ]) {
-      const field = document.createElement('label');
-      const input = document.createElement('input');
-      input.type = 'checkbox';
-      input.dataset.viewOption = key;
+    const viewLabels = {
+      prioritizeAgents: `Prioritize agents and skills (${preferences.prefixes[1]})`,
+      prioritizeIds: 'Prioritize pending IDs',
+      hideCompleted: `Hide completed (${preferences.prefixes[0]})`,
+    };
+    for (const [key, { input, textNode }] of shell.viewOptionControls.entries()) {
       input.checked = preferences.view[key];
-      input.disabled = busy || (preferences.view.onlyUnprefixed && key.startsWith('prioritize'));
-      input.addEventListener('change', () => setViewOption(key, input.checked));
-      field.append(input, document.createTextNode(label));
-      advanced.append(field);
+      input.disabled = locks.viewOptionLocked(key);
+      if (textNode.textContent !== viewLabels[key]) textNode.textContent = viewLabels[key];
     }
-    panel.append(advanced);
 
-    const list = document.createElement('div');
-    list.className = 'zapia-manager-chat-list';
+    shell.list.hidden = false;
+    const nextIds = new Set(chats.map((chat) => chat.id));
+    for (const [id, entry] of chatRowNodes.entries()) {
+      if (!nextIds.has(id)) {
+        entry.option.remove();
+        chatRowNodes.delete(id);
+      }
+    }
+
+    if (activeRowMenu && !nextIds.has(activeRowMenu.dataset.chatId)) {
+      closeRowMenu();
+    }
+
     if (!chats.length) {
-      const empty = document.createElement('span');
-      empty.className = 'zapia-manager-empty';
-      empty.textContent = chatScanRunning ? 'Loading chats…' : 'No chats found.';
-      list.append(empty);
-    }
-    for (const chat of chats) {
-      const option = document.createElement('div');
-      option.className = 'zapia-manager-chat-option';
-      option.classList.toggle('is-current', chat.id === activeCatalogueId);
-      option.dataset.chatId = chat.id;
-      option.dataset.pinned = String(chat.pinned);
-      const select = document.createElement('input');
-      select.type = 'checkbox';
-      select.checked = selectedChatIds.has(chat.id);
-      select.disabled = busy;
-      select.setAttribute('aria-label', `Select ${chat.title}`);
-      const selectRange = (checked) => {
-        const ids = chatRangeIds(chats, selectionAnchorId, chat.id);
-        if (!ids) return false;
-        for (const id of ids) {
-          if (checked) selectedChatIds.add(id);
-          else selectedChatIds.delete(id);
+      shell.empty.hidden = false;
+      shell.empty.textContent = chatScanRunning ? 'Loading chats…' : 'No chats found.';
+    } else {
+      shell.empty.hidden = true;
+      let cursor = shell.list.firstElementChild;
+      if (cursor === shell.empty) cursor = cursor.nextElementSibling;
+      for (const chat of chats) {
+        let entry = chatRowNodes.get(chat.id);
+        if (!entry) {
+          entry = createChatRowNode(chat);
+          chatRowNodes.set(chat.id, entry);
         }
-        return true;
-      };
-      select.addEventListener('click', (event) => {
-        const checked = select.checked;
-        if (!(event.shiftKey && selectRange(checked))) {
-          if (checked) selectedChatIds.add(chat.id);
-          else selectedChatIds.delete(chat.id);
-          selectionAnchorId = chat.id;
+        updateChatRowNode(entry, chat, locks);
+        if (cursor === entry.option) {
+          cursor = cursor.nextElementSibling;
+        } else {
+          shell.list.insertBefore(entry.option, cursor);
         }
-        renderManagerPanel();
-      });
-      // Shift+click must extend the selection, not select the text of the rows in between.
-      option.addEventListener('mousedown', (event) => {
-        if (event.shiftKey) event.preventDefault();
-      });
-      const open = button(chat.title, `Open ${chat.title}`, () => openCatalogueChat(chat.id));
-      open.removeAttribute('title');
-      open.classList.add('zapia-manager-chat-title');
-      open.disabled = busy;
-      open.addEventListener('click', (event) => {
-        if (!event.shiftKey) return;
-        event.preventDefault();
-        event.stopImmediatePropagation();
-        if (!selectRange(true)) {
-          selectedChatIds.add(chat.id);
-          selectionAnchorId = chat.id;
-        }
-        renderManagerPanel();
-      }, true);
-      if (chat.id === activeCatalogueId) open.setAttribute('aria-current', 'page');
-      const menu = button('⋯', `More actions for ${chat.title}`, () => openRowMenu(menu, chat));
-      menu.classList.add('zapia-manager-chat-menu');
-      menu.disabled = busy;
-      option.append(select, open);
-      if (chat.pending) {
-        const spinner = document.createElement('span');
-        spinner.className = 'zapia-manager-pending';
-        spinner.textContent = '\u21bb';
-        spinner.setAttribute('role', 'img');
-        spinner.setAttribute('aria-label', 'Zapia is replying');
-        spinner.title = 'Zapia is replying';
-        option.append(spinner);
       }
-      if (chat.unread > 0) {
-        const badge = document.createElement('span');
-        badge.className = 'zapia-manager-unread';
-        badge.textContent = chat.unread > 99 ? '99+' : String(chat.unread);
-        badge.setAttribute('aria-label', `${chat.unread} unread message${chat.unread === 1 ? '' : 's'}`);
-        option.append(badge);
-      }
-      option.append(menu);
-      list.append(option);
     }
-    panel.append(list);
-    list.scrollTop = previousScroll;
-    list.addEventListener('scroll', closeRowMenu, { passive: true });
 
-    if (selectedChatIds.size) {
-      const actions = document.createElement('div');
-      actions.className = 'zapia-manager-panel-actions';
-      const prefixOk = button(
-        `${preferences.prefixes[0]} Prefix (${shortcutLabel(preferences.shortcuts['prefix-check'])})`,
-        'Apply the first prefix to selected chats',
-        () => applyPrefixToSelectedChats(`${preferences.prefixes[0]} `),
-      );
-      const prefixYellow = button(
-        `${preferences.prefixes[1]} Prefix (${shortcutLabel(preferences.shortcuts['prefix-yellow'])})`,
-        'Apply the second prefix to selected chats',
-        () => applyPrefixToSelectedChats(`${preferences.prefixes[1]} `),
-      );
-      const remove = button(
-        `Delete (${shortcutLabel(preferences.shortcuts.delete)})`,
-        'Delete selected chats', deleteSelectedChats,
-      );
-      const clear = button('Clear selection', 'Clear chat selection', () => {
-        selectedChatIds.clear();
-        selectionAnchorId = null;
-        deletionQueue = [];
-        renderManagerPanel();
-      });
-      for (const action of [prefixOk, prefixYellow, remove, clear]) action.disabled = busy;
-      remove.disabled = busy || !selectedChatIds.size;
-      const copyContext = button(
-        copyProgress ? `Copying ${copyProgress}…` : 'Copy context',
-        'Copy the title and full conversation of the selected chats to the clipboard',
-        copySelectedChatsContext,
-      );
-      copyContext.classList.add('zapia-manager-copy-context');
-      copyContext.disabled = Boolean(copyProgress);
-      actions.append(copyContext, prefixOk, prefixYellow, remove, clear);
-      panel.append(actions);
+    const hasSelection = selectedChatIds.size > 0;
+    shell.actions.hidden = !hasSelection;
+    if (hasSelection) {
+      shell.prefixOk.textContent = `${preferences.prefixes[0]} Prefix (${shortcutLabel(preferences.shortcuts['prefix-check'])})`;
+      shell.prefixYellow.textContent = `${preferences.prefixes[1]} Prefix (${shortcutLabel(preferences.shortcuts['prefix-yellow'])})`;
+      shell.remove.textContent = `Delete (${shortcutLabel(preferences.shortcuts.delete)})`;
+      for (const action of [shell.prefixOk, shell.prefixYellow, shell.remove, shell.clear]) {
+        action.disabled = locks.mutatingLocked;
+      }
+      shell.remove.disabled = locks.mutatingLocked || !selectedChatIds.size;
+      shell.copyContext.textContent = copyProgress ? `Copying ${copyProgress}…` : 'Copy context';
+      shell.copyContext.disabled = locks.copyLocked;
     }
   }
 
   function removeManagerPanel() {
+    closeRowMenu();
+    panelShell = null;
+    chatRowNodes.clear();
     document.querySelector(
       '[data-zapia-manager-panel]',
     )?.remove();
@@ -3812,6 +4278,7 @@
     }
     if (viewport?.nav && !preferences.panel.minimized && !nativeNavigationAtHome(viewport) && !nativeEntry && !isRadarOverlayOpen()
       && !sidebarHomePending && !chatScanRunning && !chatActionDepth) {
+      sidebarHomePending = true;
       void scrollSidebarToTop().catch((error) => toast(error.message, 'error')).finally(() => {
         sidebarHomePending = false;
         if (!lifetime.signal.aborted) syncNativeSidebarLayout();
@@ -3911,6 +4378,7 @@
         font: 13px/1.35 Inter, system-ui, sans-serif; pointer-events: auto !important;
       }
       .zapia-manager-sidebar.is-sidebar-hidden { visibility: hidden; pointer-events: none !important; }
+      .zapia-manager-sidebar [hidden] { display: none !important; }
       .zapia-manager-sidebar.is-minimized { height: auto !important; overflow: visible; border: 0; border-right: 1px solid transparent; background: transparent; pointer-events: none !important; }
       .zapia-manager-sidebar.is-minimized .zapia-manager-panel-heading { justify-content: flex-end; }
       .zapia-manager-sidebar.is-minimized .zapia-manager-panel-heading-copy,
@@ -3921,7 +4389,17 @@
       .zapia-manager-panel-heading-copy strong { font-size: 13px; font-weight: 600; color: #f2f3f3; }
       .zapia-manager-panel-heading-copy span { font-size: 11px; color: #a4abaa; }
       .zapia-manager-panel-heading { flex: 0 0 auto; display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 2px 22px 14px 12px; min-block-size: 32px; }
-      .zapia-manager-filters { flex: 0 0 auto; display: flex; gap: 6px; padding: 0 12px 8px; border-bottom: 1px solid #292b2b; }
+      .zapia-manager-filters { flex: 0 0 auto; display: flex; align-items: center; gap: 6px; padding: 0 12px 8px; border-bottom: 1px solid #292b2b; }
+      .zapia-manager-filter-chips { display: flex; align-items: center; gap: 6px; flex: 0 0 auto; }
+      .zapia-manager-progress-banner { flex: 0 0 auto; display: flex; flex-direction: column; gap: 6px; padding: 8px 12px; background: #19312d; border-bottom: 1px solid #294641; color: #e3f5f1; font-size: 12px; }
+      .zapia-manager-progress-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; min-inline-size: 0; }
+      .zapia-manager-progress-text { flex: 1 1 auto; min-inline-size: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 500; }
+      .zapia-manager-progress-cancel { flex: 0 0 auto; min-block-size: 22px; padding: 2px 8px; border-radius: 5px; border: 1px solid #3c5d57; background: #181919; color: #cbd4dc; font-size: 11px; line-height: 1.2; }
+      .zapia-manager-progress-cancel:hover:not(:disabled) { background: #262b2b; color: #f2f3f3; border-color: #5b7f78; }
+      .zapia-manager-progress-track { inline-size: 100%; block-size: 3px; border-radius: 999px; background: #293635; overflow: hidden; }
+      .zapia-manager-progress-bar { block-size: 100%; inline-size: 40%; border-radius: 999px; background: #14b8a6; transition: width 160ms ease; }
+      .zapia-manager-progress-bar.is-indeterminate { inline-size: 42%; animation: zapia-manager-progress-slide 1.2s ease-in-out infinite; }
+      @keyframes zapia-manager-progress-slide { 0% { transform: translateX(-100%); } 100% { transform: translateX(260%); } }
       .zapia-manager-button { border: 1px solid #373b3b; border-radius: 6px; background: transparent; color: inherit; cursor: pointer; font: inherit; min-block-size: 28px; padding: 4px 7px; pointer-events: auto !important; }
       .zapia-manager-button:hover:not(:disabled) { background: #2a2e2e; }
       .zapia-manager-button:focus-visible { outline: 2px solid #32bfa6; outline-offset: 2px; }
@@ -3944,6 +4422,9 @@
       .zapia-manager-chat-list { flex: 1 1 auto; min-block-size: 0; overflow: auto; overscroll-behavior: contain; padding: 4px 6px 8px; scrollbar-width: thin; scrollbar-color: #4e5553 transparent; }
       .zapia-manager-chat-option { display: flex; align-items: center; gap: 7px; padding: 2px 6px; min-inline-size: 0; border-radius: 7px; user-select: text; }
       .zapia-manager-chat-option:hover, .zapia-manager-chat-option.is-current { background: #2a2e2e; }
+      .zapia-manager-chat-option.is-working { background: #252b2b; }
+      .zapia-manager-chat-option.is-working .zapia-manager-chat-title { color: #4fdbc8; }
+      .zapia-manager-row-status { flex: 0 0 auto; font-size: 11px; color: #a4abaa; white-space: nowrap; }
       .zapia-manager-chat-option input { flex: 0 0 auto; inline-size: 14px; block-size: 14px; margin: 0; accent-color: #32bfa6; }
       .zapia-manager-chat-title { flex: 1 1 auto; min-inline-size: 0; text-align: left; border: 0; padding: 8px 0; overflow-wrap: anywhere; user-select: text; font-size: 12px; line-height: 1.4; }
       .zapia-manager-chat-title:hover:not(:disabled) { background: transparent; }
@@ -4162,16 +4643,23 @@
 
   // Follows the paginated thread list from the first page to its end. Our own requests go
   // through the observer like Zapia's, so the observed page chain becomes complete.
-  async function fetchThreadChain() {
+  async function fetchThreadChain({ signal = null, onProgress = null } = {}) {
     let before = null;
+    let total = 0;
+    const activeSignal = signal ?? lifetime.signal;
     for (let page = 0; page < 20; page += 1) {
+      if (activeSignal.aborted) throw createAbortError('Chat scan canceled.');
       const url = new URL('/api/v1/threads', apiSession.origin);
       for (const [name, value] of Object.entries(apiSession.params)) url.searchParams.set(name, value);
       url.searchParams.set('limit', '50');
       if (before) url.searchParams.set('before', before);
-      const response = await fetch(url, { signal: lifetime.signal });
+      const response = await fetch(url, { signal: activeSignal });
       if (!response.ok) return;
       const body = await response.json();
+      if (Array.isArray(body.threads)) {
+        total += body.threads.length;
+        onProgress?.(total);
+      }
       if (!body.has_more || !body.next_cursor) return;
       before = body.next_cursor;
     }
@@ -4547,18 +5035,21 @@
     return threadIdsForTitle(title).reduce((sum, id) => sum + (unreadByThreadId.get(id) ?? 0), 0);
   }
 
-  async function fetchThreadMessages(threadId) {
+  async function fetchThreadMessages(threadId, { signal = null, onPage = null } = {}) {
     const pages = [];
     const seen = new Set();
     let before = null;
+    const activeSignal = signal ?? lifetime.signal;
 
     for (;;) {
+      if (activeSignal.aborted) throw createAbortError('Copy canceled.');
+      onPage?.(pages.length + 1);
       const url = new URL(`/api/v1/threads/${encodeURI(threadId)}/messages`, apiSession.origin);
       for (const [name, value] of Object.entries(apiSession.params)) url.searchParams.set(name, value);
       url.searchParams.set('limit', '100');
       if (before) url.searchParams.set('before', before);
 
-      const response = await fetch(url, { signal: lifetime.signal });
+      const response = await fetch(url, { signal: activeSignal });
       if (response.status === 401 || response.status === 403) {
         apiSession = null;
         throw new Error('Zapia rejected the saved session. Open any chat once and try again.');
@@ -4605,16 +5096,23 @@
 
   async function copySelectedChatsContext() {
     const chats = selectedChats(knownChats, selectedChatIds);
-    if (copyProgress || !chats.length) return;
+    if (copyProgress || copyState || !chats.length) return;
     if (!apiSession) throw new Error('Zapia has not made a request yet. Open any chat and try again.');
+
+    const { controller, cleanup } = createLinkedAbortController();
+    const { signal } = controller;
+    copyAbortController = controller;
 
     const sections = [];
     const missing = [];
     let messageCount = 0;
+    let aborted = false;
 
     try {
       for (const [index, chat] of chats.entries()) {
-        copyProgress = `${index + 1}/${chats.length}`;
+        if (signal.aborted) throw createAbortError('Copy canceled.');
+        copyState = { chatIndex: index + 1, totalChats: chats.length, page: 1 };
+        copyProgress = formatCopyProgress(copyState);
         renderManagerPanel();
         const threadIds = chat.threadId ? [chat.threadId] : threadIdsForTitle(chat.title);
         if (!threadIds.length) {
@@ -4624,18 +5122,35 @@
         for (const threadId of threadIds) {
           const context = formatChatContext(
             chat.title,
-            await fetchThreadMessages(threadId),
+            await fetchThreadMessages(threadId, {
+              signal,
+              onPage: (page) => {
+                copyState = { chatIndex: index + 1, totalChats: chats.length, page };
+                copyProgress = formatCopyProgress(copyState);
+                renderManagerPanel();
+              },
+            }),
             preferences.copy.includeActivity,
           );
           sections.push(context.text);
           messageCount += context.count;
         }
       }
+    } catch (error) {
+      if (error?.name === 'AbortError') {
+        aborted = true;
+      } else {
+        throw error;
+      }
     } finally {
+      cleanup();
+      copyAbortController = null;
+      copyState = null;
       copyProgress = '';
       renderManagerPanel();
     }
 
+    if (aborted) return;
     if (!sections.length) throw new Error('None of the selected chats were found in the Zapia chat list.');
     const text = sections.join('\n\n---\n\n');
     let copied = true;
