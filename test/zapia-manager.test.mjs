@@ -977,6 +977,161 @@ test('deletion is offered only when the server answers 404 for the chat', () => 
   assert.equal(manager.shouldOfferChatDeletion(undefined), false);
 });
 
+test('resolveLocale honors explicit preferences and defaults to pt-BR for Portuguese hosts', () => {
+  assert.equal(manager.resolveLocale('pt-BR', 'en-US', 'en-US'), 'pt-BR');
+  assert.equal(manager.resolveLocale('en', 'pt-BR', 'pt-BR'), 'en');
+  assert.equal(manager.resolveLocale('auto', 'pt-BR', 'en-US'), 'pt-BR');
+  assert.equal(manager.resolveLocale('auto', 'pt', 'en-US'), 'pt-BR');
+  assert.equal(manager.resolveLocale('auto', 'en-US', 'pt-BR'), 'en');
+  assert.equal(manager.resolveLocale('auto', '', 'en-US'), 'en');
+  assert.equal(manager.resolveLocale('auto', '', 'pt-PT'), 'pt-BR');
+  assert.equal(manager.resolveLocale('auto', '', ''), 'pt-BR');
+  assert.equal(manager.resolveLocale('auto', 'es-ES', 'fr-FR'), 'pt-BR');
+  assert.equal(manager.resolveLocale('invalid', 'pt-BR', 'en-US'), 'pt-BR');
+});
+
+test('t formats variables, respects locale, and falls back to pt-BR then key', () => {
+  assert.equal(manager.t('panel.title', {}, 'pt-BR'), 'Conversas');
+  assert.equal(manager.t('panel.title', {}, 'en'), 'Chats');
+  assert.equal(manager.t('panel.filteredCount', { shown: 3, total: 10 }, 'pt-BR'), '3 de 10');
+  assert.equal(manager.t('panel.filteredCount', { shown: 3, total: 10 }, 'en'), '3 of 10');
+  assert.equal(manager.t('panel.title', {}, 'unknown-locale'), 'Conversas');
+  assert.equal(manager.t('nonexistent.translation.key', {}, 'en'), 'nonexistent.translation.key');
+});
+
+test('MESSAGES dictionary maintains full key and placeholder parity between pt-BR and en', () => {
+  const ptKeys = Object.keys(manager.MESSAGES['pt-BR']).sort();
+  const enKeys = Object.keys(manager.MESSAGES.en).sort();
+  assert.deepEqual(ptKeys, enKeys);
+  assert.ok(ptKeys.length > 50);
+
+  const placeholders = (text) => [...text.matchAll(/\{([a-zA-Z0-9_]+)\}/gu)].map((m) => m[1]).sort();
+  for (const key of ptKeys) {
+    const ptVal = manager.MESSAGES['pt-BR'][key];
+    const enVal = manager.MESSAGES.en[key];
+    assert.equal(typeof ptVal, 'string');
+    assert.equal(typeof enVal, 'string');
+    assert.ok(ptVal.trim().length > 0, `pt-BR value empty for ${key}`);
+    assert.ok(enVal.trim().length > 0, `en value empty for ${key}`);
+    assert.deepEqual(
+      placeholders(ptVal),
+      placeholders(enVal),
+      `Placeholder mismatch for ${key}`,
+    );
+  }
+});
+
+test('loadPreferences defaults missing or invalid locale to auto and preserves valid locales', () => {
+  const base = {
+    prefixes: ['✔', '🟡'],
+    shortcuts: {
+      'prefix-check': { altKey: true, shiftKey: false, ctrlKey: false, metaKey: false, code: 'KeyC' },
+      'prefix-yellow': { altKey: true, shiftKey: false, ctrlKey: false, metaKey: false, code: 'KeyY' },
+      delete: { altKey: true, shiftKey: false, ctrlKey: false, metaKey: false, code: 'KeyX' },
+    },
+  };
+
+  assert.equal(manager.loadPreferences({ getItem: () => JSON.stringify(base) }).locale, 'auto');
+  assert.equal(manager.loadPreferences({ getItem: () => JSON.stringify({ ...base, locale: 'pt-BR' }) }).locale, 'pt-BR');
+  assert.equal(manager.loadPreferences({ getItem: () => JSON.stringify({ ...base, locale: 'en' }) }).locale, 'en');
+  assert.equal(manager.loadPreferences({ getItem: () => JSON.stringify({ ...base, locale: 'es' }) }).locale, 'auto');
+});
+
+test('isUnavailableChatError checks error.code first and keeps legacy English fallback', () => {
+  assert.equal(
+    manager.isUnavailableChatError(manager.createCodedError('CHAT_HEADER_TIMEOUT', 'arbitrary message')),
+    true,
+  );
+  assert.equal(
+    manager.isUnavailableChatError(manager.createCodedError('CHAT_NOT_RENDERED', 'arbitrary message')),
+    true,
+  );
+  assert.equal(
+    manager.isUnavailableChatError(manager.createCodedError('MESSAGES_HTTP_ERROR', 'Zapia answered 500.')),
+    false,
+  );
+  assert.equal(
+    manager.isUnavailableChatError(new Error('Zapia did not expose the selected chat header.')),
+    true,
+  );
+});
+
+test('formatUserError returns plain-language localized messages without HTTP codes, cursors, or DOM jargon', () => {
+  const cases = [
+    manager.createCodedError('CHAT_HEADER_TIMEOUT', 'Zapia did not expose the selected chat header.'),
+    manager.createCodedError('CHAT_NOT_RENDERED', 'Zapia did not render chat text:123.'),
+    manager.createCodedError('RENAME_DIALOG_UNAVAILABLE', 'The native rename dialog does not expose a safe text input and save button.'),
+    manager.createCodedError('MESSAGES_HTTP_ERROR', 'Zapia answered 502 for a selected chat.', { status: 502 }),
+    manager.createCodedError('MESSAGES_CURSOR_LOOP', 'Zapia returned a repeating message cursor.'),
+    manager.createCodedError('SESSION_EXPIRED', 'Zapia rejected the saved session.', { status: 401 }),
+    new Error('Zapia answered 500 with cursor abc and flt-semantics timeout'),
+  ];
+
+  for (const locale of ['pt-BR', 'en']) {
+    for (const error of cases) {
+      const output = manager.formatUserError(error, locale);
+      assert.ok(output.length > 10);
+      assert.doesNotMatch(output, /\b(?:401|403|404|500|502|503)\b/);
+      assert.doesNotMatch(output, /cursor|flt-semantics|semanticMenuButton|Zapia answered|Zapia did not render/i);
+    }
+  }
+
+  assert.equal(
+    manager.formatUserError(manager.createCodedError('CHAT_HEADER_TIMEOUT', 'raw'), 'pt-BR'),
+    'Não foi possível abrir esta conversa agora. Aguarde um instante e tente novamente.',
+  );
+
+  const diagnostic = manager.buildSupportDiagnosticPayload(
+    manager.createCodedError('CHAT_HEADER_TIMEOUT', 'Zapia did not expose the selected chat header.'),
+    { id: 'ape@1', title: 'Teste' },
+  );
+  assert.equal(diagnostic.errorCode, 'CHAT_HEADER_TIMEOUT');
+  assert.equal(diagnostic.error, 'Zapia did not expose the selected chat header.');
+});
+
+test('formatChatContext localizes role, media, and empty labels when locale is provided', () => {
+  const messages = [
+    { message_id: 'a', sequence: 1, role: 'user', message_type: 'TEXT', content: 'Oi', created_at: '2026-10-15T11:46:11Z' },
+    { message_id: 'b', sequence: 2, role: 'user', message_type: 'IMAGE', content: 'foto', file_name: 'a.png', created_at: '2026-10-15T11:47:00Z' },
+    { message_id: 'c', sequence: 3, role: 'assistant', message_type: 'MEDIA', content: '', created_at: '2026-10-15T11:48:00Z' },
+    { message_id: 'd', sequence: 4, role: 'assistant', message_type: 'TEXT', content: 'Olá!', created_at: '' },
+  ];
+
+  const pt = manager.formatChatContext('Teste', messages, false, 'pt-BR');
+  assert.equal(pt.text, [
+    '# Teste',
+    '**Usuário** · 2026-10-15 11:46 UTC\nOi',
+    '**Usuário** · 2026-10-15 11:47 UTC\n[Imagem: a.png]\nfoto',
+    '**Assistente** · 2026-10-15 11:48 UTC\n[Mídia]',
+    '**Assistente**\nOlá!',
+  ].join('\n\n'));
+  assert.equal(manager.formatChatContext('Vazio', [], false, 'pt-BR').text, '# Vazio\n\n(sem mensagens)');
+
+  const en = manager.formatChatContext('Test', messages, false, 'en');
+  assert.match(en.text, /\*\*User\*\*/);
+  assert.match(en.text, /\*\*Assistant\*\*/);
+  assert.match(en.text, /\[Image: a\.png\]/);
+  assert.match(en.text, /\[Media\]/);
+});
+
+test('summarizeBatch supports pt-BR localized summaries', () => {
+  assert.deepEqual(
+    manager.summarizeBatch('Excluídas', 1, 1, [], 'pt-BR'),
+    { kind: 'info', text: 'Excluídas 1 conversa.' },
+  );
+  assert.deepEqual(
+    manager.summarizeBatch('Excluídas', 3, 3, [], 'pt-BR'),
+    { kind: 'info', text: 'Excluídas 3 conversas.' },
+  );
+  const failed = ['a', 'b', 'c', 'd'].map((title) => ({ id: title, title, message: 'Não foi possível abrir esta conversa agora.' }));
+  const partial = manager.summarizeBatch('Prefixadas', 6, 2, failed, 'pt-BR');
+  assert.equal(partial.kind, 'warning');
+  assert.equal(
+    partial.text,
+    'Prefixadas 2 de 6. Falha em: "a", "b", "c" e mais 1. Não foi possível abrir esta conversa agora.',
+  );
+});
+
 function createFakeDom() {
   class FakeClassList {
     constructor(owner) {
@@ -1502,5 +1657,3 @@ test('keyboard chat info copy button activates on Enter and Space and announces 
   assert.equal(notices[0].getAttribute('role'), 'status');
   assert.equal(notices[0].textContent, '✓ Copied');
 });
-
-
