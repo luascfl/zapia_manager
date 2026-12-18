@@ -710,6 +710,31 @@
     return isShortcut(shortcut) ? shortcut : null;
   }
 
+  function shouldPassThroughShortcutKey(event) {
+    if (!event) return false;
+    const key = typeof event.key === 'string' ? event.key : '';
+    const code = typeof event.code === 'string' ? event.code : '';
+    const hasPrimaryModifier = Boolean(
+      event.ctrlKey || event.altKey || event.metaKey,
+    );
+
+    if (key === 'Tab' || code === 'Tab') {
+      return !hasPrimaryModifier;
+    }
+
+    if (key === 'Escape' || code === 'Escape') {
+      return !hasPrimaryModifier && !event.shiftKey;
+    }
+
+    return (
+      key === 'Shift'
+      || key === 'Control'
+      || key === 'Alt'
+      || key === 'Meta'
+      || /^(?:Shift|Control|Alt|Meta)(?:Left|Right)$/u.test(code)
+    );
+  }
+
   function shortcutFromEvent(event) {
     return {
       ctrlKey: event.ctrlKey,
@@ -935,6 +960,7 @@
     withoutChatId,
     parseShortcut,
     shortcutLabel,
+    shouldPassThroughShortcutKey,
     shortcutFromEvent,
     shortcutValidationError,
     loadPreferences,
@@ -2565,6 +2591,8 @@
       shortcuts[action] = preferences.shortcuts[action];
 
       input.addEventListener('keydown', (event) => {
+        if (shouldPassThroughShortcutKey(event)) return;
+
         event.preventDefault();
         event.stopPropagation();
 
