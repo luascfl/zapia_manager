@@ -889,6 +889,84 @@
     return url.href;
   }
 
+  function applyButtonOptions(element, options = {}) {
+    if (!options || typeof options !== 'object') return element;
+    if (options.id) element.id = options.id;
+    if (options.className) {
+      const classes = options.className.split(/\s+/).filter(Boolean);
+      if (element.classList) {
+        for (const cls of classes) element.classList.add(cls);
+      } else {
+        element.className = [element.className, ...classes].filter(Boolean).join(' ');
+      }
+    }
+    if (options.focusKey) element.dataset.focusKey = options.focusKey;
+    if (options.role) element.setAttribute('role', options.role);
+    if (options.tabIndex !== undefined) element.tabIndex = options.tabIndex;
+    if (options.aria) {
+      for (const [name, value] of Object.entries(options.aria)) {
+        if (value === null || value === undefined) continue;
+        const attr = name.startsWith('aria-') ? name : `aria-${name}`;
+        element.setAttribute(attr, String(value));
+      }
+    }
+    return element;
+  }
+
+  function createButtonHelpers(doc, onError = () => {}) {
+    function createBaseButton(handler, options = {}) {
+      const element = doc.createElement('button');
+
+      element.type = 'button';
+      element.className = 'zapia-manager-button';
+      element.dataset.zapiaManagerControl = 'true';
+      applyButtonOptions(element, options);
+
+      element.addEventListener('click', async (event) => {
+        event.preventDefault();
+        event.stopPropagation();
+
+        try {
+          await handler();
+        } catch (error) {
+          onError(error);
+        }
+      });
+
+      return element;
+    }
+
+    function textButton(label, tooltip, handler, options = {}) {
+      const element = createBaseButton(handler, options);
+      element.textContent = label;
+      if (typeof tooltip === 'string' && tooltip.trim()) {
+        element.title = tooltip;
+        element.setAttribute('aria-description', tooltip);
+      }
+      return element;
+    }
+
+    function iconButton(icon, accessibleName, handler, tooltipOrOptions, maybeOptions) {
+      const name = typeof accessibleName === 'string' ? accessibleName.trim() : '';
+      if (!name) {
+        throw new Error('iconButton requires a non-empty accessibleName.');
+      }
+      const hasOptionsAsFourth = Boolean(tooltipOrOptions && typeof tooltipOrOptions === 'object');
+      const tooltip = hasOptionsAsFourth ? '' : tooltipOrOptions;
+      const options = hasOptionsAsFourth ? tooltipOrOptions : maybeOptions;
+      const element = createBaseButton(handler, options);
+      const glyph = doc.createElement('span');
+      glyph.setAttribute('aria-hidden', 'true');
+      glyph.textContent = icon;
+      element.append(glyph);
+      element.setAttribute('aria-label', name);
+      element.title = typeof tooltip === 'string' && tooltip.trim() ? tooltip : name;
+      return element;
+    }
+
+    return { textButton, iconButton };
+  }
+
   function safeDomId(prefix, value) {
     const encoded = Array.from(String(value ?? ''), (char) => (
       /[a-zA-Z0-9_-]/.test(char) ? char : `_${char.codePointAt(0).toString(16)}_`
@@ -1425,6 +1503,7 @@
     `;
 
   const testApi = {
+    createButtonHelpers,
     existingThreadUrl,
     safeDomId,
     parseRowFocusKey,
@@ -2460,7 +2539,7 @@
     }
     const title = semanticLabel(node);
     if (!chatInfoTitleCopyButton || !chatInfoTitleCopyButton.isConnected) {
-      chatInfoTitleCopyButton = button(
+      chatInfoTitleCopyButton = textButton(
         'Copy title',
         `Copy chat title: ${title}`,
         () => triggerChatInfoTitleCopy(),
@@ -2481,7 +2560,7 @@
       const label = `Copy chat title: ${title}`;
       if (chatInfoTitleCopyButton.title !== label) {
         chatInfoTitleCopyButton.title = label;
-        chatInfoTitleCopyButton.setAttribute('aria-label', label);
+        chatInfoTitleCopyButton.setAttribute('aria-description', label);
       }
     }
 
@@ -2825,27 +2904,10 @@
     }
   }
 
-  function button(label, title, handler, options = {}) {
-    const element = configureButtonElement(
-      document.createElement('button'),
-      label,
-      title,
-      options,
-    );
-
-    element.addEventListener('click', async (event) => {
-      event.preventDefault();
-      event.stopPropagation();
-
-      try {
-        await handler();
-      } catch (error) {
-        toast(error.message, 'error');
-      }
-    });
-
-    return element;
-  }
+  const { textButton, iconButton } = createButtonHelpers(
+    document,
+    (error) => toast(error.message, 'error'),
+  );
 
   function isEditableTarget(target) {
     const candidates = [];
@@ -3243,13 +3305,13 @@
     const actions = document.createElement('div');
     actions.className = 'zapia-manager-settings-actions';
 
-    const cancel = button(
+    const cancel = textButton(
       'Cancel',
       'Close without saving',
       () => dialog.close(),
     );
 
-    const save = button(
+    const save = textButton(
       'Save',
       'Save emojis and shortcuts',
       () => {
@@ -3298,7 +3360,7 @@
         row.className = 'zapia-manager-settings-hidden-row';
         const label = document.createElement('span');
         label.textContent = hidden.title || hidden.id;
-        const restore = button('Restore', 'Make this chat visible in catalogue', () => {
+        const restore = textButton('Restore', 'Make this chat visible in catalogue', () => {
           unhideChat(hidden.id);
           dialog.close();
           configurePreferences();
@@ -3928,7 +3990,7 @@
   }
 
   function openRowMenu(triggerButton, chat, { initialFocus = 'first' } = {}) {
-    const renameItem = button('Rename', 'Rename chat', async () => {
+    const renameItem = textButton('Rename', 'Rename chat', async () => {
       closeRowMenu({ restoreFocus: false });
       await runChatAction(async () => {
         const row = await openChatForAction(chat.id);
@@ -3942,21 +4004,21 @@
       }, { refresh: false });
     }, { role: 'menuitem', tabIndex: -1 });
 
-    const prefix0Item = button(`${preferences.prefixes[0]} Prefix`, `Prefix with ${preferences.prefixes[0]}`, async () => {
+    const prefix0Item = textButton(`${preferences.prefixes[0]} Prefix`, `Prefix with ${preferences.prefixes[0]}`, async () => {
       closeRowMenu({ restoreFocus: false });
       await runChatAction(async () => {
         await rediscoverAndApply(chat.id, `${preferences.prefixes[0]} `);
       });
     }, { role: 'menuitem', tabIndex: -1 });
 
-    const prefix1Item = button(`${preferences.prefixes[1]} Prefix`, `Prefix with ${preferences.prefixes[1]}`, async () => {
+    const prefix1Item = textButton(`${preferences.prefixes[1]} Prefix`, `Prefix with ${preferences.prefixes[1]}`, async () => {
       closeRowMenu({ restoreFocus: false });
       await runChatAction(async () => {
         await rediscoverAndApply(chat.id, `${preferences.prefixes[1]} `);
       });
     }, { role: 'menuitem', tabIndex: -1 });
 
-    const deleteItem = button('Delete', 'Delete chat', async () => {
+    const deleteItem = textButton('Delete', 'Delete chat', async () => {
       closeRowMenu({ restoreFocus: false });
       assertChatTitle(chat.title);
       await runChatAction(async () => {
@@ -4079,12 +4141,12 @@
       headingCopy.append(title, document.createTextNode(' '), summary);
       const headingActions = document.createElement('div');
       headingActions.className = 'zapia-manager-panel-heading-actions';
-      const settings = button('⚙', 'Configure emojis and shortcuts', configurePreferences, {
+      const settings = iconButton('⚙', 'Configure emojis and shortcuts', configurePreferences, {
         className: 'zapia-manager-settings-trigger',
         focusKey: 'panel:settings',
       });
       settings.disabled = busy;
-      const minimize = button(
+      const minimize = iconButton(
         minimized ? '+' : '-',
         minimized ? 'Expand chat panel' : 'Minimize chat panel',
         togglePanelMinimized,
@@ -4103,7 +4165,7 @@
         notice.className = 'zapia-manager-stale-notice';
         const message = document.createElement('span');
         message.textContent = `${staleThreadIds.length} chat${staleThreadIds.length === 1 ? '' : 's'} no longer exist${staleThreadIds.length === 1 ? 's' : ''} on Zapia and cannot open.`;
-        const clean = button(
+        const clean = textButton(
           'Clean up',
           'Remove these chats from the Zapia cache stored in this browser',
           purgeStaleThreads,
@@ -4134,7 +4196,7 @@
         });
         filters.append(input);
       } else {
-        const unprefixed = button(
+        const unprefixed = iconButton(
           '\u00a0',
           'Show only chats without a prefix while keeping pinned chats',
           () => setViewOption('onlyUnprefixed', !preferences.view.onlyUnprefixed),
@@ -4146,22 +4208,25 @@
         );
         unprefixed.classList.toggle('is-active', preferences.view.onlyUnprefixed);
         filters.append(unprefixed);
-        for (const [key, label, hint] of [
-          ['numbered', '[nº]', 'Show chats with a numeric [id]'],
-          ['prefix-0', preferences.prefixes[0], 'Show chats with the first emoji'],
-          ['prefix-1', preferences.prefixes[1], 'Show chats with the second emoji'],
-          ['unread', '●', 'Show only chats with unread messages'],
+        for (const [key, label, hint, isIcon] of [
+          ['numbered', '[nº]', 'Show chats with a numeric [id]', false],
+          ['prefix-0', preferences.prefixes[0], 'Show chats with the first emoji', true],
+          ['prefix-1', preferences.prefixes[1], 'Show chats with the second emoji', true],
+          ['unread', '●', 'Show only chats with unread messages', true],
         ]) {
-          const chip = button(label, hint, () => toggleFilter(key), {
+          const chipOptions = {
             className: key === 'unread' ? 'zapia-manager-filter zapia-manager-unread-filter' : 'zapia-manager-filter',
             focusKey: `filter:${key}`,
             aria: { pressed: String(activeFilters.has(key)) },
-          });
+          };
+          const chip = isIcon
+            ? iconButton(label, hint, () => toggleFilter(key), chipOptions)
+            : textButton(label, hint, () => toggleFilter(key), chipOptions);
           chip.classList.toggle('is-active', activeFilters.has(key));
           filters.append(chip);
         }
       }
-      const search = button(
+      const search = iconButton(
         catalogueSearchOpen ? '×' : '🔍',
         catalogueSearchOpen ? 'Clear search' : 'Search chats',
         catalogueSearchOpen ? clearCatalogueSearch : openCatalogueSearch,
@@ -4172,7 +4237,7 @@
       );
       search.classList.toggle('is-clear', catalogueSearchOpen);
       search.disabled = busy;
-      const refresh = button('↻', 'Refresh the complete chat list', scanAllChats, {
+      const refresh = iconButton('↻', 'Refresh the complete chat list', scanAllChats, {
         className: 'zapia-manager-refresh',
         focusKey: 'filter:refresh',
       });
@@ -4263,12 +4328,11 @@
         option.addEventListener('mousedown', (event) => {
           if (event.shiftKey) event.preventDefault();
         });
-        const open = button(chat.title, `Open ${chat.title}`, () => openCatalogueChat(chat.id), {
+        const open = textButton(chat.title, '', () => openCatalogueChat(chat.id), {
           className: 'zapia-manager-chat-title',
           focusKey: `row:open:${chat.id}`,
           aria: chat.id === activeCatalogueId ? { current: 'page' } : undefined,
         });
-        open.removeAttribute('title');
         open.disabled = busy;
         open.addEventListener('click', (event) => {
           if (!event.shiftKey) return;
@@ -4281,7 +4345,7 @@
           renderManagerPanel();
         }, true);
         const menuOpenForRow = rowMenuController.isOpenFor(chat.id);
-        const menu = button('⋯', `More actions for ${chat.title}`, () => openRowMenu(menu, chat, { initialFocus: 'first' }), {
+        const menu = iconButton('⋯', `More actions for ${chat.title}`, () => openRowMenu(menu, chat, { initialFocus: 'first' }), {
           id: safeDomId('zapia-manager-row-menu-trigger', chat.id),
           className: 'zapia-manager-chat-menu',
           focusKey: `row:menu:${chat.id}`,
@@ -4324,25 +4388,25 @@
       if (selectedChatIds.size) {
         const actions = document.createElement('div');
         actions.className = 'zapia-manager-panel-actions';
-        const prefixOk = button(
+        const prefixOk = textButton(
           `${preferences.prefixes[0]} Prefix (${shortcutLabel(preferences.shortcuts['prefix-check'])})`,
           'Apply the first prefix to selected chats',
           () => applyPrefixToSelectedChats(`${preferences.prefixes[0]} `),
           { focusKey: 'batch:prefix-0' },
         );
-        const prefixYellow = button(
+        const prefixYellow = textButton(
           `${preferences.prefixes[1]} Prefix (${shortcutLabel(preferences.shortcuts['prefix-yellow'])})`,
           'Apply the second prefix to selected chats',
           () => applyPrefixToSelectedChats(`${preferences.prefixes[1]} `),
           { focusKey: 'batch:prefix-1' },
         );
-        const remove = button(
+        const remove = textButton(
           `Delete (${shortcutLabel(preferences.shortcuts.delete)})`,
           'Delete selected chats',
           deleteSelectedChats,
           { focusKey: 'batch:delete' },
         );
-        const clear = button('Clear selection', 'Clear chat selection', () => {
+        const clear = textButton('Clear selection', 'Clear chat selection', () => {
           selectedChatIds.clear();
           selectionAnchorId = null;
           deletionQueue = [];
@@ -4350,7 +4414,7 @@
         }, { focusKey: 'batch:clear' });
         for (const action of [prefixOk, prefixYellow, remove, clear]) action.disabled = busy;
         remove.disabled = busy || !selectedChatIds.size;
-        const copyContext = button(
+        const copyContext = textButton(
           copyProgress ? `Copying ${copyProgress}…` : 'Copy context',
           'Copy the title and full conversation of the selected chats to the clipboard',
           copySelectedChatsContext,
@@ -5169,11 +5233,11 @@
     area.value = text;
     const actions = document.createElement('div');
     actions.className = 'zapia-manager-settings-actions';
-    const copy = button('Copy', 'Copy the context to the clipboard', async () => {
+    const copy = textButton('Copy', 'Copy the context to the clipboard', async () => {
       await navigator.clipboard.writeText(text);
       toast('Copied to the clipboard.');
     });
-    const close = button('Close', 'Close this window', () => dialog.close());
+    const close = textButton('Close', 'Close this window', () => dialog.close());
     dialog.addEventListener('close', () => dialog.remove(), { once: true });
     actions.append(close, copy);
     dialog.append(heading, area, actions);

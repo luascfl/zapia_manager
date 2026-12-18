@@ -978,6 +978,124 @@ test('deletion is offered only when the server answers 404 for the chat', () => 
   assert.equal(manager.shouldOfferChatDeletion(undefined), false);
 });
 
+function createFakeDocument() {
+  return {
+    createElement(tagName) {
+      const attributes = new Map();
+      const listeners = new Map();
+      const children = [];
+      return {
+        tagName: tagName.toUpperCase(),
+        type: '',
+        className: '',
+        textContent: '',
+        title: '',
+        dataset: {},
+        children,
+        setAttribute(name, value) {
+          attributes.set(name, String(value));
+        },
+        getAttribute(name) {
+          return attributes.has(name) ? attributes.get(name) : null;
+        },
+        hasAttribute(name) {
+          return attributes.has(name);
+        },
+        append(...nodes) {
+          children.push(...nodes);
+        },
+        addEventListener(type, listener) {
+          listeners.set(type, listener);
+        },
+        async click() {
+          let prevented = false;
+          let stopped = false;
+          const listener = listeners.get('click');
+          if (listener) {
+            await listener({
+              preventDefault() { prevented = true; },
+              stopPropagation() { stopped = true; },
+            });
+          }
+          return { prevented, stopped };
+        },
+      };
+    },
+  };
+}
+
+test('textButton exposes visible text as accessible name and never sets aria-label from tooltip', async () => {
+  const errors = [];
+  let clicks = 0;
+  const { textButton } = manager.createButtonHelpers(
+    createFakeDocument(),
+    (error) => errors.push(error.message),
+  );
+
+  const clean = textButton(
+    'Clean up',
+    'Remove these chats from the Zapia cache stored in this browser',
+    () => { clicks += 1; },
+  );
+
+  assert.equal(clean.tagName, 'BUTTON');
+  assert.equal(clean.type, 'button');
+  assert.equal(clean.className, 'zapia-manager-button');
+  assert.equal(clean.dataset.zapiaManagerControl, 'true');
+  assert.equal(clean.textContent, 'Clean up');
+  assert.equal(clean.title, 'Remove these chats from the Zapia cache stored in this browser');
+  assert.equal(clean.getAttribute('aria-description'), 'Remove these chats from the Zapia cache stored in this browser');
+  assert.equal(clean.hasAttribute('aria-label'), false);
+
+  const clickState = await clean.click();
+  assert.deepEqual(clickState, { prevented: true, stopped: true });
+  assert.equal(clicks, 1);
+  assert.deepEqual(errors, []);
+
+  const open = textButton('Project alpha', '', () => {
+    throw new Error('boom');
+  });
+  assert.equal(open.textContent, 'Project alpha');
+  assert.equal(open.title, '');
+  assert.equal(open.hasAttribute('aria-description'), false);
+  assert.equal(open.hasAttribute('aria-label'), false);
+
+  await open.click();
+  assert.deepEqual(errors, ['boom']);
+});
+
+test('iconButton requires a non-empty aria-label and hides the decorative glyph', async () => {
+  let clicks = 0;
+  const { iconButton } = manager.createButtonHelpers(createFakeDocument());
+
+  const settings = iconButton('⚙', 'Configure emojis and shortcuts', () => {
+    clicks += 1;
+  });
+
+  assert.equal(settings.tagName, 'BUTTON');
+  assert.equal(settings.type, 'button');
+  assert.equal(settings.className, 'zapia-manager-button');
+  assert.equal(settings.dataset.zapiaManagerControl, 'true');
+  assert.equal(settings.getAttribute('aria-label'), 'Configure emojis and shortcuts');
+  assert.equal(settings.title, 'Configure emojis and shortcuts');
+  assert.equal(settings.textContent, '');
+  assert.equal(settings.children.length, 1);
+  assert.equal(settings.children[0].tagName, 'SPAN');
+  assert.equal(settings.children[0].getAttribute('aria-hidden'), 'true');
+  assert.equal(settings.children[0].textContent, '⚙');
+
+  await settings.click();
+  assert.equal(clicks, 1);
+
+  const customTooltip = iconButton('↻', 'Refresh chat list', () => {}, 'Refresh the complete chat list');
+  assert.equal(customTooltip.getAttribute('aria-label'), 'Refresh chat list');
+  assert.equal(customTooltip.title, 'Refresh the complete chat list');
+
+  assert.throws(() => iconButton('⚙', '', () => {}), /accessibleName/);
+  assert.throws(() => iconButton('⚙', '   ', () => {}), /accessibleName/);
+  assert.throws(() => iconButton('⚙', null, () => {}), /accessibleName/);
+});
+
 function parseHexColor(hex) {
   const clean = hex.trim().replace(/^#/, '');
   const full = clean.length === 3
