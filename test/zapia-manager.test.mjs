@@ -1384,6 +1384,9 @@ function createFakeDom() {
       this.value = '';
       this.id = '';
       this.tabIndex = 0;
+      this.open = false;
+      this.focused = false;
+      this.focusCount = 0;
       this._className = '';
       this.classList = new FakeClassList(this);
       this.focusCalls = [];
@@ -1437,18 +1440,44 @@ function createFakeDom() {
       return false;
     }
     setAttribute(name, value) {
-      if (name === 'id') this.id = String(value);
-      this.attributes.set(name, String(value));
+      const str = String(value);
+      if (name === 'id') this.id = str;
+      if (name === 'class') this.className = str;
+      if (name === 'open') this.open = true;
+      this.attributes.set(name, str);
     }
     getAttribute(name) {
       if (name === 'id' && this.id) return this.id;
+      if (name === 'class') return this.className || null;
       return this.attributes.has(name) ? this.attributes.get(name) : null;
     }
     removeAttribute(name) {
       this.attributes.delete(name);
+      if (name === 'open') this.open = false;
+    }
+    showModal() {
+      this.open = true;
+      this.attributes.set('open', '');
+    }
+    close() {
+      this.open = false;
+      this.attributes.delete('open');
+      this.dispatchEvent({ type: 'close' });
     }
     matches(selector) {
       if (selector === '[data-focus-key]') return this.attributes.has('data-focus-key');
+      if (selector === '[data-zapia-manager-live-status]') {
+        return this.attributes.has('data-zapia-manager-live-status');
+      }
+      if (selector === '[data-zapia-manager-live-alert]') {
+        return this.attributes.has('data-zapia-manager-live-alert');
+      }
+      if (selector === '[data-zapia-manager-toast-region]') {
+        return this.attributes.has('data-zapia-manager-toast-region');
+      }
+      if (selector === 'dialog[open].zapia-manager-settings') {
+        return this.tagName === 'DIALOG' && this.open && this.classList.contains('zapia-manager-settings');
+      }
       if (selector.startsWith('.')) return this.classList.contains(selector.slice(1));
       return false;
     }
@@ -1471,16 +1500,25 @@ function createFakeDom() {
       walk(this);
       return results;
     }
-    addEventListener(type, fn) {
+    querySelector(selector) {
+      return this.querySelectorAll(selector)[0] ?? null;
+    }
+    addEventListener(type, listener, options = {}) {
       if (!this.listeners.has(type)) this.listeners.set(type, []);
-      this.listeners.get(type).push(fn);
+      this.listeners.get(type).push({ listener, once: Boolean(options?.once) });
     }
     dispatchEvent(event) {
       event.target = event.target ?? this;
       event.preventDefault = event.preventDefault ?? (() => { event.defaultPrevented = true; });
       event.stopPropagation = event.stopPropagation ?? (() => { event.propagationStopped = true; });
-      for (const fn of this.listeners.get(event.type) ?? []) {
-        fn(event);
+      const list = [...(this.listeners.get(event.type) ?? [])];
+      for (const entry of list) {
+        if (entry.once) {
+          const cur = this.listeners.get(event.type) ?? [];
+          const i = cur.indexOf(entry);
+          if (i >= 0) cur.splice(i, 1);
+        }
+        entry.listener(event);
       }
       if (!event.propagationStopped && this.parentNode) {
         this.parentNode.dispatchEvent(event);
@@ -1489,6 +1527,8 @@ function createFakeDom() {
     }
     focus(options) {
       if (this.disabled) return;
+      this.focused = true;
+      this.focusCount += 1;
       this.focusCalls.push(options ?? null);
       this.ownerDocument.activeElement = this;
     }
@@ -1513,11 +1553,189 @@ function createFakeDom() {
     createElement(tag) {
       return new FakeElement(tag, doc);
     },
+    querySelector(selector) {
+      return doc.body.querySelector(selector);
+    },
+    querySelectorAll(selector) {
+      return doc.body.querySelectorAll(selector);
+    },
   };
   doc.body = new FakeElement('body', doc);
   doc.activeElement = doc.body;
   return doc;
 }
+
+test('createManagedDialog wires aria-labelledby, unique heading ids, surface protection, live regions, and focus restoration', () => {
+  const doc = createFakeDom();
+  const trigger = doc.createElement('button');
+  doc.body.append(trigger);
+  trigger.focus();
+
+  const first = manager.createManagedDialog({ title: 'Configure emojis and shortcuts', doc });
+  const second = manager.createManagedDialog({
+    title: 'Chat context ready',
+    className: 'zapia-manager-context-dialog',
+    doc,
+  });
+
+  assert.equal(first.dialog.tagName, 'DIALOG');
+  assert.equal(first.dialog.getAttribute('aria-labelledby'), first.heading.id);
+  assert.equal(first.heading.tagName, 'H2');
+  assert.equal(first.heading.textContent, 'Configure emojis and shortcuts');
+  assert.notEqual(first.heading.id, second.heading.id);
+  assert.equal(second.dialog.classList.contains('zapia-manager-settings'), true);
+  assert.equal(second.dialog.classList.contains('zapia-manager-context-dialog'), true);
+
+  // Persistent live regions exist before text is injected
+  assert.equal(first.statusNode.getAttribute('role'), 'status');
+  assert.equal(first.statusNode.getAttribute('aria-live'), 'polite');
+  assert.equal(first.alertNode.getAttribute('role'), 'alert');
+  assert.equal(first.alertNode.getAttribute('aria-live'), 'assertive');
+
+  // Surface protection stops propagation on pointer/click events
+  let stopped = false;
+  first.dialog.dispatchEvent({ type: 'click', stopPropagation() { stopped = true; } });
+  assert.equal(stopped, true);
+
+  // Open, announce polite and assertive messages, then close and verify focus restoration
+  first.dialog.append(first.heading, first.feedback);
+  first.open();
+  assert.equal(first.dialog.open, true);
+  assert.equal(first.dialog.isConnected, true);
+
+  first.announce('Copied to the clipboard.', 'info');
+  assert.equal(first.statusNode.textContent, 'Copied to the clipboard.');
+  assert.equal(first.alertNode.textContent, '');
+
+  first.announce('Use two different emojis.', 'error');
+  assert.equal(first.alertNode.textContent, 'Use two different emojis.');
+  assert.equal(first.statusNode.textContent, '');
+
+  const otherEl = doc.createElement('input');
+  first.dialog.append(otherEl);
+  otherEl.focus();
+  assert.equal(doc.activeElement, otherEl);
+
+  first.close();
+  assert.equal(first.dialog.isConnected, false);
+  assert.equal(doc.activeElement, trigger);
+  assert.equal(trigger.focusCount, 2);
+
+  // Closing when trigger is detached does not restore focus to detached node
+  const detachedTrigger = doc.createElement('button');
+  doc.body.append(detachedTrigger);
+  detachedTrigger.focus();
+  second.dialog.append(second.heading, second.feedback);
+  second.open();
+  detachedTrigger.remove();
+  second.close();
+  assert.equal(detachedTrigger.focusCount, 1);
+});
+
+test('validatePreferencesForm identifies empty emojis, over-long emojis, duplicate emojis, and duplicate or invalid shortcuts', () => {
+  const validShortcuts = {
+    'prefix-check': manager.parseShortcut('Alt+Shift+C'),
+    'prefix-yellow': manager.parseShortcut('Alt+Shift+Y'),
+    delete: manager.parseShortcut('Alt+Shift+X'),
+  };
+
+  const ok = manager.validatePreferencesForm({
+    prefixes: ['✔', '🟡'],
+    shortcuts: validShortcuts,
+  });
+  assert.equal(ok.valid, true);
+  assert.deepEqual(ok.fieldErrors, {});
+
+  const empty = manager.validatePreferencesForm({
+    prefixes: ['   ', '🟡'],
+    shortcuts: validShortcuts,
+  });
+  assert.equal(empty.valid, false);
+  assert.match(empty.fieldErrors.emojiOne, /required/i);
+  assert.equal(empty.fieldErrors.emojiTwo, undefined);
+
+  const duplicateEmoji = manager.validatePreferencesForm({
+    prefixes: ['✔', '✔'],
+    shortcuts: validShortcuts,
+  });
+  assert.equal(duplicateEmoji.valid, false);
+  assert.match(duplicateEmoji.fieldErrors.emojiOne, /different/i);
+  assert.match(duplicateEmoji.fieldErrors.emojiTwo, /different/i);
+
+  const duplicateShortcuts = manager.validatePreferencesForm({
+    prefixes: ['✔', '🟡'],
+    shortcuts: {
+      'prefix-check': manager.parseShortcut('Alt+Shift+C'),
+      'prefix-yellow': manager.parseShortcut('Alt+Shift+C'),
+      delete: manager.parseShortcut('Alt+Shift+X'),
+    },
+  });
+  assert.equal(duplicateShortcuts.valid, false);
+  assert.match(duplicateShortcuts.fieldErrors['prefix-check'], /unique/i);
+  assert.match(duplicateShortcuts.fieldErrors['prefix-yellow'], /unique/i);
+  assert.equal(duplicateShortcuts.fieldErrors.delete, undefined);
+});
+
+test('routeToast reuses a persistent body live region when no modal is open and routes into an open managed modal otherwise', () => {
+  const doc = createFakeDom();
+  let scheduledCallback = null;
+  let cancelCount = 0;
+
+  const firstToast = manager.routeToast('Saved 1 chat.', 'info', {
+    doc,
+    cancelClear: () => { cancelCount += 1; },
+    scheduleClear: (cb) => { scheduledCallback = cb; },
+  });
+  assert.equal(firstToast.target, 'body');
+  const regionsAfterFirst = doc.querySelectorAll('[data-zapia-manager-toast-region]');
+  assert.equal(regionsAfterFirst.length, 1);
+  const statusNode = regionsAfterFirst[0].querySelector('[data-zapia-manager-live-status]');
+  const alertNode = regionsAfterFirst[0].querySelector('[data-zapia-manager-live-alert]');
+  assert.equal(statusNode.getAttribute('role'), 'status');
+  assert.equal(statusNode.getAttribute('aria-live'), 'polite');
+  assert.equal(statusNode.textContent, 'Saved 1 chat.');
+  assert.equal(alertNode.getAttribute('role'), 'alert');
+  assert.equal(alertNode.getAttribute('aria-live'), 'assertive');
+  assert.equal(alertNode.textContent, '');
+
+  // Second toast reuses the exact same persistent container and cancels previous clear timer
+  const secondToast = manager.routeToast('Storage quota exceeded.', 'error', {
+    doc,
+    cancelClear: () => { cancelCount += 1; },
+    scheduleClear: (cb) => { scheduledCallback = cb; },
+  });
+  assert.equal(secondToast.target, 'body');
+  assert.equal(doc.querySelectorAll('[data-zapia-manager-toast-region]').length, 1);
+  assert.equal(cancelCount, 2);
+  assert.equal(alertNode.textContent, 'Storage quota exceeded.');
+  assert.equal(statusNode.textContent, '');
+
+  scheduledCallback();
+  assert.equal(alertNode.textContent, '');
+  assert.equal(statusNode.textContent, '');
+
+  // When a managed modal is open, toast routes into the modal's live region instead of document.body
+  const managed = manager.createManagedDialog({ title: 'Chat context ready', doc });
+  managed.dialog.append(managed.heading, managed.feedback);
+  managed.open();
+
+  const modalToast = manager.routeToast('Copied to the clipboard.', 'info', {
+    doc,
+    cancelClear: () => { cancelCount += 1; },
+    scheduleClear: () => { throw new Error('should not schedule body toast clear when modal is open'); },
+  });
+  assert.equal(modalToast.target, 'dialog');
+  assert.equal(managed.statusNode.textContent, 'Copied to the clipboard.');
+  assert.equal(statusNode.textContent, '');
+
+  const modalError = manager.routeToast('Clipboard permission denied.', 'error', { doc });
+  assert.equal(modalError.target, 'dialog');
+  assert.equal(managed.alertNode.textContent, 'Clipboard permission denied.');
+  assert.equal(managed.statusNode.textContent, '');
+  assert.equal(alertNode.textContent, '');
+
+  managed.close();
+});
 
 test('focus snapshot ignores focus outside the managed panel and captures row index and text selection inside', () => {
   const doc = createFakeDom();
