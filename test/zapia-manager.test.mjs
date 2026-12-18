@@ -980,6 +980,60 @@ test('deletion is offered only when the server answers 404 for the chat', () => 
   assert.equal(manager.shouldOfferChatDeletion(undefined), false);
 });
 
+test('threadMessagesUrl encodes valid thread IDs within /api/v1/threads/<id>/messages', () => {
+  const session = {
+    origin: 'https://api.zapia.com',
+    params: {
+      contact_number: '5511000000000',
+      device_id: 'dev-local',
+      user_email: 'test@example.invalid',
+      auth_token: 'session-token',
+    },
+  };
+  const threadId = 'ape@89b287d5-27a3-4c21-9d22-d83eacc04daf';
+  const url = manager.threadMessagesUrl(threadId, session, { limit: '12', before: null });
+
+  assert.equal(url.origin, 'https://api.zapia.com');
+  assert.equal(url.pathname, '/api/v1/threads/ape%4089b287d5-27a3-4c21-9d22-d83eacc04daf/messages');
+  assert.equal(url.searchParams.get('auth_token'), 'session-token');
+  assert.equal(url.searchParams.get('limit'), '12');
+  assert.equal(url.searchParams.has('before'), false);
+
+  const paged = manager.threadMessagesUrl('ape@home_478a315f-a1c9-4f0d-b9cd-5301cf633cc0', session, { limit: '100', before: 'cursor-1' });
+  assert.equal(paged.pathname, '/api/v1/threads/ape%40home_478a315f-a1c9-4f0d-b9cd-5301cf633cc0/messages');
+  assert.equal(paged.searchParams.get('before'), 'cursor-1');
+});
+
+test('isValidThreadId and threadMessagesUrl reject traversal, delimiters, whitespace, and empty values', () => {
+  const session = {
+    origin: 'https://api.zapia.com',
+    params: { auth_token: 'session-token' },
+  };
+  const invalidIds = [
+    null,
+    undefined,
+    '',
+    '.',
+    '..',
+    '../../canary-endpoint?probe=1#',
+    'ape@123/../../other',
+    'ape@123\\other',
+    'ape@123?probe=1',
+    'ape@123#fragment',
+    'ape@123 with space',
+    'ape@123\nheader',
+    'ape@123\u0000null',
+  ];
+
+  for (const invalidId of invalidIds) {
+    assert.equal(manager.isValidThreadId(invalidId), false, `expected invalid: ${String(invalidId)}`);
+    assert.throws(() => manager.threadMessagesUrl(invalidId, session, { limit: '12' }), /Invalid Zapia thread id/);
+  }
+
+  assert.equal(manager.isValidThreadId('ape@89b287d5-27a3-4c21-9d22-d83eacc04daf'), true);
+  assert.throws(() => manager.threadMessagesUrl('ape@123', null), /Missing Zapia API session/);
+});
+
 function createFakeClock(start = 1_000_000) {
   let current = start;
   let nextTimerId = 1;
