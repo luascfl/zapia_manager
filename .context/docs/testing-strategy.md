@@ -23,6 +23,7 @@ Run offline verification (executed by `.githooks/pre-commit`):
 node --check zapia-manager.user.js
 node --check scripts/reload-userscript.mjs
 node --check scripts/smoke-zapia.mjs
+node --check test/zapia-manager.test.mjs
 node --test test/zapia-manager.test.mjs
 ```
 
