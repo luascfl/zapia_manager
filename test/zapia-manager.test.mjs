@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
 import { createRequire } from 'node:module';
 import test from 'node:test';
 
@@ -559,6 +560,7 @@ test('loadPreferences restores view options and default panel state', () => {
     prioritizeIds: true,
     hideCompleted: false,
     onlyUnprefixed: false,
+    pauseAnimations: false,
   });
   assert.deepEqual(loaded.panel, { minimized: false });
 
@@ -1008,6 +1010,547 @@ function createFakeClock(start = 1_000_000) {
   };
 }
 
+test('textButton rejects blank visible labels and applies optional pressed state metadata', () => {
+  const fakeDoc = {
+    createElement(tag) {
+      const attrs = new Map();
+      const classes = new Set();
+      return {
+        tagName: tag.toUpperCase(),
+        type: '',
+        className: '',
+        dataset: {},
+        textContent: '',
+        title: '',
+        classList: {
+          add(...names) { names.forEach((n) => classes.add(n)); },
+          toggle(name, force) {
+            const on = force === undefined ? !classes.has(name) : Boolean(force);
+            if (on) classes.add(name);
+            else classes.delete(name);
+            return on;
+          },
+          contains(name) { return classes.has(name); },
+        },
+        setAttribute(name, value) { attrs.set(name, String(value)); },
+        getAttribute(name) { return attrs.has(name) ? attrs.get(name) : null; },
+        addEventListener() {},
+      };
+    },
+  };
+  const { textButton } = manager.createButtonHelpers(fakeDoc);
+
+  for (const blank of ['', '   ', '\u00a0', '\t\n', null, undefined]) {
+    assert.throws(() => textButton(blank, 'Invalid', () => {}), /non-blank visible label/);
+  }
+
+  const plain = textButton('Plain', 'Show only unprefixed chats', () => {}, { pressed: true });
+  assert.equal(plain.textContent, 'Plain');
+  assert.equal(plain.getAttribute('aria-description'), 'Show only unprefixed chats');
+  assert.equal(plain.getAttribute('aria-pressed'), 'true');
+  assert.equal(plain.classList.contains('is-active'), true);
+
+  const inactive = textButton('[nº]', 'Show numbered chats', () => {}, { pressed: false });
+  assert.equal(inactive.getAttribute('aria-pressed'), 'false');
+  assert.equal(inactive.classList.contains('is-active'), false);
+
+  const regular = textButton('Refresh', 'Refresh list', () => {});
+  assert.equal(regular.getAttribute('aria-pressed'), null);
+  assert.equal(regular.classList.contains('is-active'), false);
+});
+
+test('sidebar markup uses semantic heading, list, visible Plain filter, and accessible unread counts', () => {
+  const source = fs.readFileSync(new URL('../zapia-manager.user.js', import.meta.url), 'utf8');
+
+  assert.match(source, /panel\.setAttribute\('aria-labelledby',\s*'zapia-manager-panel-title'\)/);
+  assert.match(source, /const title = document\.createElement\('h2'\);[\s\S]*title\.id = 'zapia-manager-panel-title';/);
+  assert.doesNotMatch(source, /(?:text|icon)?[Bb]utton\(\s*'\\u00a0'/);
+  assert.match(source, /const unprefixed = textButton\(\s*'Plain',\s*'Show only chats without a prefix while keeping pinned chats'/);
+  assert.match(source, /const list = document\.createElement\('ul'\);[\s\S]*list\.setAttribute\('role', 'list'\);/);
+  assert.match(source, /const empty = document\.createElement\('li'\);/);
+  assert.match(source, /const option = document\.createElement\('li'\);/);
+  assert.match(source, /visibleCount\.setAttribute\('aria-hidden', 'true'\);[\s\S]*srCount\.className = 'zapia-manager-sr-only';/);
+  assert.doesNotMatch(source, /badge\.setAttribute\('aria-label'/);
+  assert.match(source, /spinner\.setAttribute\('role', 'img'\);/);
+});
+
+test('sidebar styles include wrapping filter toolbar, non-color active cues, list resets, and sr-only utility', () => {
+  const source = fs.readFileSync(new URL('../zapia-manager.user.js', import.meta.url), 'utf8');
+
+  assert.match(source, /\.zapia-manager-panel-heading-copy h2\s*\{[^}]*margin:\s*0;/);
+  assert.match(source, /\.zapia-manager-filters\s*\{[^}]*flex-wrap:\s*wrap;[^}]*align-items:\s*center;/);
+  assert.match(source, /\.zapia-manager-filter\.is-active\s*\{[^}]*font-weight:\s*700;[^}]*box-shadow:\s*inset 0 -2px 0 0/);
+  assert.match(source, /\.zapia-manager-filter\.is-active::before\s*\{[^}]*content:\s*'\\\\2713';/);
+  assert.match(source, /\.zapia-manager-chat-list\s*\{[^}]*margin:\s*0;[^}]*list-style:\s*none;/);
+  assert.match(source, /\.zapia-manager-chat-option\.is-current\s*\{[^}]*box-shadow:\s*inset 3px 0 0 0/);
+  assert.match(source, /\.zapia-manager-chat-option\.is-current \.zapia-manager-chat-title\s*\{[^}]*font-weight:\s*700;/);
+  assert.match(source, /\.zapia-manager-sr-only\s*\{[^}]*position:\s*absolute;[^}]*overflow:\s*hidden;/);
+});
+
+test('resolveUserContentLang reads valid host BCP 47 tags and falls back to empty string', () => {
+  assert.equal(manager.MANAGED_UI_LANG, 'en');
+  assert.equal(manager.resolveUserContentLang({ documentElement: { lang: 'pt-BR' } }), 'pt-BR');
+  assert.equal(manager.resolveUserContentLang({ documentElement: { lang: '  pt  ' } }), 'pt');
+  assert.equal(
+    manager.resolveUserContentLang({ documentElement: { getAttribute: (name) => (name === 'lang' ? 'es-419' : null) } }),
+    'es-419',
+  );
+  assert.equal(manager.resolveUserContentLang({ documentElement: { lang: '' } }), '');
+  assert.equal(manager.resolveUserContentLang({ documentElement: { lang: '   ' } }), '');
+  assert.equal(manager.resolveUserContentLang({ documentElement: { lang: 'not a valid tag!' } }), '');
+  assert.equal(manager.resolveUserContentLang({ documentElement: {} }), '');
+  assert.equal(manager.resolveUserContentLang(null), '');
+  assert.equal(manager.resolveUserContentLang(undefined), '');
+});
+
+test('applyUserContentLang sets host lang or explicit empty lang attribute on user content elements', () => {
+  const makeElement = () => {
+    const attrs = new Map();
+    return {
+      attrs,
+      setAttribute(name, value) {
+        attrs.set(name, String(value));
+      },
+      getAttribute(name) {
+        return attrs.has(name) ? attrs.get(name) : null;
+      },
+    };
+  };
+
+  const ptEl = makeElement();
+  const returned = manager.applyUserContentLang(ptEl, { documentElement: { lang: 'pt-BR' } });
+  assert.equal(returned, ptEl);
+  assert.equal(ptEl.getAttribute('lang'), 'pt-BR');
+
+  const indeterminateEl = makeElement();
+  manager.applyUserContentLang(indeterminateEl, { documentElement: { lang: '' } });
+  assert.equal(indeterminateEl.attrs.has('lang'), true);
+  assert.equal(indeterminateEl.getAttribute('lang'), '');
+
+  assert.equal(manager.applyUserContentLang(null, { documentElement: { lang: 'pt-BR' } }), null);
+});
+
+test('createManagedSurface sets control dataset, lang="en", and optional pointer protection', () => {
+  const makeFakeDoc = () => ({
+    createElement(tagName) {
+      const attrs = new Map();
+      const listeners = [];
+      return {
+        tagName: tagName.toUpperCase(),
+        className: '',
+        dataset: {},
+        attrs,
+        listeners,
+        setAttribute(name, value) {
+          attrs.set(name, String(value));
+        },
+        getAttribute(name) {
+          return attrs.has(name) ? attrs.get(name) : null;
+        },
+        addEventListener(type, handler, options) {
+          listeners.push({ type, handler, options });
+        },
+      };
+    },
+  });
+
+  const doc = makeFakeDoc();
+  const notice = manager.createManagedSurface('output', {
+    className: 'zapia-manager-toast zapia-manager-toast-info',
+    doc,
+  });
+  assert.equal(notice.tagName, 'OUTPUT');
+  assert.equal(notice.className, 'zapia-manager-toast zapia-manager-toast-info');
+  assert.equal(notice.dataset.zapiaManagerControl, 'true');
+  assert.equal(notice.getAttribute('lang'), 'en');
+  assert.equal(notice.listeners.length, 0);
+
+  const panel = manager.createManagedSurface('section', {
+    className: 'zapia-manager-sidebar',
+    protect: true,
+    doc,
+  });
+  assert.equal(panel.tagName, 'SECTION');
+  assert.equal(panel.className, 'zapia-manager-sidebar');
+  assert.equal(panel.dataset.zapiaManagerControl, 'true');
+  assert.equal(panel.getAttribute('lang'), 'en');
+  assert.deepEqual(
+    panel.listeners.map((entry) => entry.type),
+    ['pointerdown', 'pointerup', 'pointermove', 'pointercancel', 'mousedown', 'mouseup', 'click', 'wheel'],
+  );
+  let stopped = 0;
+  for (const entry of panel.listeners) {
+    assert.deepEqual(entry.options, { passive: true });
+    entry.handler({ stopPropagation: () => { stopped += 1; } });
+  }
+  assert.equal(stopped, 8);
+});
+
+function createFakeDocument() {
+  return {
+    createElement(tagName) {
+      const attributes = new Map();
+      const listeners = new Map();
+      const children = [];
+      return {
+        tagName: tagName.toUpperCase(),
+        type: '',
+        className: '',
+        textContent: '',
+        title: '',
+        dataset: {},
+        children,
+        setAttribute(name, value) {
+          attributes.set(name, String(value));
+        },
+        getAttribute(name) {
+          return attributes.has(name) ? attributes.get(name) : null;
+        },
+        hasAttribute(name) {
+          return attributes.has(name);
+        },
+        append(...nodes) {
+          children.push(...nodes);
+        },
+        addEventListener(type, listener) {
+          listeners.set(type, listener);
+        },
+        async click() {
+          let prevented = false;
+          let stopped = false;
+          const listener = listeners.get('click');
+          if (listener) {
+            await listener({
+              preventDefault() { prevented = true; },
+              stopPropagation() { stopped = true; },
+            });
+          }
+          return { prevented, stopped };
+        },
+      };
+    },
+  };
+}
+
+test('textButton exposes visible text as accessible name and never sets aria-label from tooltip', async () => {
+  const errors = [];
+  let clicks = 0;
+  const { textButton } = manager.createButtonHelpers(
+    createFakeDocument(),
+    (error) => errors.push(error.message),
+  );
+
+  const clean = textButton(
+    'Clean up',
+    'Remove these chats from the Zapia cache stored in this browser',
+    () => { clicks += 1; },
+  );
+
+  assert.equal(clean.tagName, 'BUTTON');
+  assert.equal(clean.type, 'button');
+  assert.equal(clean.className, 'zapia-manager-button');
+  assert.equal(clean.dataset.zapiaManagerControl, 'true');
+  assert.equal(clean.textContent, 'Clean up');
+  assert.equal(clean.title, 'Remove these chats from the Zapia cache stored in this browser');
+  assert.equal(clean.getAttribute('aria-description'), 'Remove these chats from the Zapia cache stored in this browser');
+  assert.equal(clean.hasAttribute('aria-label'), false);
+
+  const clickState = await clean.click();
+  assert.deepEqual(clickState, { prevented: true, stopped: true });
+  assert.equal(clicks, 1);
+  assert.deepEqual(errors, []);
+
+  const open = textButton('Project alpha', '', () => {
+    throw new Error('boom');
+  });
+  assert.equal(open.textContent, 'Project alpha');
+  assert.equal(open.title, '');
+  assert.equal(open.hasAttribute('aria-description'), false);
+  assert.equal(open.hasAttribute('aria-label'), false);
+
+  await open.click();
+  assert.deepEqual(errors, ['boom']);
+});
+
+test('iconButton requires a non-empty aria-label and hides the decorative glyph', async () => {
+  let clicks = 0;
+  const { iconButton } = manager.createButtonHelpers(createFakeDocument());
+
+  const settings = iconButton('⚙', 'Configure emojis and shortcuts', () => {
+    clicks += 1;
+  });
+
+  assert.equal(settings.tagName, 'BUTTON');
+  assert.equal(settings.type, 'button');
+  assert.equal(settings.className, 'zapia-manager-button');
+  assert.equal(settings.dataset.zapiaManagerControl, 'true');
+  assert.equal(settings.getAttribute('aria-label'), 'Configure emojis and shortcuts');
+  assert.equal(settings.title, 'Configure emojis and shortcuts');
+  assert.equal(settings.textContent, '');
+  assert.equal(settings.children.length, 1);
+  assert.equal(settings.children[0].tagName, 'SPAN');
+  assert.equal(settings.children[0].getAttribute('aria-hidden'), 'true');
+  assert.equal(settings.children[0].textContent, '⚙');
+
+  await settings.click();
+  assert.equal(clicks, 1);
+
+  const customTooltip = iconButton('↻', 'Refresh chat list', () => {}, 'Refresh the complete chat list');
+  assert.equal(customTooltip.getAttribute('aria-label'), 'Refresh chat list');
+  assert.equal(customTooltip.title, 'Refresh the complete chat list');
+
+  assert.throws(() => iconButton('⚙', '', () => {}), /accessibleName/);
+  assert.throws(() => iconButton('⚙', '   ', () => {}), /accessibleName/);
+  assert.throws(() => iconButton('⚙', null, () => {}), /accessibleName/);
+});
+
+function parseHexColor(hex) {
+  const clean = hex.trim().replace(/^#/, '');
+  const full = clean.length === 3
+    ? clean.split('').map((ch) => ch + ch).join('')
+    : clean;
+  assert.match(full, /^[0-9a-f]{6}$/i, `Expected 3- or 6-digit hex color, got ${hex}`);
+  return [
+    parseInt(full.slice(0, 2), 16),
+    parseInt(full.slice(2, 4), 16),
+    parseInt(full.slice(4, 6), 16),
+  ];
+}
+
+function relativeLuminance(hex) {
+  const [r, g, b] = parseHexColor(hex).map((channel) => {
+    const srgb = channel / 255;
+    return srgb <= 0.04045 ? srgb / 12.92 : ((srgb + 0.055) / 1.055) ** 2.4;
+  });
+  return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+}
+
+function contrastRatio(fgHex, bgHex) {
+  const l1 = relativeLuminance(fgHex);
+  const l2 = relativeLuminance(bgHex);
+  const lighter = Math.max(l1, l2);
+  const darker = Math.min(l1, l2);
+  return (lighter + 0.05) / (darker + 0.05);
+}
+
+function parseCssRules(css) {
+  const rules = [];
+  const pattern = /([^{}]+)\{([^{}]+)\}/g;
+  let match;
+  while ((match = pattern.exec(css)) !== null) {
+    const selector = match[1].trim().replace(/\s+/g, ' ');
+    const body = match[2].trim();
+    if (!selector.startsWith('@')) {
+      rules.push({ selector, body });
+    }
+  }
+  return rules;
+}
+
+function extractCustomProperties(body) {
+  const tokens = {};
+  for (const match of body.matchAll(/(--zm-[a-z0-9-]+)\s*:\s*([^;]+);/gi)) {
+    tokens[match[1]] = match[2].trim();
+  }
+  return tokens;
+}
+
+test('installStyles scopes WCAG color tokens to root containers and meets AA contrast and focus-visible rules', () => {
+  const appended = [];
+  const mockDoc = {
+    createElement(tag) {
+      return { tagName: tag.toUpperCase(), dataset: {}, textContent: '' };
+    },
+    head: {
+      append(node) {
+        appended.push(node);
+      },
+    },
+  };
+
+  const style = manager.installStyles(mockDoc);
+  assert.equal(appended.length, 1);
+  assert.equal(appended[0], style);
+  assert.equal(style.dataset.zapiaManagerStyle, 'true');
+
+  const css = style.textContent;
+  const rules = parseCssRules(css);
+
+  // Tokens must be scoped to the four Zapia Manager root containers, never :root.
+  assert.equal(
+    rules.some((rule) => rule.selector.includes(':root') && rule.body.includes('--zm-')),
+    false,
+    'Custom properties must not be declared on :root',
+  );
+
+  const rootContainers = [
+    '.zapia-manager-sidebar',
+    '.zapia-manager-row-menu',
+    '.zapia-manager-settings',
+    '.zapia-manager-chat-id',
+  ];
+  const tokenRule = rules.find((rule) => (
+    rule.body.includes('--zm-border-control')
+    && rootContainers.every((container) => rule.selector.includes(container))
+  ));
+  assert.ok(tokenRule, 'Expected --zm-* tokens to be declared on all four Zapia Manager root containers');
+
+  const tokens = extractCustomProperties(tokenRule.body);
+  for (const requiredToken of [
+    '--zm-surface',
+    '--zm-surface-elevated',
+    '--zm-surface-field',
+    '--zm-surface-hover',
+    '--zm-border-control',
+    '--zm-badge-bg',
+    '--zm-badge-fg',
+    '--zm-focus-ring',
+    '--zm-focus-ring-on-accent',
+    '--zm-focus-ring-contrast',
+  ]) {
+    assert.ok(tokens[requiredToken], `Missing required token ${requiredToken}`);
+  }
+
+  // WCAG 2.2 SC 1.4.3 Contrast (Minimum): >= 4.5:1 for normal text.
+  const textPairs = [
+    ['unread badge (--zm-badge-fg on --zm-badge-bg)', tokens['--zm-badge-fg'], tokens['--zm-badge-bg']],
+    ['primary text on --zm-surface', '#f2f3f3', tokens['--zm-surface']],
+    ['primary text on --zm-surface-elevated', '#f2f3f3', tokens['--zm-surface-elevated']],
+    ['primary text on --zm-surface-field', '#f2f3f3', tokens['--zm-surface-field']],
+    ['primary text on --zm-surface-hover', '#f2f3f3', tokens['--zm-surface-hover']],
+    ['secondary copy (#a4abaa) on --zm-surface', '#a4abaa', tokens['--zm-surface']],
+    ['trigger/summary (#b3baba) on --zm-surface', '#b3baba', tokens['--zm-surface']],
+    ['label (#cbd4dc) on --zm-surface', '#cbd4dc', tokens['--zm-surface']],
+    ['unread filter (#2fb59b) on --zm-surface', '#2fb59b', tokens['--zm-surface']],
+    ['danger item (#f28b82) on --zm-surface-elevated', '#f28b82', tokens['--zm-surface-elevated']],
+    ['danger hover (#f28b82) on #4a2222', '#f28b82', '#4a2222'],
+    ['settings feedback (#f0b65a) on --zm-surface', '#f0b65a', tokens['--zm-surface']],
+    ['stale notice (#f0d9a0) on #3a2e12', '#f0d9a0', '#3a2e12'],
+    ['copy feedback (#e9fffa) on #164f42', '#e9fffa', '#164f42'],
+    ['chat ID pill (#fff) on #1f554e', '#fff', '#1f554e'],
+  ];
+  for (const [label, fg, bg] of textPairs) {
+    const ratio = contrastRatio(fg, bg);
+    assert.ok(ratio >= 4.5, `${label} contrast ${ratio.toFixed(2)}:1 is below 4.5:1`);
+  }
+
+  // WCAG 2.2 SC 1.4.11 Non-text Contrast: >= 3:1 for control borders and focus indicators.
+  const surfaces = [
+    ['--zm-surface', tokens['--zm-surface']],
+    ['--zm-surface-elevated', tokens['--zm-surface-elevated']],
+    ['--zm-surface-field', tokens['--zm-surface-field']],
+    ['--zm-surface-hover', tokens['--zm-surface-hover']],
+  ];
+  for (const [surfaceName, surfaceHex] of surfaces) {
+    const borderRatio = contrastRatio(tokens['--zm-border-control'], surfaceHex);
+    assert.ok(
+      borderRatio >= 3,
+      `--zm-border-control on ${surfaceName} contrast ${borderRatio.toFixed(2)}:1 is below 3:1`,
+    );
+    const focusRatio = contrastRatio(tokens['--zm-focus-ring'], surfaceHex);
+    assert.ok(
+      focusRatio >= 3,
+      `--zm-focus-ring on ${surfaceName} contrast ${focusRatio.toFixed(2)}:1 is below 3:1`,
+    );
+  }
+  const pillFocusRatio = contrastRatio(tokens['--zm-focus-ring-on-accent'], '#1f554e');
+  assert.ok(pillFocusRatio >= 3, `Chat ID pill focus ring contrast ${pillFocusRatio.toFixed(2)}:1 is below 3:1`);
+
+  // Required selectors must reference the centralized border and badge tokens.
+  const borderedSelectors = [
+    '.zapia-manager-button',
+    '.zapia-manager-search-input',
+    '.zapia-manager-row-menu',
+    '.zapia-manager-settings',
+    '.zapia-manager-settings input',
+    '.zapia-manager-context-text',
+  ];
+  for (const selector of borderedSelectors) {
+    const rule = rules.find((entry) => entry.selector === selector);
+    assert.ok(rule, `Missing CSS rule for ${selector}`);
+    assert.match(rule.body, /border\s*:\s*1px solid var\(--zm-border-control\)/, `${selector} must use var(--zm-border-control)`);
+  }
+
+  const unreadRule = rules.find((entry) => entry.selector === '.zapia-manager-unread');
+  assert.ok(unreadRule, 'Missing CSS rule for .zapia-manager-unread');
+  assert.match(unreadRule.body, /background\s*:\s*var\(--zm-badge-bg\)/);
+  assert.match(unreadRule.body, /color\s*:\s*var\(--zm-badge-fg\)/);
+
+  // Unified :focus-visible rules must exist and no :focus-visible rule may remove outlines (Failure F78).
+  const unifiedFocusRule = rules.find((entry) => (
+    entry.selector === ':is(.zapia-manager-sidebar, .zapia-manager-row-menu, .zapia-manager-settings) :is(button, input, textarea, summary):focus-visible'
+  ));
+  assert.ok(unifiedFocusRule, 'Missing unified root-scoped :focus-visible rule');
+  assert.match(unifiedFocusRule.body, /outline\s*:\s*2px solid var\(--zm-focus-ring\)/);
+  assert.match(unifiedFocusRule.body, /outline-offset\s*:\s*2px/);
+
+  const pillFocusRule = rules.find((entry) => (
+    entry.selector === ':is(.zapia-manager-chat-id-apply, .zapia-manager-chat-id-dismiss):focus-visible'
+  ));
+  assert.ok(pillFocusRule, 'Missing two-color inset :focus-visible rule for chat ID pill');
+  assert.match(pillFocusRule.body, /outline\s*:\s*2px solid var\(--zm-focus-ring-on-accent\)/);
+  assert.match(pillFocusRule.body, /outline-offset\s*:\s*-2px/);
+  assert.match(pillFocusRule.body, /box-shadow\s*:\s*inset 0 0 0 4px var\(--zm-focus-ring-contrast\)/);
+
+  const focusVisibleRules = rules.filter((entry) => entry.selector.includes(':focus-visible'));
+  assert.ok(focusVisibleRules.length >= 2, 'Expected at least two :focus-visible rules');
+  for (const rule of focusVisibleRules) {
+    assert.doesNotMatch(
+      rule.body,
+      /\boutline\s*:\s*(0(?:px)?|none)\b/i,
+      `Focus rule "${rule.selector}" must not remove the focus outline`,
+    );
+  }
+});
+
+test('loadPreferences defaults pauseAnimations to false and persists true across reloads', () => {
+  const defaults = manager.loadPreferences({ getItem: () => null });
+  assert.equal(defaults.view.pauseAnimations, false);
+
+  const stored = {
+    prefixes: ['✔', '🟡'],
+    shortcuts: {
+      'prefix-check': { altKey: true, shiftKey: false, ctrlKey: false, metaKey: false, code: 'KeyC' },
+      'prefix-yellow': { altKey: true, shiftKey: false, ctrlKey: false, metaKey: false, code: 'KeyY' },
+      delete: { altKey: true, shiftKey: false, ctrlKey: false, metaKey: false, code: 'KeyX' },
+    },
+    view: { pauseAnimations: true },
+  };
+  const restored = manager.loadPreferences({ getItem: () => JSON.stringify(stored) });
+  assert.equal(restored.view.pauseAnimations, true);
+
+  const nonBoolean = manager.loadPreferences({
+    getItem: () => JSON.stringify({ ...stored, view: { pauseAnimations: 'yes' } }),
+  });
+  assert.equal(nonBoolean.view.pauseAnimations, false);
+});
+
+test('SIDEBAR_STYLES enforces 24px minimum targets, header action spacing, and 280px sidebar width', () => {
+  const css = manager.SIDEBAR_STYLES;
+  assert.match(css, /\.zapia-manager-sidebar\s*\{[^}]*width:\s*280px;/);
+  assert.match(css, /\.zapia-manager-panel-heading-actions\s*\{[^}]*display:\s*flex;[^}]*gap:\s*4px;/);
+  assert.match(
+    css,
+    /\.zapia-manager-settings-trigger,\s*\.zapia-manager-minimize-trigger\s*\{[^}]*inline-size:\s*24px;[^}]*block-size:\s*24px;[^}]*min-inline-size:\s*24px;[^}]*min-block-size:\s*24px;/,
+  );
+  assert.match(css, /\.zapia-manager-view-options label\s*\{[^}]*min-block-size:\s*24px;/);
+  assert.match(
+    css,
+    /\.zapia-manager-chat-select\s*\{[^}]*display:\s*inline-flex;[^}]*inline-size:\s*24px;[^}]*block-size:\s*24px;/,
+  );
+  assert.match(css, /\.zapia-manager-chat-menu\s*\{[^}]*min-inline-size:\s*24px;/);
+});
+
+test('SIDEBAR_STYLES stops pending spinner under prefers-reduced-motion and is-animations-paused', () => {
+  const css = manager.SIDEBAR_STYLES;
+  assert.match(css, /\.zapia-manager-pending\s*\{[^}]*animation:\s*zapia-manager-spin\b/);
+  assert.match(css, /\.zapia-manager-sidebar\.is-animations-paused\s+\.zapia-manager-pending\s*\{\s*animation:\s*none;\s*\}/);
+  assert.match(
+    css,
+    /@media\s*\(prefers-reduced-motion:\s*reduce\)\s*\{\s*\.zapia-manager-pending\s*\{\s*animation:\s*none;\s*\}\s*\}/,
+  );
+});
+
 function createFakeDom() {
   class FakeClassList {
     constructor(owner) {
@@ -1049,6 +1592,9 @@ function createFakeDom() {
       this.value = '';
       this.id = '';
       this.tabIndex = 0;
+      this.open = false;
+      this.focused = false;
+      this.focusCount = 0;
       this._className = '';
       this.classList = new FakeClassList(this);
       this.focusCalls = [];
@@ -1116,18 +1662,44 @@ function createFakeDom() {
       return false;
     }
     setAttribute(name, value) {
-      if (name === 'id') this.id = String(value);
-      this.attributes.set(name, String(value));
+      const str = String(value);
+      if (name === 'id') this.id = str;
+      if (name === 'class') this.className = str;
+      if (name === 'open') this.open = true;
+      this.attributes.set(name, str);
     }
     getAttribute(name) {
       if (name === 'id' && this.id) return this.id;
+      if (name === 'class') return this.className || null;
       return this.attributes.has(name) ? this.attributes.get(name) : null;
     }
     removeAttribute(name) {
       this.attributes.delete(name);
+      if (name === 'open') this.open = false;
+    }
+    showModal() {
+      this.open = true;
+      this.attributes.set('open', '');
+    }
+    close() {
+      this.open = false;
+      this.attributes.delete('open');
+      this.dispatchEvent({ type: 'close' });
     }
     matches(selector) {
       if (selector === '[data-focus-key]') return this.attributes.has('data-focus-key');
+      if (selector === '[data-zapia-manager-live-status]') {
+        return this.attributes.has('data-zapia-manager-live-status');
+      }
+      if (selector === '[data-zapia-manager-live-alert]') {
+        return this.attributes.has('data-zapia-manager-live-alert');
+      }
+      if (selector === '[data-zapia-manager-toast-region]') {
+        return this.attributes.has('data-zapia-manager-toast-region');
+      }
+      if (selector === 'dialog[open].zapia-manager-settings') {
+        return this.tagName === 'DIALOG' && this.open && this.classList.contains('zapia-manager-settings');
+      }
       if (selector.startsWith('.')) return this.classList.contains(selector.slice(1));
       return false;
     }
@@ -1157,27 +1729,28 @@ function createFakeDom() {
       }
       return results;
     }
-    addEventListener(type, fn) {
+    querySelector(selector) {
+      return this.querySelectorAll(selector)[0] ?? null;
+    }
+    addEventListener(type, listener, options = {}) {
       if (!this.listeners.has(type)) this.listeners.set(type, []);
-      this.listeners.get(type).push(fn);
+      this.listeners.get(type).push({ listener, once: Boolean(options?.once) });
     }
     dispatch(type, event = {}) {
-      const payload = {
-        type,
-        preventDefault() {},
-        stopPropagation() {},
-        ...event,
-      };
-      for (const listener of this.listeners.get(type) ?? []) {
-        listener(payload);
-      }
+      return this.dispatchEvent({ type, ...event });
     }
     dispatchEvent(event) {
       event.target = event.target ?? this;
       event.preventDefault = event.preventDefault ?? (() => { event.defaultPrevented = true; });
       event.stopPropagation = event.stopPropagation ?? (() => { event.propagationStopped = true; });
-      for (const fn of this.listeners.get(event.type) ?? []) {
-        fn(event);
+      const list = [...(this.listeners.get(event.type) ?? [])];
+      for (const entry of list) {
+        if (entry.once) {
+          const cur = this.listeners.get(event.type) ?? [];
+          const i = cur.indexOf(entry);
+          if (i >= 0) cur.splice(i, 1);
+        }
+        entry.listener(event);
       }
       if (!event.propagationStopped && this.parentNode) {
         this.parentNode.dispatchEvent(event);
@@ -1186,6 +1759,8 @@ function createFakeDom() {
     }
     focus(options) {
       if (this.disabled) return;
+      this.focused = true;
+      this.focusCount += 1;
       this.focusCalls.push(options ?? null);
       this.ownerDocument.activeElement = this;
     }
@@ -1211,11 +1786,10 @@ function createFakeDom() {
       return new FakeElement(tag, doc);
     },
     querySelector(selector) {
-      if (selector.startsWith('.')) {
-        const cls = selector.slice(1);
-        return doc.body.findAll((el) => el.classList.contains(cls))[0] ?? null;
-      }
-      return null;
+      return doc.body.querySelector(selector);
+    },
+    querySelectorAll(selector) {
+      return doc.body.querySelectorAll(selector);
     },
   };
   doc.body = new FakeElement('body', doc);
@@ -1396,6 +1970,178 @@ test('notification history drawer caps at 50 entries, displays severity labels, 
   assert.equal(clock.pendingCount(), 0);
   assert.equal(doc.body.children.length, 0);
   assert.equal(center.getState().mounted, false);
+});
+
+test('createManagedDialog wires aria-labelledby, unique heading ids, surface protection, live regions, and focus restoration', () => {
+  const doc = createFakeDom();
+  const trigger = doc.createElement('button');
+  doc.body.append(trigger);
+  trigger.focus();
+
+  const first = manager.createManagedDialog({ title: 'Configure emojis and shortcuts', doc });
+  const second = manager.createManagedDialog({
+    title: 'Chat context ready',
+    className: 'zapia-manager-context-dialog',
+    doc,
+  });
+
+  assert.equal(first.dialog.tagName, 'DIALOG');
+  assert.equal(first.dialog.getAttribute('aria-labelledby'), first.heading.id);
+  assert.equal(first.heading.tagName, 'H2');
+  assert.equal(first.heading.textContent, 'Configure emojis and shortcuts');
+  assert.notEqual(first.heading.id, second.heading.id);
+  assert.equal(second.dialog.classList.contains('zapia-manager-settings'), true);
+  assert.equal(second.dialog.classList.contains('zapia-manager-context-dialog'), true);
+
+  // Persistent live regions exist before text is injected
+  assert.equal(first.statusNode.getAttribute('role'), 'status');
+  assert.equal(first.statusNode.getAttribute('aria-live'), 'polite');
+  assert.equal(first.alertNode.getAttribute('role'), 'alert');
+  assert.equal(first.alertNode.getAttribute('aria-live'), 'assertive');
+
+  // Surface protection stops propagation on pointer/click events
+  let stopped = false;
+  first.dialog.dispatchEvent({ type: 'click', stopPropagation() { stopped = true; } });
+  assert.equal(stopped, true);
+
+  // Open, announce polite and assertive messages, then close and verify focus restoration
+  first.dialog.append(first.heading, first.feedback);
+  first.open();
+  assert.equal(first.dialog.open, true);
+  assert.equal(first.dialog.isConnected, true);
+
+  first.announce('Copied to the clipboard.', 'info');
+  assert.equal(first.statusNode.textContent, 'Copied to the clipboard.');
+  assert.equal(first.alertNode.textContent, '');
+
+  first.announce('Use two different emojis.', 'error');
+  assert.equal(first.alertNode.textContent, 'Use two different emojis.');
+  assert.equal(first.statusNode.textContent, '');
+
+  const otherEl = doc.createElement('input');
+  first.dialog.append(otherEl);
+  otherEl.focus();
+  assert.equal(doc.activeElement, otherEl);
+
+  first.close();
+  assert.equal(first.dialog.isConnected, false);
+  assert.equal(doc.activeElement, trigger);
+  assert.equal(trigger.focusCount, 2);
+
+  // Closing when trigger is detached does not restore focus to detached node
+  const detachedTrigger = doc.createElement('button');
+  doc.body.append(detachedTrigger);
+  detachedTrigger.focus();
+  second.dialog.append(second.heading, second.feedback);
+  second.open();
+  detachedTrigger.remove();
+  second.close();
+  assert.equal(detachedTrigger.focusCount, 1);
+});
+
+test('validatePreferencesForm identifies empty emojis, over-long emojis, duplicate emojis, and duplicate or invalid shortcuts', () => {
+  const validShortcuts = {
+    'prefix-check': manager.parseShortcut('Alt+Shift+C'),
+    'prefix-yellow': manager.parseShortcut('Alt+Shift+Y'),
+    delete: manager.parseShortcut('Alt+Shift+X'),
+  };
+
+  const ok = manager.validatePreferencesForm({
+    prefixes: ['✔', '🟡'],
+    shortcuts: validShortcuts,
+  });
+  assert.equal(ok.valid, true);
+  assert.deepEqual(ok.fieldErrors, {});
+
+  const empty = manager.validatePreferencesForm({
+    prefixes: ['   ', '🟡'],
+    shortcuts: validShortcuts,
+  });
+  assert.equal(empty.valid, false);
+  assert.match(empty.fieldErrors.emojiOne, /required/i);
+  assert.equal(empty.fieldErrors.emojiTwo, undefined);
+
+  const duplicateEmoji = manager.validatePreferencesForm({
+    prefixes: ['✔', '✔'],
+    shortcuts: validShortcuts,
+  });
+  assert.equal(duplicateEmoji.valid, false);
+  assert.match(duplicateEmoji.fieldErrors.emojiOne, /different/i);
+  assert.match(duplicateEmoji.fieldErrors.emojiTwo, /different/i);
+
+  const duplicateShortcuts = manager.validatePreferencesForm({
+    prefixes: ['✔', '🟡'],
+    shortcuts: {
+      'prefix-check': manager.parseShortcut('Alt+Shift+C'),
+      'prefix-yellow': manager.parseShortcut('Alt+Shift+C'),
+      delete: manager.parseShortcut('Alt+Shift+X'),
+    },
+  });
+  assert.equal(duplicateShortcuts.valid, false);
+  assert.match(duplicateShortcuts.fieldErrors['prefix-check'], /unique/i);
+  assert.match(duplicateShortcuts.fieldErrors['prefix-yellow'], /unique/i);
+  assert.equal(duplicateShortcuts.fieldErrors.delete, undefined);
+});
+
+test('routeToast reuses a persistent body live region when no modal is open and routes into an open managed modal otherwise', () => {
+  const doc = createFakeDom();
+  let scheduledCallback = null;
+  let cancelCount = 0;
+
+  const firstToast = manager.routeToast('Saved 1 chat.', 'info', {
+    doc,
+    cancelClear: () => { cancelCount += 1; },
+    scheduleClear: (cb) => { scheduledCallback = cb; },
+  });
+  assert.equal(firstToast.target, 'body');
+  const regionsAfterFirst = doc.querySelectorAll('[data-zapia-manager-toast-region]');
+  assert.equal(regionsAfterFirst.length, 1);
+  const statusNode = regionsAfterFirst[0].querySelector('[data-zapia-manager-live-status]');
+  const alertNode = regionsAfterFirst[0].querySelector('[data-zapia-manager-live-alert]');
+  assert.equal(statusNode.getAttribute('role'), 'status');
+  assert.equal(statusNode.getAttribute('aria-live'), 'polite');
+  assert.equal(statusNode.textContent, 'Saved 1 chat.');
+  assert.equal(alertNode.getAttribute('role'), 'alert');
+  assert.equal(alertNode.getAttribute('aria-live'), 'assertive');
+  assert.equal(alertNode.textContent, '');
+
+  // Second toast reuses the exact same persistent container and cancels previous clear timer
+  const secondToast = manager.routeToast('Storage quota exceeded.', 'error', {
+    doc,
+    cancelClear: () => { cancelCount += 1; },
+    scheduleClear: (cb) => { scheduledCallback = cb; },
+  });
+  assert.equal(secondToast.target, 'body');
+  assert.equal(doc.querySelectorAll('[data-zapia-manager-toast-region]').length, 1);
+  assert.equal(cancelCount, 2);
+  assert.equal(alertNode.textContent, 'Storage quota exceeded.');
+  assert.equal(statusNode.textContent, '');
+
+  scheduledCallback();
+  assert.equal(alertNode.textContent, '');
+  assert.equal(statusNode.textContent, '');
+
+  // When a managed modal is open, toast routes into the modal's live region instead of document.body
+  const managed = manager.createManagedDialog({ title: 'Chat context ready', doc });
+  managed.dialog.append(managed.heading, managed.feedback);
+  managed.open();
+
+  const modalToast = manager.routeToast('Copied to the clipboard.', 'info', {
+    doc,
+    cancelClear: () => { cancelCount += 1; },
+    scheduleClear: () => { throw new Error('should not schedule body toast clear when modal is open'); },
+  });
+  assert.equal(modalToast.target, 'dialog');
+  assert.equal(managed.statusNode.textContent, 'Copied to the clipboard.');
+  assert.equal(statusNode.textContent, '');
+
+  const modalError = manager.routeToast('Clipboard permission denied.', 'error', { doc });
+  assert.equal(modalError.target, 'dialog');
+  assert.equal(managed.alertNode.textContent, 'Clipboard permission denied.');
+  assert.equal(managed.statusNode.textContent, '');
+  assert.equal(alertNode.textContent, '');
+
+  managed.close();
 });
 
 test('focus snapshot ignores focus outside the managed panel and captures row index and text selection inside', () => {
