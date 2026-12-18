@@ -897,6 +897,27 @@
     }
   }
 
+  function createManagedSurface(
+    tagName,
+    {
+      className = '',
+      protect = false,
+      lang = MANAGED_UI_LANG,
+      doc = typeof document !== 'undefined' ? document : null,
+    } = {},
+  ) {
+    const element = doc.createElement(tagName);
+    if (className) element.className = className;
+    element.dataset.zapiaManagerControl = 'true';
+    if (typeof element.setAttribute === 'function') {
+      element.setAttribute('lang', lang);
+    } else {
+      element.lang = lang;
+    }
+    if (protect) protectManagedSurface(element);
+    return element;
+  }
+
   function clearLiveRegion(container) {
     if (!container) return;
     const statusNode = container.querySelector('[data-zapia-manager-live-status]');
@@ -947,9 +968,10 @@
     let region = doc.querySelector('[data-zapia-manager-toast-region]');
     if (region) return region;
 
-    region = doc.createElement('div');
-    region.className = 'zapia-manager-toast-region';
-    region.dataset.zapiaManagerControl = 'true';
+    region = createManagedSurface('div', {
+      className: 'zapia-manager-toast-region',
+      doc,
+    });
     region.dataset.zapiaManagerToastRegion = 'true';
 
     const statusNode = doc.createElement('div');
@@ -1002,11 +1024,12 @@
     const alertId = `${idPrefix}-alert`;
     const statusId = `${idPrefix}-status`;
 
-    const dialog = doc.createElement('dialog');
-    dialog.className = className
-      ? `zapia-manager-settings ${className}`
-      : 'zapia-manager-settings';
-    dialog.dataset.zapiaManagerControl = 'true';
+    const dialog = createManagedSurface('dialog', {
+      className: className
+        ? `zapia-manager-settings ${className}`
+        : 'zapia-manager-settings',
+      doc,
+    });
     dialog.setAttribute('aria-labelledby', headingId);
     if (typeof onProtect === 'function') onProtect(dialog);
 
@@ -1459,11 +1482,12 @@
 
       const activeDoc = doc ?? document;
       const menuId = `zapia-manager-row-menu-${++menuSequence}`;
-      const menu = activeDoc.createElement('div');
+      const menu = createManagedSurface('div', {
+        className: 'zapia-manager-row-menu',
+        doc: activeDoc,
+      });
       menu.id = menuId;
-      menu.className = 'zapia-manager-row-menu';
       menu.setAttribute('role', 'menu');
-      menu.dataset.zapiaManagerControl = 'true';
       menu.dataset.chatId = String(chatId ?? '');
       if (triggerButton?.id) {
         menu.setAttribute('aria-labelledby', triggerButton.id);
@@ -1764,6 +1788,31 @@
       .zapia-manager-context-text { box-sizing: border-box; inline-size: 100%; block-size: min(50vh, 320px); border: 1px solid var(--zm-border-control); border-radius: 5px; background: var(--zm-surface-field); color: #f2f3f3; font: 12px/1.4 ui-monospace, monospace; padding: 8px; resize: none; }
     `;
 
+  const MANAGED_UI_LANG = 'en';
+
+  function resolveUserContentLang(doc = typeof document !== 'undefined' ? document : null) {
+    const raw = doc?.documentElement?.lang ?? doc?.documentElement?.getAttribute?.('lang') ?? '';
+    const trimmed = typeof raw === 'string' ? raw.trim() : '';
+    if (!trimmed) return '';
+    try {
+      Intl.getCanonicalLocales(trimmed);
+      return trimmed;
+    } catch {
+      return '';
+    }
+  }
+
+  function applyUserContentLang(element, doc = typeof document !== 'undefined' ? document : null) {
+    if (!element) return element;
+    const lang = resolveUserContentLang(doc);
+    if (typeof element.setAttribute === 'function') {
+      element.setAttribute('lang', lang);
+    } else {
+      element.lang = lang;
+    }
+    return element;
+  }
+
   const testApi = {
     createButtonHelpers,
     existingThreadUrl,
@@ -1849,6 +1898,10 @@
     shortcutFromEvent,
     shortcutValidationError,
     loadPreferences,
+    MANAGED_UI_LANG,
+    resolveUserContentLang,
+    applyUserContentLang,
+    createManagedSurface,
     protectManagedSurface,
     announceInLiveRegion,
     clearLiveRegion,
@@ -2769,9 +2822,9 @@
 
   function showChatInfoTitleCopied(node) {
     const rect = node.getBoundingClientRect();
-    const notice = document.createElement('output');
-    notice.className = 'zapia-manager-chat-info-copy-feedback';
-    notice.dataset.zapiaManagerControl = 'true';
+    const notice = createManagedSurface('output', {
+      className: 'zapia-manager-chat-info-copy-feedback',
+    });
     notice.setAttribute('role', 'status');
     notice.textContent = '✓ Copied';
     notice.style.left = `${rect.left + rect.width / 2}px`;
@@ -3077,10 +3130,10 @@
       return;
     }
     if (!chatIdButton) {
-      chatIdButton = document.createElement('div');
-      chatIdButton.className = 'zapia-manager-chat-id';
-      chatIdButton.dataset.zapiaManagerControl = 'true';
-      protectManagedSurface(chatIdButton);
+      chatIdButton = createManagedSurface('div', {
+        className: 'zapia-manager-chat-id',
+        protect: true,
+      });
 
       const apply = document.createElement('button');
       apply.type = 'button';
@@ -3127,7 +3180,18 @@
     const label = action.kind === 'title' ? `Rename chat to "${shown}"` : `Rename chat to [${action.value}]`;
     const apply = chatIdButton.querySelector('.zapia-manager-chat-id-apply');
     if (apply.textContent !== label) {
-      apply.textContent = label;
+      if (action.kind === 'title') {
+        const suggestedTitle = document.createElement('span');
+        applyUserContentLang(suggestedTitle);
+        suggestedTitle.textContent = shown;
+        apply.replaceChildren(
+          document.createTextNode('Rename chat to "'),
+          suggestedTitle,
+          document.createTextNode('"'),
+        );
+      } else {
+        apply.textContent = label;
+      }
       apply.title = action.kind === 'title'
         ? `Use the title the assistant suggested: ${action.value}`
         : `Set the id of this chat to [${action.value}], keeping its emoji prefix`;
@@ -3681,6 +3745,7 @@
         const row = document.createElement('div');
         row.className = 'zapia-manager-settings-hidden-row';
         const label = document.createElement('span');
+        applyUserContentLang(label);
         label.textContent = hidden.title || hidden.id;
         const restore = textButton('Restore', 'Make this chat visible in catalogue', () => {
           unhideChat(hidden.id);
@@ -4386,12 +4451,12 @@
   function renderManagerPanel({ focusKey: requestedFocusKey = null } = {}) {
     let panel = document.querySelector('[data-zapia-manager-panel]');
     if (!panel) {
-      panel = document.createElement('section');
-      panel.className = 'zapia-manager-sidebar';
+      panel = createManagedSurface('section', {
+        className: 'zapia-manager-sidebar',
+        protect: true,
+      });
       panel.dataset.zapiaManagerPanel = 'true';
-      panel.dataset.zapiaManagerControl = 'true';
       panel.setAttribute('aria-label', 'Chats');
-      protectManagedSurface(panel);
       document.body.append(panel);
     }
     syncNativeSidebarLayout();
@@ -4645,6 +4710,7 @@
           focusKey: `row:open:${chat.id}`,
           aria: chat.id === activeCatalogueId ? { current: 'page' } : undefined,
         });
+        applyUserContentLang(open);
         open.disabled = busy;
         open.addEventListener('click', (event) => {
           if (!event.shiftKey) return;
@@ -5547,6 +5613,7 @@
     const area = document.createElement('textarea');
     area.id = textareaId;
     area.className = 'zapia-manager-context-text';
+    applyUserContentLang(area);
     area.readOnly = true;
     area.value = text;
 
