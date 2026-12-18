@@ -21,7 +21,7 @@
 
   const DEFAULT_PREFERENCES = Object.freeze({
     prefixes: ['✔', '🟡'],
-    view: { prioritizeAgents: false, prioritizeIds: false, hideCompleted: false, onlyUnprefixed: false },
+    view: { prioritizeAgents: false, prioritizeIds: false, hideCompleted: false, onlyUnprefixed: false, pauseAnimations: false },
     panel: { minimized: false },
     copy: { includeActivity: false },
     hiddenChats: [],
@@ -331,9 +331,12 @@
       .toLocaleLowerCase();
   }
 
-  function filterChatsByQuery(chats, query) {
+  function filterChatsByQuery(chats, query, searchKeyForChat = null) {
     const normalizedQuery = normalizeSearchText(query);
     if (!normalizedQuery) return chats;
+    if (searchKeyForChat) {
+      return chats.filter((chat) => searchKeyForChat(chat).includes(normalizedQuery));
+    }
     return chats.filter(({ title }) => normalizeSearchText(title).includes(normalizedQuery));
   }
 
@@ -342,21 +345,29 @@
     const promoted = !view.onlyUnprefixed && (view.prioritizeAgents || view.prioritizeIds);
     // "unread" narrows whatever else is shown; the other filters are alternatives to one another.
     const unreadOnly = filters.has('unread');
-    const typeFilters = new Set([...filters].filter((filter) => filter !== 'unread'));
-    const byFilter = new Set(filterChats(chats, typeFilters, prefixes));
+    const hasPrefix0Filter = filters.has('prefix-0');
+    const hasPrefix1Filter = filters.has('prefix-1');
+    const hasNumberedFilter = filters.has('numbered');
+    let hasTypeFilters = hasPrefix0Filter || hasPrefix1Filter || hasNumberedFilter;
+    if (!hasTypeFilters && filters.size > (unreadOnly ? 1 : 0)) {
+      hasTypeFilters = true;
+    }
     for (const chat of chats) {
       const completed = chatMatchesFilter(chat.title, 'prefix-0', prefixes);
       const agent = chatMatchesFilter(chat.title, 'prefix-1', prefixes);
       const numbered = chatMatchesFilter(chat.title, 'numbered', prefixes);
       const unprefixed = chat.pinned || !(completed || agent || numbered);
-      if (typeFilters.size || view.onlyUnprefixed) {
-        const shown = (typeFilters.size > 0 && byFilter.has(chat))
+      if (hasTypeFilters || view.onlyUnprefixed) {
+        const matchesTypeFilter = (hasPrefix0Filter && completed)
+          || (hasPrefix1Filter && agent)
+          || (hasNumberedFilter && numbered);
+        const shown = (hasTypeFilters && matchesTypeFilter)
           || (view.onlyUnprefixed && unprefixed);
         if (!shown) continue;
       }
       if (unreadOnly && !(chat.unread > 0 || chat.pending)) continue;
       // Asking explicitly for completed or unread chats beats the option that hides completed ones.
-      if (view.hideCompleted && completed && !typeFilters.has('prefix-0') && !unreadOnly) continue;
+      if (view.hideCompleted && completed && !hasPrefix0Filter && !unreadOnly) continue;
       const rank = !promoted ? 0 : chat.pinned ? 0
         : view.prioritizeAgents && agent ? 1
           : view.prioritizeIds && numbered && !completed ? 2 : 3;
@@ -585,9 +596,26 @@
   }
 
   function selectRootChatRows(candidates) {
-    return candidates.filter((row) =>
-      !candidates.some((other) => other !== row && other.contains(row)),
+    if (candidates.length <= 1) return [...candidates];
+
+    const hasParentPointers = candidates.every(
+      (row) => row && ('parentElement' in row || 'parentNode' in row),
     );
+    if (!hasParentPointers) {
+      return candidates.filter((row) =>
+        !candidates.some((other) => other !== row && other.contains(row)),
+      );
+    }
+
+    const candidateSet = new Set(candidates);
+    return candidates.filter((row) => {
+      let ancestor = row.parentElement ?? row.parentNode ?? null;
+      while (ancestor) {
+        if (candidateSet.has(ancestor)) return false;
+        ancestor = ancestor.parentElement ?? ancestor.parentNode ?? null;
+      }
+      return true;
+    });
   }
 
   function isManagedNode(node) {
@@ -596,6 +624,20 @@
     return Boolean(
       element?.closest?.('[data-zapia-manager-control]'),
     );
+  }
+
+  function hasExternalMutation(records) {
+    return records.some((record) => {
+      if (isManagedNode(record.target)) return false;
+      if (record.type === 'childList') {
+        const changedNodes = [
+          ...(record.addedNodes ?? []),
+          ...(record.removedNodes ?? []),
+        ];
+        return changedNodes.length === 0 || changedNodes.some((node) => !isManagedNode(node));
+      }
+      return true;
+    });
   }
 
   function needsRemount(records) {
@@ -672,10 +714,13 @@
     }
   }
 
+  let preferencesVersion = 0;
+
   function savePreferences(next, storage) {
     preferences = loadPreferences({
       getItem: () => JSON.stringify(next),
     });
+    preferencesVersion += 1;
 
     storage.setItem(
       PREFERENCES_STORAGE_KEY,
@@ -887,6 +932,368 @@
     const url = new URL('/chat', new URL(currentUrl).origin);
     url.searchParams.set('pulsusNumber', threadId);
     return url.href;
+  }
+
+  let managedDialogCounter = 0;
+
+  function protectManagedSurface(element) {
+    for (const type of ['pointerdown', 'pointerup', 'pointermove', 'pointercancel', 'mousedown', 'mouseup', 'click', 'wheel']) {
+      element.addEventListener(type, (event) => event.stopPropagation(), { passive: true });
+    }
+  }
+
+  function createManagedSurface(
+    tagName,
+    {
+      className = '',
+      protect = false,
+      lang = MANAGED_UI_LANG,
+      doc = typeof document !== 'undefined' ? document : null,
+    } = {},
+  ) {
+    const element = doc.createElement(tagName);
+    if (className) element.className = className;
+    element.dataset.zapiaManagerControl = 'true';
+    if (typeof element.setAttribute === 'function') {
+      element.setAttribute('lang', lang);
+    } else {
+      element.lang = lang;
+    }
+    if (protect) protectManagedSurface(element);
+    return element;
+  }
+
+  function clearLiveRegion(container) {
+    if (!container) return;
+    const statusNode = container.querySelector('[data-zapia-manager-live-status]');
+    const alertNode = container.querySelector('[data-zapia-manager-live-alert]');
+    if (statusNode) {
+      statusNode.textContent = '';
+      statusNode.classList?.remove('zapia-manager-toast-warning');
+    }
+    if (alertNode) {
+      alertNode.textContent = '';
+    }
+  }
+
+  function announceInLiveRegion(container, message, kind = 'info') {
+    if (!container) return false;
+    const text = String(message ?? '');
+    const statusNode = container.querySelector('[data-zapia-manager-live-status]');
+    const alertNode = container.querySelector('[data-zapia-manager-live-alert]');
+    if (!statusNode && !alertNode) return false;
+
+    if (!text) {
+      clearLiveRegion(container);
+      return true;
+    }
+
+    if (kind === 'error') {
+      if (statusNode) {
+        statusNode.textContent = '';
+        statusNode.classList?.remove('zapia-manager-toast-warning');
+      }
+      if (alertNode) {
+        alertNode.textContent = text;
+      }
+      return true;
+    }
+
+    if (alertNode) {
+      alertNode.textContent = '';
+    }
+    if (statusNode) {
+      statusNode.classList?.toggle('zapia-manager-toast-warning', kind === 'warning');
+      statusNode.textContent = text;
+    }
+    return true;
+  }
+
+  function ensureToastRegion(doc = document) {
+    let region = doc.querySelector('[data-zapia-manager-toast-region]');
+    if (region) return region;
+
+    region = createManagedSurface('div', {
+      className: 'zapia-manager-toast-region',
+      doc,
+    });
+    region.dataset.zapiaManagerToastRegion = 'true';
+
+    const statusNode = doc.createElement('div');
+    statusNode.className = 'zapia-manager-toast zapia-manager-toast-status';
+    statusNode.setAttribute('role', 'status');
+    statusNode.setAttribute('aria-live', 'polite');
+    statusNode.setAttribute('aria-atomic', 'true');
+    statusNode.dataset.zapiaManagerLiveStatus = 'true';
+
+    const alertNode = doc.createElement('div');
+    alertNode.className = 'zapia-manager-toast zapia-manager-toast-alert zapia-manager-toast-error';
+    alertNode.setAttribute('role', 'alert');
+    alertNode.setAttribute('aria-live', 'assertive');
+    alertNode.setAttribute('aria-atomic', 'true');
+    alertNode.dataset.zapiaManagerLiveAlert = 'true';
+
+    region.append(statusNode, alertNode);
+    doc.body.append(region);
+    return region;
+  }
+
+  function routeToast(
+    message,
+    kind = 'info',
+    { doc = document, scheduleClear = null, cancelClear = null } = {},
+  ) {
+    const openDialogs = [...doc.querySelectorAll('dialog[open].zapia-manager-settings')];
+    const openDialog = openDialogs[openDialogs.length - 1] ?? null;
+    if (openDialog && announceInLiveRegion(openDialog, message, kind)) {
+      return { target: 'dialog', container: openDialog };
+    }
+
+    const region = ensureToastRegion(doc);
+    if (typeof cancelClear === 'function') cancelClear();
+    announceInLiveRegion(region, message, kind);
+    if (typeof scheduleClear === 'function') {
+      scheduleClear(() => clearLiveRegion(region), 4500);
+    }
+    return { target: 'body', container: region };
+  }
+
+  function createManagedDialog({
+    title,
+    className = '',
+    doc = document,
+    onProtect = protectManagedSurface,
+  } = {}) {
+    const idPrefix = `zapia-manager-dialog-${++managedDialogCounter}`;
+    const headingId = `${idPrefix}-title`;
+    const alertId = `${idPrefix}-alert`;
+    const statusId = `${idPrefix}-status`;
+
+    const dialog = createManagedSurface('dialog', {
+      className: className
+        ? `zapia-manager-settings ${className}`
+        : 'zapia-manager-settings',
+      doc,
+    });
+    dialog.setAttribute('aria-labelledby', headingId);
+    if (typeof onProtect === 'function') onProtect(dialog);
+
+    const heading = doc.createElement('h2');
+    heading.id = headingId;
+    heading.textContent = title ?? '';
+
+    const feedback = doc.createElement('div');
+    feedback.className = 'zapia-manager-dialog-feedback';
+
+    const statusNode = doc.createElement('div');
+    statusNode.id = statusId;
+    statusNode.className = 'zapia-manager-dialog-status';
+    statusNode.setAttribute('role', 'status');
+    statusNode.setAttribute('aria-live', 'polite');
+    statusNode.setAttribute('aria-atomic', 'true');
+    statusNode.dataset.zapiaManagerLiveStatus = 'true';
+
+    const alertNode = doc.createElement('div');
+    alertNode.id = alertId;
+    alertNode.className = 'zapia-manager-dialog-alert';
+    alertNode.setAttribute('role', 'alert');
+    alertNode.setAttribute('aria-live', 'assertive');
+    alertNode.setAttribute('aria-atomic', 'true');
+    alertNode.dataset.zapiaManagerLiveAlert = 'true';
+
+    feedback.append(statusNode, alertNode);
+
+    let trigger = null;
+
+    dialog.addEventListener(
+      'close',
+      () => {
+        dialog.remove();
+        if (
+          trigger
+          && trigger !== doc.body
+          && trigger.isConnected
+          && typeof trigger.focus === 'function'
+        ) {
+          trigger.focus();
+        }
+      },
+      { once: true },
+    );
+
+    return {
+      dialog,
+      heading,
+      headingId,
+      idPrefix,
+      feedback,
+      statusNode,
+      statusId,
+      alertNode,
+      alertId,
+      getTrigger() {
+        return trigger;
+      },
+      announce(message, kind = 'info') {
+        announceInLiveRegion(dialog, message, kind);
+      },
+      clearFeedback() {
+        clearLiveRegion(dialog);
+      },
+      open() {
+        trigger = doc.activeElement ?? null;
+        doc.body.append(dialog);
+        dialog.showModal();
+      },
+      close() {
+        dialog.close();
+      },
+    };
+  }
+
+  function validatePreferencesForm({ prefixes, shortcuts }) {
+    const fieldErrors = {};
+    const firstPrefix = String(prefixes?.[0] ?? '').trim();
+    const secondPrefix = String(prefixes?.[1] ?? '').trim();
+
+    if (!firstPrefix) {
+      fieldErrors.emojiOne = 'First prefix emoji is required.';
+    } else if (firstPrefix.length > 16) {
+      fieldErrors.emojiOne = 'First prefix emoji must be 16 characters or fewer.';
+    }
+
+    if (!secondPrefix) {
+      fieldErrors.emojiTwo = 'Second prefix emoji is required.';
+    } else if (secondPrefix.length > 16) {
+      fieldErrors.emojiTwo = 'Second prefix emoji must be 16 characters or fewer.';
+    }
+
+    if (!fieldErrors.emojiOne && !fieldErrors.emojiTwo && firstPrefix === secondPrefix) {
+      const duplicateEmojiError = 'First and second prefix emojis must be different.';
+      fieldErrors.emojiOne = duplicateEmojiError;
+      fieldErrors.emojiTwo = duplicateEmojiError;
+    }
+
+    const actions = ['prefix-check', 'prefix-yellow', 'delete'];
+    const actionsByLabel = new Map();
+
+    for (const action of actions) {
+      const shortcut = shortcuts?.[action];
+      const error = shortcutValidationError(shortcut);
+      if (error) {
+        fieldErrors[action] = error;
+        continue;
+      }
+      const label = shortcutLabel(shortcut);
+      const group = actionsByLabel.get(label) ?? [];
+      group.push(action);
+      actionsByLabel.set(label, group);
+    }
+
+    for (const group of actionsByLabel.values()) {
+      if (group.length > 1) {
+        for (const action of group) {
+          fieldErrors[action] = 'Each shortcut must be unique.';
+        }
+      }
+    }
+
+    const summaryMessages = [...new Set(Object.values(fieldErrors))];
+    return {
+      valid: summaryMessages.length === 0,
+      fieldErrors,
+      summary: summaryMessages.join(' '),
+    };
+  }
+
+  function applyButtonOptions(element, options = {}) {
+    if (!options || typeof options !== 'object') return element;
+    if (options.id) element.id = options.id;
+    if (options.className) {
+      const classes = options.className.split(/\s+/).filter(Boolean);
+      if (element.classList) {
+        for (const cls of classes) element.classList.add(cls);
+      } else {
+        element.className = [element.className, ...classes].filter(Boolean).join(' ');
+      }
+    }
+    if (options.focusKey) element.dataset.focusKey = options.focusKey;
+    if (options.role) element.setAttribute('role', options.role);
+    if (options.tabIndex !== undefined) element.tabIndex = options.tabIndex;
+    if (typeof options.pressed === 'boolean') {
+      element.setAttribute('aria-pressed', String(options.pressed));
+      if (element.classList) {
+        element.classList.toggle('is-active', options.pressed);
+      } else if (options.pressed) {
+        element.className = [element.className, 'is-active'].filter(Boolean).join(' ');
+      }
+    }
+    if (options.aria) {
+      for (const [name, value] of Object.entries(options.aria)) {
+        if (value === null || value === undefined) continue;
+        const attr = name.startsWith('aria-') ? name : `aria-${name}`;
+        element.setAttribute(attr, String(value));
+      }
+    }
+    return element;
+  }
+
+  function createButtonHelpers(doc, onError = () => {}) {
+    function createBaseButton(handler, options = {}) {
+      const element = doc.createElement('button');
+
+      element.type = 'button';
+      element.className = 'zapia-manager-button';
+      element.dataset.zapiaManagerControl = 'true';
+      applyButtonOptions(element, options);
+
+      element.addEventListener('click', async (event) => {
+        event.preventDefault();
+        event.stopPropagation();
+
+        try {
+          await handler();
+        } catch (error) {
+          onError(error);
+        }
+      });
+
+      return element;
+    }
+
+    function textButton(label, tooltip, handler, options = {}) {
+      const visibleLabel = String(label ?? '');
+      if (!visibleLabel.trim()) {
+        throw new Error('Button requires a non-blank visible label.');
+      }
+      const element = createBaseButton(handler, options);
+      element.textContent = visibleLabel;
+      if (typeof tooltip === 'string' && tooltip.trim()) {
+        element.title = tooltip;
+        element.setAttribute('aria-description', tooltip);
+      }
+      return element;
+    }
+
+    function iconButton(icon, accessibleName, handler, tooltipOrOptions, maybeOptions) {
+      const name = typeof accessibleName === 'string' ? accessibleName.trim() : '';
+      if (!name) {
+        throw new Error('iconButton requires a non-empty accessibleName.');
+      }
+      const hasOptionsAsFourth = Boolean(tooltipOrOptions && typeof tooltipOrOptions === 'object');
+      const tooltip = hasOptionsAsFourth ? '' : tooltipOrOptions;
+      const options = hasOptionsAsFourth ? tooltipOrOptions : maybeOptions;
+      const element = createBaseButton(handler, options);
+      const glyph = doc.createElement('span');
+      glyph.setAttribute('aria-hidden', 'true');
+      glyph.textContent = icon;
+      element.append(glyph);
+      element.setAttribute('aria-label', name);
+      element.title = typeof tooltip === 'string' && tooltip.trim() ? tooltip : name;
+      return element;
+    }
+
+    return { textButton, iconButton };
   }
 
   function safeDomId(prefix, value) {
@@ -1136,11 +1543,12 @@
 
       const activeDoc = doc ?? document;
       const menuId = `zapia-manager-row-menu-${++menuSequence}`;
-      const menu = activeDoc.createElement('div');
+      const menu = createManagedSurface('div', {
+        className: 'zapia-manager-row-menu',
+        doc: activeDoc,
+      });
       menu.id = menuId;
-      menu.className = 'zapia-manager-row-menu';
       menu.setAttribute('role', 'menu');
-      menu.dataset.zapiaManagerControl = 'true';
       menu.dataset.chatId = String(chatId ?? '');
       if (triggerButton?.id) {
         menu.setAttribute('aria-labelledby', triggerButton.id);
@@ -1286,6 +1694,14 @@
     if (options.focusKey) element.dataset.focusKey = options.focusKey;
     if (options.role) element.setAttribute('role', options.role);
     if (options.tabIndex !== undefined) element.tabIndex = options.tabIndex;
+    if (typeof options.pressed === 'boolean') {
+      element.setAttribute('aria-pressed', String(options.pressed));
+      if (element.classList) {
+        element.classList.toggle('is-active', options.pressed);
+      } else if (options.pressed) {
+        element.className = [element.className, 'is-active'].filter(Boolean).join(' ');
+      }
+    }
     if (options.aria) {
       for (const [name, value] of Object.entries(options.aria)) {
         if (value === null || value === undefined) continue;
@@ -1414,9 +1830,907 @@
     });
   }
 
+  const NOTIFICATION_HISTORY_LIMIT = 50;
+  const INFO_TOAST_DURATION_MS = 4500;
+  const COPY_FEEDBACK_DURATION_MS = 1800;
+
+  function notificationSeverityMeta(kind) {
+    if (kind === 'error') {
+      return { kind: 'error', label: 'Error', politeness: 'assertive', isAssertive: true };
+    }
+    if (kind === 'warning') {
+      return { kind: 'warning', label: 'Warning', politeness: 'assertive', isAssertive: true };
+    }
+    return { kind: 'info', label: 'Info', politeness: 'polite', isAssertive: false };
+  }
+
+  function formatNotificationTime(timestamp, nowMs = Date.now()) {
+    const diffSeconds = Math.max(0, Math.floor((nowMs - timestamp) / 1000));
+    if (diffSeconds < 60) return 'Just now';
+    const diffMinutes = Math.floor(diffSeconds / 60);
+    if (diffMinutes < 60) return `${diffMinutes}m ago`;
+    const diffHours = Math.floor(diffMinutes / 60);
+    if (diffHours < 24) return `${diffHours}h ago`;
+    const diffDays = Math.floor(diffHours / 24);
+    return `${diffDays}d ago`;
+  }
+
+  function createPausableTimer(callback, delay, clock = {}) {
+    const schedule = clock.setTimeout ?? ((fn, ms) => setTimeout(fn, ms));
+    const unschedule = clock.clearTimeout ?? ((id) => clearTimeout(id));
+    const now = clock.now ?? (() => Date.now());
+    let remaining = Math.max(0, Number(delay) || 0);
+    let startedAt = null;
+    let timeoutId = null;
+    let paused = false;
+    let done = false;
+
+    function clearPending() {
+      if (timeoutId !== null) {
+        unschedule(timeoutId);
+        timeoutId = null;
+      }
+    }
+
+    function start() {
+      if (done || paused || timeoutId !== null) return;
+      startedAt = now();
+      timeoutId = schedule(() => {
+        timeoutId = null;
+        done = true;
+        remaining = 0;
+        callback();
+      }, remaining);
+    }
+
+    function pause() {
+      if (done || paused) return;
+      paused = true;
+      if (startedAt !== null) {
+        remaining = Math.max(0, remaining - Math.max(0, now() - startedAt));
+        startedAt = null;
+      }
+      clearPending();
+    }
+
+    function resume() {
+      if (done || !paused) return;
+      paused = false;
+      start();
+    }
+
+    function cancel() {
+      if (done) return;
+      done = true;
+      paused = false;
+      startedAt = null;
+      clearPending();
+    }
+
+    start();
+
+    return {
+      pause,
+      resume,
+      cancel,
+      isActive: () => !done,
+      isPaused: () => paused,
+      remainingMs: () => {
+        if (done) return 0;
+        if (paused || startedAt === null) return remaining;
+        return Math.max(0, remaining - Math.max(0, now() - startedAt));
+      },
+    };
+  }
+
+  function createNotificationIcon(doc, type) {
+    const svgNs = 'http://www.w3.org/2000/svg';
+    const svg = typeof doc.createElementNS === 'function'
+      ? doc.createElementNS(svgNs, 'svg')
+      : doc.createElement('span');
+    svg.setAttribute('aria-hidden', 'true');
+    if (typeof doc.createElementNS !== 'function') {
+      svg.className = `zapia-manager-notification-icon is-${type}`;
+      return svg;
+    }
+    svg.setAttribute('viewBox', '0 0 20 20');
+    svg.setAttribute('width', '16');
+    svg.setAttribute('height', '16');
+    svg.setAttribute('fill', 'none');
+    svg.setAttribute('stroke', 'currentColor');
+    svg.setAttribute('stroke-width', '1.7');
+    svg.setAttribute('stroke-linecap', 'round');
+    svg.setAttribute('stroke-linejoin', 'round');
+    svg.classList.add('zapia-manager-notification-icon', `is-${type}`);
+
+    const addPath = (d) => {
+      const path = doc.createElementNS(svgNs, 'path');
+      path.setAttribute('d', d);
+      svg.append(path);
+    };
+
+    if (type === 'bell') {
+      addPath('M15 8a5 5 0 0 0-10 0c0 4.5-2 6-2 6h14s-2-1.5-2-6');
+      addPath('M8.5 17a1.8 1.8 0 0 0 3 0');
+    } else if (type === 'pin') {
+      addPath('M12 3l5 5-2 2-1.5-1.5-3.5 3.5.5 2.5-1.5 1.5-3-3-3 3 3-3-3-3L4.5 8.5 7 9l3.5-3.5L9 4z');
+    } else if (type === 'error') {
+      addPath('M10 18a8 8 0 1 0 0-16 8 8 0 0 0 0 16Z');
+      addPath('M10 6v4.5');
+      addPath('M10 13.8h.01');
+    } else if (type === 'warning') {
+      addPath('M10 3 2.5 16.5h15L10 3Z');
+      addPath('M10 8v4');
+      addPath('M10 14.3h.01');
+    } else {
+      addPath('M10 18a8 8 0 1 0 0-16 8 8 0 0 0 0 16Z');
+      addPath('M10 9v4.5');
+      addPath('M10 6.5h.01');
+    }
+
+    return svg;
+  }
+
+  function createNotificationCenter({
+    doc,
+    win = null,
+    createButton,
+    onStateChange = () => {},
+    protectSurface = () => {},
+    setTimeoutFn = (fn, ms) => setTimeout(fn, ms),
+    clearTimeoutFn = (id) => clearTimeout(id),
+    now = () => Date.now(),
+    isDisposed = () => false,
+  }) {
+    const DRAWER_ID = 'zapia-manager-notification-drawer';
+    let mounted = false;
+    let politeRegion = null;
+    let assertiveRegion = null;
+    let toastStack = null;
+    let drawerElement = null;
+    let drawerOpen = false;
+    let autoHideInfo = false;
+    let history = [];
+    let historyVersion = 0;
+    let nextId = 1;
+    let activeCopyNoticeId = null;
+    const activeNotices = new Map();
+    const announcementTimers = new Set();
+
+    function makeButton(label, title, handler) {
+      if (createButton) return createButton(label, title, handler);
+      const el = doc.createElement('button');
+      el.type = 'button';
+      el.className = 'zapia-manager-button';
+      el.dataset.zapiaManagerControl = 'true';
+      el.textContent = label;
+      el.title = title;
+      el.setAttribute('aria-label', title);
+      el.addEventListener('click', (event) => {
+        event.preventDefault();
+        event.stopPropagation();
+        handler();
+      });
+      return el;
+    }
+
+    function emitStateChange() {
+      historyVersion += 1;
+      onStateChange();
+    }
+
+    function mount() {
+      if (isDisposed() || !doc?.body) return;
+      if (!politeRegion || !politeRegion.isConnected) {
+        politeRegion = doc.createElement('div');
+        politeRegion.className = 'zapia-manager-live-region zapia-manager-sr-only';
+        politeRegion.dataset.zapiaManagerControl = 'true';
+        politeRegion.dataset.zapiaManagerLive = 'polite';
+        politeRegion.setAttribute('role', 'status');
+        politeRegion.setAttribute('aria-live', 'polite');
+        politeRegion.setAttribute('aria-atomic', 'true');
+        doc.body.append(politeRegion);
+      }
+      if (!assertiveRegion || !assertiveRegion.isConnected) {
+        assertiveRegion = doc.createElement('div');
+        assertiveRegion.className = 'zapia-manager-live-region zapia-manager-sr-only';
+        assertiveRegion.dataset.zapiaManagerControl = 'true';
+        assertiveRegion.dataset.zapiaManagerLive = 'assertive';
+        assertiveRegion.setAttribute('role', 'alert');
+        assertiveRegion.setAttribute('aria-live', 'assertive');
+        assertiveRegion.setAttribute('aria-atomic', 'true');
+        doc.body.append(assertiveRegion);
+      }
+      if (!toastStack || !toastStack.isConnected) {
+        toastStack = doc.createElement('div');
+        toastStack.className = 'zapia-manager-toast-stack';
+        toastStack.dataset.zapiaManagerControl = 'true';
+        toastStack.setAttribute('aria-label', 'Notifications');
+        protectSurface(toastStack);
+        doc.body.append(toastStack);
+      }
+      mounted = true;
+    }
+
+    function announce(message, meta) {
+      mount();
+      const region = meta.isAssertive ? assertiveRegion : politeRegion;
+      if (!region) return;
+      const text = String(message ?? '');
+      if (region.textContent === text && text !== '') {
+        region.textContent = '';
+        const id = setTimeoutFn(() => {
+          announcementTimers.delete(id);
+          if (!isDisposed() && region.isConnected) {
+            region.textContent = text;
+          }
+        }, 0);
+        announcementTimers.add(id);
+      } else {
+        region.textContent = text;
+      }
+    }
+
+    function dismissNotice(id) {
+      const record = activeNotices.get(id);
+      if (!record) return;
+      record.timer?.cancel();
+      record.timer = null;
+      record.element.remove();
+      activeNotices.delete(id);
+      if (activeCopyNoticeId === id) activeCopyNoticeId = null;
+    }
+
+    function startNoticeTimer(record) {
+      if (!record || record.meta.isAssertive || !autoHideInfo) return;
+      record.timer?.cancel();
+      record.timer = createPausableTimer(
+        () => dismissNotice(record.id),
+        record.durationMs,
+        { setTimeout: setTimeoutFn, clearTimeout: clearTimeoutFn, now },
+      );
+      if (record.hovered || record.focused) {
+        record.timer.pause();
+      }
+    }
+
+    function attachNoticeInteractions(record) {
+      const { element, id } = record;
+      element.addEventListener('pointerenter', () => {
+        record.hovered = true;
+        record.timer?.pause();
+      });
+      element.addEventListener('pointerleave', () => {
+        record.hovered = false;
+        if (!record.focused) record.timer?.resume();
+      });
+      element.addEventListener('focusin', () => {
+        record.focused = true;
+        record.timer?.pause();
+      });
+      element.addEventListener('focusout', (event) => {
+        const nextTarget = event?.relatedTarget;
+        if (nextTarget && typeof element.contains === 'function' && element.contains(nextTarget)) return;
+        record.focused = false;
+        if (!record.hovered) record.timer?.resume();
+      });
+      element.addEventListener('keydown', (event) => {
+        if (event.key !== 'Escape') return;
+        event.preventDefault();
+        event.stopPropagation();
+        dismissNotice(id);
+      });
+    }
+
+    function renderToastCard(record) {
+      const card = doc.createElement('div');
+      card.className = `zapia-manager-toast zapia-manager-toast-${record.meta.kind}`;
+      card.dataset.zapiaManagerControl = 'true';
+      card.dataset.notificationId = String(record.id);
+      card.dataset.notificationKind = record.meta.kind;
+      card.tabIndex = 0;
+
+      const body = doc.createElement('div');
+      body.className = 'zapia-manager-toast-body';
+      const iconType = record.meta.kind === 'error' ? 'pin' : record.meta.kind;
+      const icon = createNotificationIcon(doc, iconType);
+      const copy = doc.createElement('p');
+      copy.className = 'zapia-manager-toast-message';
+      copy.textContent = record.message;
+      body.append(icon, copy);
+
+      const dismiss = makeButton('Dismiss', 'Dismiss notification', () => dismissNotice(record.id));
+      dismiss.classList.add('zapia-manager-toast-dismiss');
+
+      card.append(body, dismiss);
+      toastStack.append(card);
+      return card;
+    }
+
+    function renderCopyFeedback(record, { displayText, anchorRect }) {
+      if (activeCopyNoticeId !== null) {
+        dismissNotice(activeCopyNoticeId);
+      }
+      const notice = doc.createElement('div');
+      notice.className = 'zapia-manager-chat-info-copy-feedback';
+      notice.dataset.zapiaManagerControl = 'true';
+      notice.dataset.notificationId = String(record.id);
+      notice.dataset.notificationKind = 'info';
+      notice.tabIndex = 0;
+      if (anchorRect) {
+        notice.style.left = `${anchorRect.left + anchorRect.width / 2}px`;
+        notice.style.top = `${anchorRect.bottom + 8}px`;
+      }
+      protectSurface(notice);
+
+      const label = doc.createElement('span');
+      label.className = 'zapia-manager-copy-feedback-text';
+      label.textContent = displayText || '✓ Copied';
+
+      const dismiss = makeButton('Dismiss', 'Dismiss copy notification', () => dismissNotice(record.id));
+      dismiss.classList.add('zapia-manager-copy-feedback-dismiss');
+
+      notice.append(label, dismiss);
+      doc.body.append(notice);
+      activeCopyNoticeId = record.id;
+      return notice;
+    }
+
+    function notify(message, kind = 'info', options = {}) {
+      if (isDisposed() || !doc?.body) return null;
+      mount();
+      const meta = notificationSeverityMeta(kind);
+      const text = String(message ?? '');
+      const id = nextId++;
+      const entry = {
+        id,
+        message: text,
+        kind: meta.kind,
+        severityLabel: meta.label,
+        timestamp: now(),
+        variant: options.variant ?? 'toast',
+      };
+
+      history = [entry, ...history].slice(0, NOTIFICATION_HISTORY_LIMIT);
+      announce(text, meta);
+
+      const durationMs = options.durationMs
+        ?? (entry.variant === 'copy-feedback' ? COPY_FEEDBACK_DURATION_MS : INFO_TOAST_DURATION_MS);
+
+      const record = {
+        id,
+        message: text,
+        meta,
+        durationMs,
+        variant: entry.variant,
+        hovered: false,
+        focused: false,
+        timer: null,
+        element: null,
+      };
+
+      record.element = entry.variant === 'copy-feedback'
+        ? renderCopyFeedback(record, options)
+        : renderToastCard(record);
+
+      activeNotices.set(id, record);
+      attachNoticeInteractions(record);
+      if (!meta.isAssertive && autoHideInfo) {
+        startNoticeTimer(record);
+      }
+
+      if (drawerOpen) renderDrawer();
+      emitStateChange();
+      return id;
+    }
+
+    function setAutoHideInfo(enabled) {
+      const next = Boolean(enabled);
+      if (autoHideInfo === next) return;
+      autoHideInfo = next;
+      for (const record of activeNotices.values()) {
+        if (record.meta.isAssertive) continue;
+        if (autoHideInfo) {
+          startNoticeTimer(record);
+        } else {
+          record.timer?.cancel();
+          record.timer = null;
+        }
+      }
+      if (drawerOpen) renderDrawer();
+      emitStateChange();
+    }
+
+    function clearHistory() {
+      if (!history.length) return;
+      history = [];
+      if (drawerOpen) renderDrawer();
+      emitStateChange();
+    }
+
+    function positionDrawer(drawer) {
+      const panel = doc.querySelector('[data-zapia-manager-panel]');
+      const panelRect = panel?.getBoundingClientRect?.();
+      const viewportWidth = win?.innerWidth ?? 1280;
+      const viewportHeight = win?.innerHeight ?? 800;
+      const drawerWidth = Math.min(380, Math.max(260, viewportWidth - 32));
+      const desiredLeft = panelRect ? Math.round(panelRect.right + 8) : 288;
+      const left = Math.max(12, Math.min(desiredLeft, viewportWidth - drawerWidth - 12));
+      const top = Math.max(12, Math.min(panelRect ? Math.round(panelRect.top) : 12, viewportHeight - 180));
+      drawer.style.left = `${left}px`;
+      drawer.style.top = `${top}px`;
+    }
+
+    function closeDrawer({ restoreFocus = false } = {}) {
+      if (!drawerOpen) return;
+      drawerOpen = false;
+      drawerElement?.remove();
+      drawerElement = null;
+      emitStateChange();
+      if (restoreFocus) {
+        doc.querySelector('.zapia-manager-notifications-trigger')?.focus?.();
+      }
+    }
+
+    function renderDrawer() {
+      if (isDisposed() || !doc?.body || !drawerOpen) return;
+      if (!drawerElement || !drawerElement.isConnected) {
+        drawerElement = doc.createElement('section');
+        drawerElement.id = DRAWER_ID;
+        drawerElement.className = 'zapia-manager-notification-drawer';
+        drawerElement.dataset.zapiaManagerControl = 'true';
+        drawerElement.setAttribute('aria-label', 'Notification History');
+        protectSurface(drawerElement);
+        drawerElement.addEventListener('keydown', (event) => {
+          if (event.key !== 'Escape') return;
+          event.preventDefault();
+          event.stopPropagation();
+          closeDrawer({ restoreFocus: true });
+        });
+        doc.body.append(drawerElement);
+      }
+
+      positionDrawer(drawerElement);
+      const wasFocusedOnSwitch = doc.activeElement?.classList?.contains('zapia-manager-auto-hide-switch');
+      drawerElement.replaceChildren();
+
+      const header = doc.createElement('div');
+      header.className = 'zapia-manager-drawer-header';
+      const title = doc.createElement('h2');
+      title.textContent = 'Notifications';
+      const clearButton = makeButton('Clear', 'Clear notification history', clearHistory);
+      clearButton.classList.add('zapia-manager-drawer-clear');
+      clearButton.disabled = history.length === 0;
+      header.append(title, clearButton);
+
+      const controls = doc.createElement('div');
+      controls.className = 'zapia-manager-drawer-controls';
+      const toggleLabel = doc.createElement('span');
+      toggleLabel.className = 'zapia-manager-drawer-toggle-label';
+      toggleLabel.textContent = 'Auto-hide info notices';
+      const toggleSwitch = makeButton('', 'Auto-hide info notices', () => setAutoHideInfo(!autoHideInfo));
+      toggleSwitch.classList.add('zapia-manager-auto-hide-switch');
+      toggleSwitch.setAttribute('role', 'switch');
+      toggleSwitch.setAttribute('aria-checked', String(autoHideInfo));
+      toggleSwitch.setAttribute('aria-label', 'Auto-hide info notices');
+      toggleSwitch.classList.toggle('is-checked', autoHideInfo);
+      const thumb = doc.createElement('span');
+      thumb.className = 'zapia-manager-auto-hide-thumb';
+      toggleSwitch.replaceChildren(thumb);
+      controls.append(toggleLabel, toggleSwitch);
+
+      const list = doc.createElement('div');
+      list.className = 'zapia-manager-drawer-list';
+      if (!history.length) {
+        const empty = doc.createElement('p');
+        empty.className = 'zapia-manager-drawer-empty';
+        empty.textContent = 'No notifications yet.';
+        list.append(empty);
+      } else {
+        const nowMs = now();
+        for (const item of history) {
+          const row = doc.createElement('div');
+          row.className = `zapia-manager-drawer-item is-${item.kind}`;
+          row.dataset.notificationKind = item.kind;
+
+          const icon = createNotificationIcon(doc, item.kind);
+          const content = doc.createElement('div');
+          content.className = 'zapia-manager-drawer-item-content';
+
+          const text = doc.createElement('p');
+          text.className = 'zapia-manager-drawer-item-message';
+          text.textContent = item.message;
+
+          const metaRow = doc.createElement('div');
+          metaRow.className = 'zapia-manager-drawer-item-meta';
+          const severity = doc.createElement('span');
+          severity.className = `zapia-manager-drawer-severity is-${item.kind}`;
+          severity.textContent = item.severityLabel;
+          const time = doc.createElement('span');
+          time.className = 'zapia-manager-drawer-time';
+          time.textContent = formatNotificationTime(item.timestamp, nowMs);
+          metaRow.append(severity, time);
+
+          content.append(text, metaRow);
+          row.append(icon, content);
+          list.append(row);
+        }
+      }
+
+      drawerElement.append(header, controls, list);
+      if (wasFocusedOnSwitch) {
+        toggleSwitch.focus?.();
+      }
+    }
+
+    function toggleDrawer() {
+      if (drawerOpen) {
+        closeDrawer();
+      } else {
+        drawerOpen = true;
+        renderDrawer();
+        emitStateChange();
+      }
+    }
+
+    function dispose() {
+      for (const id of announcementTimers) clearTimeoutFn(id);
+      announcementTimers.clear();
+      for (const record of [...activeNotices.values()]) {
+        record.timer?.cancel();
+        record.element?.remove();
+      }
+      activeNotices.clear();
+      activeCopyNoticeId = null;
+      drawerOpen = false;
+      drawerElement?.remove();
+      drawerElement = null;
+      toastStack?.remove();
+      toastStack = null;
+      politeRegion?.remove();
+      politeRegion = null;
+      assertiveRegion?.remove();
+      assertiveRegion = null;
+      mounted = false;
+    }
+
+    return {
+      DRAWER_ID,
+      mount,
+      notify,
+      dismissNotice,
+      setAutoHideInfo,
+      clearHistory,
+      toggleDrawer,
+      closeDrawer,
+      dispose,
+      getState: () => ({
+        mounted,
+        drawerOpen,
+        autoHideInfo,
+        historyCount: history.length,
+        historyVersion,
+        activeCount: activeNotices.size,
+      }),
+      getHistory: () => history.map((entry) => ({ ...entry })),
+      getRegions: () => ({ politeRegion, assertiveRegion, toastStack, drawerElement }),
+    };
+  }
+
+  const SIDEBAR_STYLES = `
+      .zapia-manager-sidebar,
+      .zapia-manager-row-menu,
+      .zapia-manager-settings,
+      .zapia-manager-chat-id {
+        --zm-surface: #181919;
+        --zm-surface-elevated: #1e2020;
+        --zm-surface-field: #242828;
+        --zm-surface-hover: #2a2e2e;
+        --zm-border-control: #788582;
+        --zm-badge-bg: #146c5c;
+        --zm-badge-fg: #ffffff;
+        --zm-focus-ring: #32bfa6;
+        --zm-focus-ring-on-accent: #ffffff;
+        --zm-focus-ring-contrast: #181919;
+      }
+      .zapia-manager-sidebar {
+        position: fixed; z-index: 2147483647 !important; box-sizing: border-box;
+        display: flex; flex-direction: column; overflow: hidden;
+        left: 0; top: 0; width: 280px; max-height: calc(100vh - 80px);
+        border: 0; border-right: 1px solid #272929; border-radius: 0;
+        background: var(--zm-surface); color: #f2f3f3;
+        font: 13px/1.35 Inter, system-ui, sans-serif; pointer-events: auto !important;
+      }
+      .zapia-manager-sidebar.is-sidebar-hidden { visibility: hidden; pointer-events: none !important; }
+      .zapia-manager-sidebar [hidden] { display: none !important; }
+      .zapia-manager-sidebar.is-minimized { height: auto !important; overflow: visible; border: 0; border-right: 1px solid transparent; background: transparent; pointer-events: none !important; }
+      .zapia-manager-sidebar.is-minimized .zapia-manager-panel-heading { justify-content: flex-end; }
+      .zapia-manager-sidebar.is-minimized .zapia-manager-panel-heading-copy,
+      .zapia-manager-sidebar.is-minimized .zapia-manager-notifications-trigger,
+      .zapia-manager-sidebar.is-minimized .zapia-manager-settings-trigger { display: none; }
+      .zapia-manager-sidebar.is-minimized .zapia-manager-panel-heading-actions,
+      .zapia-manager-sidebar.is-minimized .zapia-manager-minimize-trigger { pointer-events: auto !important; }
+      .zapia-manager-panel-heading-copy { display: flex; align-items: baseline; gap: 6px; min-width: 0; }
+      .zapia-manager-panel-heading-copy h2 { margin: 0; font-size: 13px; font-weight: 600; color: #f2f3f3; line-height: inherit; }
+      .zapia-manager-panel-heading-copy span { font-size: 11px; color: #a4abaa; }
+      .zapia-manager-panel-heading { flex: 0 0 auto; display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 2px 22px 14px 12px; min-block-size: 32px; }
+      .zapia-manager-panel-heading-actions { display: flex; align-items: center; gap: 4px; flex: 0 0 auto; }
+      .zapia-manager-notifications-trigger {
+        position: relative; display: inline-flex; align-items: center; justify-content: center;
+        inline-size: 26px; block-size: 26px; min-block-size: 26px; padding: 0;
+        border: 1px solid transparent; border-radius: 6px; color: #b3baba;
+      }
+      .zapia-manager-notifications-trigger.is-open { background: #292a2d; border-color: #46464c; color: #f2f3f3; }
+      .zapia-manager-notifications-badge {
+        position: absolute; top: -3px; right: -4px; display: inline-flex; align-items: center; justify-content: center;
+        min-inline-size: 16px; block-size: 16px; padding: 0 4px; box-sizing: border-box;
+        border-radius: 999px; background: #790007; border: 1px solid #ff7a6e;
+        color: #ffdad6; font-size: 10px; font-weight: 600; line-height: 1;
+      }
+      .zapia-manager-filters { flex: 0 0 auto; display: flex; flex-wrap: wrap; align-items: center; gap: 6px; padding: 0 12px 8px; border-bottom: 1px solid #292b2b; }
+      .zapia-manager-progress-banner { flex: 0 0 auto; display: flex; flex-direction: column; gap: 6px; padding: 8px 12px; background: #19312d; border-bottom: 1px solid #294641; color: #e3f5f1; font-size: 12px; }
+      .zapia-manager-progress-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; min-inline-size: 0; }
+      .zapia-manager-progress-text { flex: 1 1 auto; min-inline-size: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 500; }
+      .zapia-manager-progress-cancel { flex: 0 0 auto; min-block-size: 22px; padding: 2px 8px; border-radius: 5px; border: 1px solid #3c5d57; background: #181919; color: #cbd4dc; font-size: 11px; line-height: 1.2; }
+      .zapia-manager-progress-cancel:hover:not(:disabled) { background: #262b2b; color: #f2f3f3; border-color: #5b7f78; }
+      .zapia-manager-progress-track { inline-size: 100%; block-size: 3px; border-radius: 999px; background: #293635; overflow: hidden; }
+      .zapia-manager-progress-bar { block-size: 100%; inline-size: 40%; border-radius: 999px; background: #14b8a6; transition: width 160ms ease; }
+      .zapia-manager-progress-bar.is-indeterminate { inline-size: 42%; animation: zapia-manager-progress-slide 1.2s ease-in-out infinite; }
+      .zapia-manager-sidebar.is-animations-paused .zapia-manager-progress-bar.is-indeterminate { animation: none; }
+      @media (prefers-reduced-motion: reduce) { .zapia-manager-progress-bar.is-indeterminate { animation: none; } }
+      @keyframes zapia-manager-progress-slide { 0% { transform: translateX(-100%); } 100% { transform: translateX(260%); } }
+      .zapia-manager-button { border: 1px solid var(--zm-border-control); border-radius: 6px; background: transparent; color: inherit; cursor: pointer; font: inherit; min-block-size: 28px; padding: 4px 7px; pointer-events: auto !important; }
+      .zapia-manager-button:hover:not(:disabled) { background: var(--zm-surface-hover); }
+      .zapia-manager-button:disabled { opacity: .45; cursor: default; }
+      .zapia-manager-settings-trigger, .zapia-manager-minimize-trigger { display: inline-flex; align-items: center; justify-content: center; border: 0; font-size: 13px; color: #b3baba; padding: 0; inline-size: 24px; block-size: 24px; min-inline-size: 24px; min-block-size: 24px; line-height: 1; }
+      .zapia-manager-filter { display: inline-flex; align-items: center; justify-content: center; gap: 4px; min-inline-size: 32px; font-size: 12px; min-block-size: 26px; }
+      .zapia-manager-filter.is-active { background: #24443d; border-color: #34a38d; font-weight: 700; box-shadow: inset 0 -2px 0 0 #5eead4; }
+      .zapia-manager-filter.is-active::before { content: '\\2713'; font-size: 11px; line-height: 1; }
+      .zapia-manager-search { margin-inline-start: auto; min-block-size: 26px; min-inline-size: 28px; }
+      .zapia-manager-search.is-clear { margin-inline-start: 0; }
+      .zapia-manager-search-input { box-sizing: border-box; flex: 1 1 0; min-inline-size: 0; border: 1px solid var(--zm-border-control); border-radius: 6px; background: var(--zm-surface-field); color: inherit; font: inherit; padding: 4px 7px; }
+      .zapia-manager-refresh { min-block-size: 26px; min-inline-size: 28px; }
+      .zapia-manager-view-options { flex: 0 0 auto; padding: 0 12px 4px; border-bottom: 1px solid #292b2b; font-size: 11px; color: #cbd4dc; }
+      .zapia-manager-view-options summary { box-sizing: border-box; cursor: pointer; min-block-size: 24px; padding: 4px 0; line-height: 16px; color: #b3baba; user-select: none; }
+      .zapia-manager-view-options label { box-sizing: border-box; display: flex; align-items: center; gap: 7px; min-block-size: 24px; padding: 3px 0; line-height: 1.3; cursor: pointer; }
+      .zapia-manager-view-options label:has(input:disabled) { opacity: .5; cursor: default; }
+      .zapia-manager-view-options input { flex: 0 0 auto; inline-size: 14px; block-size: 14px; margin: 0; accent-color: #32bfa6; }
+      .zapia-manager-chat-list { flex: 1 1 auto; min-block-size: 0; overflow: auto; overscroll-behavior: contain; margin: 0; padding: 4px 6px 8px; list-style: none; scrollbar-width: thin; scrollbar-color: #4e5553 transparent; }
+      .zapia-manager-chat-option { display: flex; align-items: center; gap: 4px; margin: 0; padding: 2px 4px; min-inline-size: 0; border-radius: 7px; user-select: text; }
+      .zapia-manager-chat-option:hover, .zapia-manager-chat-option.is-current { background: var(--zm-surface-hover); }
+      .zapia-manager-chat-option.is-current { box-shadow: inset 3px 0 0 0 #32bfa6; }
+      .zapia-manager-chat-option.is-current .zapia-manager-chat-title { font-weight: 700; }
+      .zapia-manager-chat-option.is-working { background: #252b2b; }
+      .zapia-manager-chat-option.is-working .zapia-manager-chat-title { color: #4fdbc8; }
+      .zapia-manager-row-status { flex: 0 0 auto; font-size: 11px; color: #a4abaa; white-space: nowrap; }
+      .zapia-manager-chat-select { flex: 0 0 auto; display: inline-flex; align-items: center; justify-content: center; inline-size: 24px; block-size: 24px; cursor: pointer; }
+      .zapia-manager-chat-select:has(input:disabled) { cursor: default; }
+      .zapia-manager-chat-option input { flex: 0 0 auto; inline-size: 14px; block-size: 14px; margin: 0; accent-color: #32bfa6; }
+      .zapia-manager-chat-title { flex: 1 1 auto; min-inline-size: 0; text-align: left; border: 0; padding: 8px 0; overflow-wrap: anywhere; user-select: text; font-size: 12px; line-height: 1.4; }
+      .zapia-manager-chat-title:hover:not(:disabled) { background: transparent; }
+      .zapia-manager-unread { flex: 0 0 auto; min-inline-size: 18px; padding: 0 6px; border-radius: 9px; background: var(--zm-badge-bg); color: var(--zm-badge-fg); font-size: 11px; font-weight: 700; line-height: 18px; text-align: center; box-sizing: border-box; }
+      .zapia-manager-sr-only { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip: rect(0, 0, 0, 0); clip-path: inset(50%); white-space: nowrap; border: 0; }
+      .zapia-manager-unread-filter { color: #2fb59b; }
+      .zapia-manager-pending { flex: 0 0 auto; inline-size: 18px; text-align: center; font-size: 15px; line-height: 18px; color: #8fa3b3; animation: zapia-manager-spin 1.4s linear infinite; }
+      .zapia-manager-sidebar.is-animations-paused .zapia-manager-pending { animation: none; }
+      @keyframes zapia-manager-spin { to { transform: rotate(360deg); } }
+      @media (prefers-reduced-motion: reduce) {
+        .zapia-manager-pending { animation: none; }
+      }
+      .zapia-manager-chat-menu { flex: 0 0 auto; border: 0; padding: 0 2px; min-inline-size: 24px; opacity: 0; }
+      .zapia-manager-chat-option:hover .zapia-manager-chat-menu,
+      .zapia-manager-chat-option:focus-within .zapia-manager-chat-menu,
+      .zapia-manager-chat-menu[aria-expanded="true"] { opacity: 1; }
+      .zapia-manager-row-menu {
+        position: fixed; z-index: 2147483647; display: flex; flex-direction: column;
+        min-inline-size: 148px; background: var(--zm-surface-elevated); border: 1px solid var(--zm-border-control);
+        border-radius: 8px; box-shadow: 0 8px 24px #000a; padding: 4px; gap: 2px;
+        font: 13px/1.35 Inter, system-ui, sans-serif; pointer-events: auto !important;
+      }
+      .zapia-manager-row-menu button {
+        display: flex; align-items: center; justify-content: flex-start;
+        inline-size: 100%; border: 0; border-radius: 5px; background: transparent;
+        color: #f2f3f3; padding: 6px 10px; font-size: 12px; text-align: left;
+        cursor: pointer; min-block-size: 26px;
+      }
+      .zapia-manager-row-menu button:hover:not(:disabled),
+      .zapia-manager-row-menu button:focus { background: var(--zm-surface-hover); }
+      .zapia-manager-row-menu button:focus-visible { outline: 2px solid var(--zm-focus-ring); outline-offset: -2px; }
+      .zapia-manager-row-menu button:disabled { opacity: .45; cursor: default; }
+      .zapia-manager-row-menu button.is-danger { color: #f28b82; }
+      .zapia-manager-row-menu button.is-danger:hover:not(:disabled),
+      .zapia-manager-row-menu button.is-danger:focus { background: #4a2222; }
+      .zapia-manager-empty { display: block; padding: 12px 8px; color: #a4abaa; }
+      .zapia-manager-panel-actions { flex: 0 0 auto; display: grid; grid-template-columns: 1fr 1fr; gap: 5px; padding: 8px; border-top: 1px solid #292b2b; font-size: 11px; }
+      .zapia-manager-settings { z-index: 2147483647; inline-size: min(360px, calc(100vw - 32px)); border: 1px solid var(--zm-border-control); border-radius: 10px; background: var(--zm-surface); color: #f2f3f3; box-shadow: 0 16px 40px #0008; font: 14px/1.35 Inter, system-ui, sans-serif; }
+      .zapia-manager-settings::backdrop { background: #0009; }
+      .zapia-manager-settings h2 { margin: 0 0 12px; font-size: 16px; }
+      .zapia-manager-settings-fields { display: grid; gap: 10px; }
+      .zapia-manager-settings-field { display: grid; gap: 4px; }
+      .zapia-manager-settings label { display: grid; gap: 4px; color: #cbd4dc; font-size: 12px; }
+      .zapia-manager-settings input { box-sizing: border-box; inline-size: 100%; border: 1px solid var(--zm-border-control); border-radius: 5px; background: var(--zm-surface-field); color: #f2f3f3; font: inherit; padding: 7px; }
+      .zapia-manager-settings input[aria-invalid="true"] { border-color: #f28b82; outline: 1px solid #f28b82; }
+      .zapia-manager-field-error { color: #f28b82; font-size: 12px; line-height: 1.35; }
+      .zapia-manager-field-error:not(:empty) { margin-top: 2px; }
+      .zapia-manager-dialog-feedback { margin-top: 10px; font-size: 12px; line-height: 1.4; }
+      .zapia-manager-dialog-status { color: #9be7d8; }
+      .zapia-manager-dialog-status.zapia-manager-toast-warning { color: #f0b65a; }
+      .zapia-manager-dialog-status:not(:empty) { padding: 6px 8px; border-radius: 5px; background: #163832; border: 1px solid #32bfa6; }
+      .zapia-manager-dialog-status.zapia-manager-toast-warning:not(:empty) { background: #3a2e12; border-color: #f0b65a; }
+      .zapia-manager-dialog-alert { color: #ffd6d6; font-weight: 600; }
+      .zapia-manager-dialog-alert:not(:empty) { padding: 6px 8px; border-radius: 5px; background: #3b1818; border: 1px solid #f28b82; }
+      .zapia-manager-settings-actions { display: flex; justify-content: flex-end; gap: 7px; margin-top: 14px; }
+      .zapia-manager-settings-hidden-section { margin-top: 14px; padding-top: 10px; border-top: 1px solid #373b3b; }
+      .zapia-manager-settings-hidden-section h3 { margin: 0 0 8px; font-size: 13px; color: #f0b65a; }
+      .zapia-manager-settings-hidden-list { display: grid; gap: 6px; max-block-size: 140px; overflow: auto; }
+      .zapia-manager-settings-hidden-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; font-size: 12px; padding: 3px 0; border-bottom: 1px dashed #2a2e2e; }
+      .zapia-manager-settings-hidden-row span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-inline-size: 200px; }
+      .zapia-manager-toast-region { position: fixed; z-index: 2147483647 !important; right: 16px; bottom: 16px; display: grid; gap: 6px; max-inline-size: min(420px, calc(100vw - 32px)); pointer-events: none; }
+      .zapia-manager-toast-stack {
+        position: fixed; z-index: 2147483647 !important; right: 16px; bottom: 16px;
+        display: flex; flex-direction: column; gap: 10px;
+        inline-size: min(420px, calc(100vw - 32px));
+        pointer-events: none;
+      }
+      .zapia-manager-toast {
+        display: flex; align-items: flex-start; justify-content: space-between; gap: 12px;
+        box-sizing: border-box; inline-size: 100%; padding: 12px 14px;
+        border-radius: 10px; border: 1px solid #46464c;
+        background: #1f1f23; color: #e3e2e6;
+        box-shadow: 0 8px 24px rgba(0, 0, 0, 0.45);
+        font: 13px/1.45 Inter, system-ui, sans-serif;
+        pointer-events: auto !important;
+      }
+      .zapia-manager-toast:focus-visible { outline: 2px solid #e3e2e6; outline-offset: 2px; }
+      .zapia-manager-toast:empty { padding: 0; border: 0; margin: 0; max-block-size: 0; overflow: hidden; opacity: 0; pointer-events: none !important; }
+      .zapia-manager-toast-error { background: #790007; border-color: #ff7a6e; color: #ffdad6; }
+      .zapia-manager-toast-warning { background: #5a3200; border-color: #ffb77d; color: #ffdcc3; }
+      .zapia-manager-toast-info { background: #1f1f23; border-color: #46464c; color: #e3e2e6; }
+      .zapia-manager-toast-body { display: flex; align-items: flex-start; gap: 8px; min-inline-size: 0; flex: 1 1 auto; }
+      .zapia-manager-toast-message { margin: 0; overflow-wrap: anywhere; }
+      .zapia-manager-notification-icon { flex: 0 0 auto; margin-top: 2px; }
+      .zapia-manager-toast-dismiss {
+        flex: 0 0 auto; min-block-size: 28px; padding: 4px 10px; border-radius: 6px;
+        font-size: 12px; font-weight: 500;
+        border-color: #46464c; color: #c6c6cc; background: transparent;
+      }
+      .zapia-manager-toast-dismiss:hover:not(:disabled) { background: #292a2d; color: #e3e2e6; }
+      .zapia-manager-toast-error .zapia-manager-toast-dismiss {
+        background: rgba(18, 19, 22, 0.25); border-color: rgba(255, 218, 214, 0.45); color: #ffdad6;
+      }
+      .zapia-manager-toast-error .zapia-manager-toast-dismiss:hover:not(:disabled) { background: rgba(18, 19, 22, 0.4); }
+      .zapia-manager-toast-warning .zapia-manager-toast-dismiss {
+        background: rgba(18, 19, 22, 0.25); border-color: rgba(255, 220, 195, 0.45); color: #ffdcc3;
+      }
+      .zapia-manager-toast-warning .zapia-manager-toast-dismiss:hover:not(:disabled) { background: rgba(18, 19, 22, 0.4); }
+      .zapia-manager-chat-info-copy-feedback {
+        position: fixed; z-index: 2147483647 !important; transform: translateX(-50%);
+        display: inline-flex; align-items: center; gap: 8px;
+        border: 1px solid #44c29d; border-radius: 999px;
+        background: #164f42; color: #e9fffa; box-shadow: 0 4px 14px #0009;
+        padding: 4px 8px 4px 12px; font: 600 12px/1.3 Inter, system-ui, sans-serif;
+        pointer-events: auto !important;
+      }
+      .zapia-manager-chat-info-copy-feedback:focus-visible { outline: 2px solid #e9fffa; outline-offset: 2px; }
+      .zapia-manager-copy-feedback-dismiss {
+        min-block-size: 22px; padding: 2px 7px; border-radius: 999px;
+        border-color: rgba(233, 255, 250, 0.35); background: rgba(0, 0, 0, 0.18);
+        color: #e9fffa; font-size: 11px; font-weight: 500;
+      }
+      .zapia-manager-copy-feedback-dismiss:hover:not(:disabled) { background: rgba(0, 0, 0, 0.34); }
+      .zapia-manager-chat-info-copy-button { position: fixed; z-index: 2147483647 !important; border: 1px solid #788582; border-radius: 6px; background: #181919; color: #f2f3f3; font: 600 12px/1.2 Inter, system-ui, sans-serif; padding: 4px 8px; min-block-size: 26px; box-shadow: 0 2px 10px #0006; pointer-events: auto !important; }
+      .zapia-manager-chat-info-copy-button:hover:not(:disabled) { background: #2a2e2e; }
+      .zapia-manager-chat-info-copy-button:focus-visible { outline: 2px solid #32bfa6; outline-offset: 2px; }
+      .zapia-manager-notification-drawer {
+        position: fixed; z-index: 2147483647 !important;
+        inline-size: min(380px, calc(100vw - 32px));
+        border-radius: 10px; border: 1px solid #46464c;
+        background: #1f1f23; color: #e3e2e6;
+        box-shadow: 0 8px 24px rgba(0, 0, 0, 0.45);
+        font: 13px/1.4 Inter, system-ui, sans-serif;
+        overflow: hidden; pointer-events: auto !important;
+      }
+      .zapia-manager-drawer-header {
+        display: flex; align-items: center; justify-content: space-between; gap: 8px;
+        padding: 12px 16px; border-bottom: 1px solid #46464c; background: #1b1b1f;
+      }
+      .zapia-manager-drawer-header h2 { margin: 0; font-size: 15px; font-weight: 600; color: #e3e2e6; }
+      .zapia-manager-drawer-clear {
+        border: 0; min-block-size: 26px; padding: 4px 8px; border-radius: 6px;
+        color: #c6c6cc; font-size: 12px; font-weight: 500;
+      }
+      .zapia-manager-drawer-clear:hover:not(:disabled) { background: #292a2d; color: #e3e2e6; }
+      .zapia-manager-drawer-controls {
+        display: flex; align-items: center; justify-content: space-between; gap: 12px;
+        padding: 10px 16px; border-bottom: 1px solid #46464c; background: #1f1f23;
+      }
+      .zapia-manager-drawer-toggle-label { font-size: 12px; color: #c6c6cc; }
+      .zapia-manager-auto-hide-switch {
+        position: relative; display: inline-flex; align-items: center;
+        inline-size: 36px; block-size: 20px; min-block-size: 20px; padding: 2px;
+        border-radius: 999px; border: 1px solid #46464c; background: #121316;
+      }
+      .zapia-manager-auto-hide-switch.is-checked { background: #24443d; border-color: #34a38d; }
+      .zapia-manager-auto-hide-thumb {
+        display: block; inline-size: 14px; block-size: 14px; border-radius: 999px;
+        background: #c6c6cc; transition: transform 150ms ease;
+      }
+      .zapia-manager-auto-hide-switch.is-checked .zapia-manager-auto-hide-thumb {
+        transform: translateX(16px); background: #e9fffa;
+      }
+      .zapia-manager-drawer-list { max-block-size: 420px; overflow-y: auto; overscroll-behavior: contain; }
+      .zapia-manager-drawer-empty { margin: 0; padding: 20px 16px; font-size: 12px; color: #a4abaa; text-align: center; }
+      .zapia-manager-drawer-item {
+        display: flex; align-items: flex-start; gap: 8px;
+        padding: 12px 16px; border-bottom: 1px solid #46464c; border-left: 3px solid transparent;
+      }
+      .zapia-manager-drawer-item:last-child { border-bottom: 0; }
+      .zapia-manager-drawer-item.is-error { background: rgba(121, 0, 7, 0.28); border-left-color: #ff7a6e; }
+      .zapia-manager-drawer-item.is-error .zapia-manager-notification-icon,
+      .zapia-manager-drawer-severity.is-error { color: #ff7a6e; }
+      .zapia-manager-drawer-item.is-warning { background: rgba(217, 119, 7, 0.16); border-left-color: #ffb77d; }
+      .zapia-manager-drawer-item.is-warning .zapia-manager-notification-icon,
+      .zapia-manager-drawer-severity.is-warning { color: #ffb77d; }
+      .zapia-manager-drawer-item.is-info { background: #1f1f23; }
+      .zapia-manager-drawer-item.is-info .zapia-manager-notification-icon,
+      .zapia-manager-drawer-severity.is-info { color: #c6c6cc; }
+      .zapia-manager-drawer-item-content { flex: 1 1 auto; min-inline-size: 0; }
+      .zapia-manager-drawer-item-message { margin: 0; color: #e3e2e6; font-size: 13px; line-height: 1.45; overflow-wrap: anywhere; }
+      .zapia-manager-drawer-item-meta { display: flex; align-items: center; gap: 8px; margin-top: 4px; font-size: 11px; font-weight: 600; }
+      .zapia-manager-drawer-time { color: #909096; font-weight: 500; }
+      flt-semantics[role="group"], flt-semantics[role="group"] * {
+        -webkit-user-select: text !important; user-select: text !important;
+      }
+      .zapia-manager-chat-id { position: fixed; z-index: 2147483647 !important; display: flex; overflow: hidden; max-inline-size: min(420px, calc(100vw - 32px)); border: 1px solid #31b8a4; border-radius: 999px; background: #1f554e; box-shadow: 0 2px 0 #000; pointer-events: auto !important; }
+      .zapia-manager-chat-id-apply, .zapia-manager-chat-id-dismiss { border: 0; background: transparent; color: #fff; font: 600 14px system-ui, sans-serif; cursor: pointer; }
+      .zapia-manager-chat-id-apply { overflow: hidden; padding: 8px 12px; text-overflow: ellipsis; white-space: nowrap; }
+      .zapia-manager-chat-id-apply:disabled { cursor: wait; opacity: .6; }
+      .zapia-manager-chat-id-dismiss { flex: 0 0 32px; border-inline-start: 1px solid rgba(255,255,255,.28); font-size: 22px; line-height: 1; }
+      .zapia-manager-chat-id-dismiss:hover, .zapia-manager-chat-id-dismiss:focus-visible { background: rgba(0,0,0,.22); }
+      :is(.zapia-manager-sidebar, .zapia-manager-row-menu, .zapia-manager-settings) :is(button, input, textarea, summary):focus-visible { outline: 2px solid var(--zm-focus-ring); outline-offset: 2px; }
+      :is(.zapia-manager-chat-id-apply, .zapia-manager-chat-id-dismiss):focus-visible { outline: 2px solid var(--zm-focus-ring-on-accent); outline-offset: -2px; box-shadow: inset 0 0 0 4px var(--zm-focus-ring-contrast); }
+      .zapia-manager-stale-notice { flex: 0 0 auto; display: flex; align-items: center; gap: 8px; padding: 6px 8px; font-size: 11px; background: #3a2e12; color: #f0d9a0; border-bottom: 1px solid #292b2b; }
+      .zapia-manager-stale-notice span { flex: 1; min-width: 0; }
+      .zapia-manager-copy-context { grid-column: 1 / -1; }
+      .zapia-manager-settings input[type="checkbox"] { inline-size: auto; justify-self: start; }
+      .zapia-manager-context-dialog { inline-size: min(640px, calc(100vw - 32px)); }
+      .zapia-manager-context-label { display: block; margin-bottom: 6px; color: #cbd4dc; font-size: 12px; }
+      .zapia-manager-context-text { box-sizing: border-box; inline-size: 100%; block-size: min(50vh, 320px); border: 1px solid var(--zm-border-control); border-radius: 5px; background: var(--zm-surface-field); color: #f2f3f3; font: 12px/1.4 ui-monospace, monospace; padding: 8px; resize: none; }
+    `;
+
+  const MANAGED_UI_LANG = 'en';
+
+  function resolveUserContentLang(doc = typeof document !== 'undefined' ? document : null) {
+    const raw = doc?.documentElement?.lang ?? doc?.documentElement?.getAttribute?.('lang') ?? '';
+    const trimmed = typeof raw === 'string' ? raw.trim() : '';
+    if (!trimmed) return '';
+    try {
+      Intl.getCanonicalLocales(trimmed);
+      return trimmed;
+    } catch {
+      return '';
+    }
+  }
+
+  function applyUserContentLang(element, doc = typeof document !== 'undefined' ? document : null) {
+    if (!element) return element;
+    const lang = resolveUserContentLang(doc);
+    if (typeof element.setAttribute === 'function') {
+      element.setAttribute('lang', lang);
+    } else {
+      element.lang = lang;
+    }
+    return element;
+  }
 
   const testApi = {
+    createButtonHelpers,
     existingThreadUrl,
+    NOTIFICATION_HISTORY_LIMIT,
+    createPausableTimer,
+    notificationSeverityMeta,
+    formatNotificationTime,
+    createNotificationCenter,
     safeDomId,
     parseRowFocusKey,
     findControlByFocusKey,
@@ -1488,6 +2802,7 @@
     selectedChats,
     assertChatTitle,
     isManagedNode,
+    hasExternalMutation,
     needsRemount,
     shouldShowChatManager,
     requestZapiaCacheRecovery,
@@ -1505,6 +2820,19 @@
     computeControlLocks,
     planRowReconciliation,
     runWithSidebarHomeLock,
+    MANAGED_UI_LANG,
+    resolveUserContentLang,
+    applyUserContentLang,
+    createManagedSurface,
+    protectManagedSurface,
+    announceInLiveRegion,
+    clearLiveRegion,
+    ensureToastRegion,
+    routeToast,
+    createManagedDialog,
+    validatePreferencesForm,
+    installStyles,
+    SIDEBAR_STYLES,
     MENU_RENAME_ACTION,
     MENU_DELETE_ACTION,
   };
@@ -1568,6 +2896,8 @@
     return id;
   }
 
+  let syncLoopTimer = null;
+
   function disposeRuntime() {
     if (lifetime.signal.aborted) return;
     if (chatActionDepth > 0) {
@@ -1577,8 +2907,10 @@
     scanAbortController?.abort();
     copyAbortController?.abort();
     closeRowMenu();
-    panelShell = null;
-    chatRowNodes.clear();
+    syncLoopTimer = null;
+    browserTabTitleTimer = null;
+    browserTabTitleScheduled = false;
+    notificationCenter.dispose();
     for (const id of ownedTimeouts) window.clearTimeout(id);
     for (const id of ownedIntervals) window.clearInterval(id);
     for (const id of ownedFrames) window.cancelAnimationFrame(id);
@@ -1588,6 +2920,7 @@
     ownedIntervals.clear();
     ownedFrames.clear();
     ownedObservers.clear();
+    panelShell = null;
     document.querySelectorAll('[data-zapia-manager-control], [data-zapia-manager-style]')
       .forEach((element) => element.remove());
   }
@@ -1600,7 +2933,7 @@
       sidebarTopOffset,
       activeCatalogueId,
       activeCatalogueUrl,
-      listScroll: document.querySelector('.zapia-manager-chat-list')?.scrollTop ?? 0,
+      listScroll: document.querySelector('.zapia-manager-chat-list')?.scrollTop ?? panelShell?.savedScrollTop ?? 0,
       complete: catalogueComplete,
     };
   }
@@ -1732,29 +3065,41 @@
     return true;
   }
 
-  function semanticSidebarNavigationVisible() {
-    return [...document.querySelectorAll('flt-semantics[role="button"]')].some((node) => {
-      const rect = node.getBoundingClientRect();
-      return rect.left < 300 && isNavigationActionLabel(semanticLabel(node));
+  function semanticSidebarNavigationVisible(buttonNodes = null) {
+    const buttons = buttonNodes ?? [...document.querySelectorAll('flt-semantics[role="button"]')];
+    return buttons.some((node) => {
+      if (!isNavigationActionLabel(semanticLabel(node))) return false;
+      return node.getBoundingClientRect().left < 300;
     });
   }
 
-  function releaseFlutterTapOverlay() {
+  function readFlutterTapOverlayPlan(buttonNodes = null) {
     const overlay = document.querySelector('flt-semantics-host > flt-semantics > flt-semantics[flt-tappable]');
-    if (!overlay) return;
+    if (!overlay) return null;
 
-    if (shouldReleaseFlutterTapOverlay({
+    const shouldRelease = shouldReleaseFlutterTapOverlay({
       rect: overlay.getBoundingClientRect(),
       viewportWidth: innerWidth,
       viewportHeight: innerHeight,
       role: overlay.getAttribute('role'),
       label: overlay.getAttribute('aria-label'),
-      hasSidebarNavigation: semanticSidebarNavigationVisible(),
-    })) {
+      hasSidebarNavigation: semanticSidebarNavigationVisible(buttonNodes),
+    });
+
+    return { overlay, shouldRelease };
+  }
+
+  function applyFlutterTapOverlayPlan(plan) {
+    if (!plan) return;
+    const { overlay, shouldRelease } = plan;
+
+    if (shouldRelease) {
       if (!('zapiaManagerOriginalPointerEvents' in overlay.dataset)) {
         overlay.dataset.zapiaManagerOriginalPointerEvents = overlay.style.pointerEvents;
       }
-      overlay.style.pointerEvents = 'none';
+      if (overlay.style.pointerEvents !== 'none') {
+        overlay.style.pointerEvents = 'none';
+      }
       return;
     }
 
@@ -1762,6 +3107,10 @@
       overlay.style.pointerEvents = overlay.dataset.zapiaManagerOriginalPointerEvents;
       delete overlay.dataset.zapiaManagerOriginalPointerEvents;
     }
+  }
+
+  function releaseFlutterTapOverlay(buttonNodes = null) {
+    applyFlutterTapOverlayPlan(readFlutterTapOverlayPlan(buttonNodes));
   }
 
   function chatIdentity(row) {
@@ -1783,8 +3132,9 @@
       || `text:${cleanChatTitle(rawText)}`;
   }
 
-  function fallbackSidebarViewport() {
-    const divider = [...document.querySelectorAll('flt-semantics')].find((node) => {
+  function fallbackSidebarViewport(allSemantics = null) {
+    const nodes = allSemantics ?? [...document.querySelectorAll('flt-semantics')];
+    const divider = nodes.find((node) => {
       if (
         node.children.length !== 0
         || normalizeSpace(node.textContent) !== ''
@@ -1824,12 +3174,12 @@
     } : null;
   }
 
-  function getChatViewport() {
-    const nav = document.querySelector(
-      'flt-semantics[aria-label="Menu de navegação"]',
-    );
+  function getChatViewport(allSemantics = null) {
+    const nav = allSemantics
+      ? allSemantics.find((node) => node.getAttribute('aria-label') === 'Menu de navegação')
+      : document.querySelector('flt-semantics[aria-label="Menu de navegação"]');
 
-    if (!nav) return fallbackSidebarViewport();
+    if (!nav) return fallbackSidebarViewport(allSemantics);
 
     const navRect = nav.getBoundingClientRect();
 
@@ -1837,41 +3187,29 @@
       ...nav.querySelectorAll('flt-semantics[role="button"]'),
     ];
 
-    const primaryBottom = buttons.reduce((bottom, button) => {
+    let primaryBottom = HEADER_CLIP_TOP;
+    let detectedProfileTop = window.innerHeight;
+
+    for (const button of buttons) {
       const label = normalizeSpace(
         button.textContent
         || button.getAttribute('aria-label')
         || '',
       );
 
-      if (isPrimaryNavigationLabel(label)) {
-        return Math.max(
-          bottom,
-          button.getBoundingClientRect().bottom,
-        );
-      }
+      const isPrimary = isPrimaryNavigationLabel(label);
+      const isProfile = EMAIL_PATTERN.test(label);
+      if (!isPrimary && !isProfile) continue;
 
-      return bottom;
-    }, HEADER_CLIP_TOP);
-
-    const detectedProfileTop = buttons.reduce((top, button) => {
       const rect = button.getBoundingClientRect();
-
-      const label = normalizeSpace(
-        button.textContent
-        || button.getAttribute('aria-label')
-        || '',
-      );
-
-      if (
-        rect.left > navRect.left + 5
-        && EMAIL_PATTERN.test(label)
-      ) {
-        return Math.min(top, rect.top - PROFILE_BAR_PADDING);
+      if (isPrimary) {
+        primaryBottom = Math.max(primaryBottom, rect.bottom);
       }
+      if (isProfile && rect.left > navRect.left + 5) {
+        detectedProfileTop = Math.min(detectedProfileTop, rect.top - PROFILE_BAR_PADDING);
+      }
+    }
 
-      return top;
-    }, window.innerHeight);
     const profileTop = safeProfileTop(detectedProfileTop, window.innerHeight);
 
     return {
@@ -1927,8 +3265,8 @@
       ),
     ].some((element) => {
       if (
-        !isVisible(element)
-        || !isHoverActionLabel(semanticLabel(element))
+        !isHoverActionLabel(semanticLabel(element))
+        || !isVisible(element)
       ) {
         return false;
       }
@@ -1940,21 +3278,31 @@
     });
   }
 
-  function discoverChatRows(viewport = getChatViewport(), clip = true) {
-    const candidates = [
-      ...document.querySelectorAll(
-        CHAT_ROW_SELECTORS.join(','),
-      ),
-    ]
-      .filter((row) =>
-        isVisible(row)
-        && !row.closest('[data-zapia-manager-control]'),
-      )
-      .filter((row) => normalizeSpace(row.textContent).length > 0)
-      .filter((row) => isFlutterChatRow(row, viewport, clip));
+  function discoverChatRows(viewport = getChatViewport(), clip = true, rowRects = null) {
+    if (!viewport?.nav) return [];
+
+    const cachedRects = rowRects ?? new Map();
+    const candidates = [];
+
+    for (const row of viewport.nav.querySelectorAll('flt-semantics[role="button"]')) {
+      if (row.closest('[data-zapia-manager-control]')) continue;
+      const rawText = normalizeSpace(row.textContent);
+      if (rawText.length === 0) continue;
+
+      const label = rawText || normalizeSpace(row.getAttribute('aria-label') || '');
+      if (isNavigationActionLabel(label) || isHoverActionLabel(label)) continue;
+      if (!isVisible(row)) continue;
+
+      const rowRect = row.getBoundingClientRect();
+      if (rowRect.height < 20 || rowRect.height > 100) continue;
+      if (clip && (rowRect.top < viewport.top || rowRect.bottom > viewport.bottom)) continue;
+
+      cachedRects.set(row, rowRect);
+      candidates.push(row);
+    }
 
     return selectRootChatRows(candidates).sort(
-      (first, second) => first.getBoundingClientRect().top - second.getBoundingClientRect().top,
+      (first, second) => cachedRects.get(first).top - cachedRects.get(second).top,
     );
   }
 
@@ -1993,34 +3341,36 @@
     );
   }
 
+  const BROWSER_TAB_TITLE_THROTTLE_MS = 250;
   let browserTabTitleObserver = null;
   let browserTabTitleScheduled = false;
+  let browserTabTitleTimer = null;
+  let lastBrowserTabTitleSyncAt = 0;
 
-  function currentChatHeaderTitle() {
+  function currentChatHeaderTitle(buttonNodes = null) {
     const heading = [...document.querySelectorAll('h1, h2, h3')].find((element) =>
       isVisible(element) && isChatHeaderGeometry(element.getBoundingClientRect()),
     );
     if (heading) return cleanChatTitle(normalizeSpace(heading.textContent));
 
-    const header = semanticButtons().find((element) => {
-      const rect = element.getBoundingClientRect();
-      return isChatHeaderGeometry(rect)
-        && /informações do chat/iu.test(element.getAttribute('aria-description') ?? '');
-    });
+    const buttons = buttonNodes ?? [...document.querySelectorAll('flt-semantics[role="button"]')];
+    const header = buttons.find((element) =>
+      /informações do chat/iu.test(element.getAttribute('aria-description') ?? '')
+      && !element.closest('[data-zapia-manager-control]')
+      && isVisible(element)
+      && isChatHeaderGeometry(element.getBoundingClientRect()),
+    );
     return header ? cleanChatTitle(normalizeSpace(header.textContent)) : '';
   }
 
-  function getActiveChatTitleForBrowserTab() {
-    const headerTitle = currentChatHeaderTitle();
+  function getActiveChatTitleForBrowserTab(headerTitleOverride = null, buttonNodes = null) {
+    const headerTitle = headerTitleOverride ?? currentChatHeaderTitle(buttonNodes);
     if (headerTitle) return headerTitle.slice(0, 120);
 
     const prefix = 'Informações do chat';
+    const buttons = buttonNodes ?? [...document.querySelectorAll('flt-semantics[role="button"]')];
 
-    const candidates = [
-      ...document.querySelectorAll(
-        'flt-semantics[role="button"]',
-      ),
-    ]
+    const candidates = buttons
       .map((node) =>
         normalizeSpace(
           node.textContent
@@ -2043,41 +3393,62 @@
     ).trim().slice(0, 120);
   }
 
-  function syncBrowserTabTitle() {
-    const nextTitle = browserTabTitle(getActiveChatTitleForBrowserTab());
+  function cancelBrowserTabTitleTimer() {
+    if (browserTabTitleTimer !== null) {
+      window.clearTimeout(browserTabTitleTimer);
+      ownedTimeouts.delete(browserTabTitleTimer);
+      browserTabTitleTimer = null;
+    }
+    browserTabTitleScheduled = false;
+  }
+
+  function applyBrowserTabTitle(activeTitle) {
+    cancelBrowserTabTitleTimer();
+    lastBrowserTabTitleSyncAt = Date.now();
+    const nextTitle = browserTabTitle(activeTitle);
 
     if (document.title !== nextTitle) {
       document.title = nextTitle;
     }
   }
 
+  function syncBrowserTabTitle(activeTitleOverride = null) {
+    const activeTitle = activeTitleOverride ?? getActiveChatTitleForBrowserTab();
+    applyBrowserTabTitle(activeTitle);
+  }
+
   function scheduleBrowserTabTitleSync() {
-    if (browserTabTitleScheduled) return;
+    if (browserTabTitleScheduled || lifetime.signal.aborted || document.hidden) return;
 
     browserTabTitleScheduled = true;
+    const elapsed = Date.now() - lastBrowserTabTitleSyncAt;
+    const delay = Math.max(0, BROWSER_TAB_TITLE_THROTTLE_MS - elapsed);
 
-    frame(() => {
+    browserTabTitleTimer = later(() => {
+      browserTabTitleTimer = null;
       browserTabTitleScheduled = false;
-      syncBrowserTabTitle();
-    });
+      if (!document.hidden) syncBrowserTabTitle();
+    }, delay);
   }
 
   function installBrowserTabTitleSync() {
     if (browserTabTitleObserver) return;
 
     const start = () => {
-      if (!document.documentElement) {
+      const target = document.querySelector('flt-semantics-host') || document.body;
+      if (!target) {
         later(start, 50);
         return;
       }
 
-      browserTabTitleObserver = new MutationObserver(
-        scheduleBrowserTabTitleSync,
-      );
+      browserTabTitleObserver = new MutationObserver((records) => {
+        if (document.hidden || !hasExternalMutation(records)) return;
+        scheduleBrowserTabTitleSync();
+      });
       ownedObservers.add(browserTabTitleObserver);
 
       browserTabTitleObserver.observe(
-        document.documentElement,
+        target,
         {
           childList: true,
           subtree: true,
@@ -2086,18 +3457,11 @@
           attributeFilter: [
             'aria-label',
             'role',
-            'class',
-            'style',
           ],
         },
       );
 
       scheduleBrowserTabTitleSync();
-
-      every(
-        syncBrowserTabTitle,
-        500,
-      );
     };
 
     start();
@@ -2192,16 +3556,19 @@
     ].filter(isVisible);
   }
 
-  function visibleSemanticMenuAction(pattern) {
-    return semanticButtons().filter((element) => {
+  function visibleSemanticMenuAction(pattern, buttonNodes = null) {
+    const buttons = buttonNodes ?? [...document.querySelectorAll('flt-semantics[role="button"]')];
+    return buttons.filter((element) => {
       const group = element.parentElement;
 
       return group?.getAttribute('role') === 'group'
-        && pattern.test(semanticLabel(element));
+        && pattern.test(semanticLabel(element))
+        && !element.closest('[data-zapia-manager-control]')
+        && isVisible(element);
     }).at(-1) ?? null;
   }
 
-  function visibleMenuAction(pattern) {
+  function visibleMenuAction(pattern, buttonNodes = null) {
     for (const menu of visibleMenus()) {
       const action = [
         ...menu.querySelectorAll(
@@ -2219,7 +3586,7 @@
       if (action) return action;
     }
 
-    return visibleSemanticMenuAction(pattern);
+    return visibleSemanticMenuAction(pattern, buttonNodes);
   }
 
   function nativeRenameInput() {
@@ -2355,17 +3722,36 @@
       );
   }
 
+  const notificationCenter = createNotificationCenter({
+    doc: document,
+    win: window,
+    createButton: (label, title, handler) => (
+      String(label ?? '').trim()
+        ? textButton(label, title, handler)
+        : iconButton('', title, handler)
+    ),
+    onStateChange: () => {
+      if (document.querySelector('[data-zapia-manager-panel]')) {
+        renderManagerPanel();
+      }
+    },
+    protectSurface: (element) => protectManagedSurface(element),
+    setTimeoutFn: (callback, delay) => later(callback, delay),
+    clearTimeoutFn: (id) => {
+      ownedTimeouts.delete(id);
+      window.clearTimeout(id);
+    },
+    isDisposed: () => lifetime.signal.aborted,
+  });
+
   function toast(message, kind = 'info') {
     if (lifetime.signal.aborted) return;
-    const notice = document.createElement('output');
-
-    notice.className = `zapia-manager-toast zapia-manager-toast-${kind}`;
-    notice.dataset.zapiaManagerControl = 'true';
-    notice.textContent = message;
-
-    document.body.append(notice);
-
-    later(() => notice.remove(), 4500);
+    const openDialogs = [...document.querySelectorAll('dialog[open].zapia-manager-settings')];
+    const openDialog = openDialogs[openDialogs.length - 1] ?? null;
+    if (openDialog && announceInLiveRegion(openDialog, message, kind)) {
+      return;
+    }
+    notificationCenter.notify(message, kind);
   }
 
   function chatInfoSemanticTitleNode() {
@@ -2410,16 +3796,14 @@
   }
 
   function showChatInfoTitleCopied(node) {
-    const rect = node.getBoundingClientRect();
-    const notice = document.createElement('output');
-    notice.className = 'zapia-manager-chat-info-copy-feedback';
-    notice.dataset.zapiaManagerControl = 'true';
-    notice.setAttribute('role', 'status');
-    notice.textContent = '✓ Copied';
-    notice.style.left = `${rect.left + rect.width / 2}px`;
-    notice.style.top = `${rect.bottom + 8}px`;
-    document.body.append(notice);
-    later(() => notice.remove(), 1800);
+    if (lifetime.signal.aborted) return;
+    const anchorRect = node?.getBoundingClientRect?.() ?? null;
+    notificationCenter.notify('Copied chat title.', 'info', {
+      variant: 'copy-feedback',
+      displayText: '✓ Copied',
+      anchorRect,
+      durationMs: COPY_FEEDBACK_DURATION_MS,
+    });
   }
 
   function isChatInfoTitleEvent(event) {
@@ -2460,7 +3844,7 @@
     }
     const title = semanticLabel(node);
     if (!chatInfoTitleCopyButton || !chatInfoTitleCopyButton.isConnected) {
-      chatInfoTitleCopyButton = button(
+      chatInfoTitleCopyButton = textButton(
         'Copy title',
         `Copy chat title: ${title}`,
         () => triggerChatInfoTitleCopy(),
@@ -2481,7 +3865,7 @@
       const label = `Copy chat title: ${title}`;
       if (chatInfoTitleCopyButton.title !== label) {
         chatInfoTitleCopyButton.title = label;
-        chatInfoTitleCopyButton.setAttribute('aria-label', label);
+        chatInfoTitleCopyButton.setAttribute('aria-description', label);
       }
     }
 
@@ -2515,7 +3899,8 @@
     window.addEventListener('popstate', syncChatInfoTitleCopyButton, { signal: lifetime.signal });
 
     if (document.body && typeof MutationObserver !== 'undefined') {
-      const observer = new MutationObserver(() => {
+      const observer = new MutationObserver((records) => {
+        if (document.hidden || !isChatInfoPath(location.pathname) || !hasExternalMutation(records)) return;
         syncChatInfoTitleCopyButton();
       });
       observer.observe(document.body, { childList: true, subtree: true });
@@ -2523,7 +3908,6 @@
     }
 
     syncChatInfoTitleCopyButton();
-    every(syncChatInfoTitleCopyButton, 500);
   }
 
   async function dismissNativeMenu() {
@@ -2678,28 +4062,64 @@
     chatIdButton = null;
   }
 
-  function syncChatIdButton() {
-    if (lifetime.signal.aborted) return;
-    const navRight = getChatViewport()?.nav?.getBoundingClientRect().right ?? 280;
-    const nodes = [...document.querySelectorAll('flt-semantics')];
+  function readChatIdButtonPlan({
+    viewport = getChatViewport(),
+    allSemantics = null,
+    title = undefined,
+    radarOpen = isRadarOverlayOpen(),
+    hasRenameMenu = undefined,
+    buttonNodes = null,
+  } = {}) {
+    if (lifetime.signal.aborted) return null;
+    const navRight = viewport?.navRect?.right ?? 280;
+    const nodes = allSemantics ?? [...document.querySelectorAll('flt-semantics')];
     const composerTops = nodes
       .filter((node) => semanticLabel(node).startsWith('Adicionar anexo'))
       .map((node) => node.getBoundingClientRect().top);
-    const title = currentChatHeaderTitle();
-    if (!composerTops.length || !title || isRadarOverlayOpen() || visibleMenuAction(MENU_RENAME_ACTION)) {
-      removeChatIdButton();
-      return;
+    const activeTitle = title !== undefined ? title : currentChatHeaderTitle(buttonNodes);
+    const renameMenuOpen = hasRenameMenu !== undefined
+      ? hasRenameMenu
+      : Boolean(visibleMenuAction(MENU_RENAME_ACTION, buttonNodes));
+    if (!composerTops.length || !activeTitle || radarOpen || renameMenuOpen) {
+      return { remove: true };
     }
     const composerTop = Math.min(...composerTops);
     const messages = nodes
+      .filter((node) => (node.getAttribute('aria-label') || node.textContent || '').trim().startsWith('Mensagem de Zapia'))
       .map((node) => ({ node, rect: node.getBoundingClientRect() }))
-      .filter(({ node, rect }) => (node.getAttribute('aria-label') || node.textContent || '').trim().startsWith('Mensagem de Zapia')
-        && rect.left >= navRight && rect.bottom > CHAT_HEADER_BOTTOM && rect.top < composerTop)
+      .filter(({ rect }) => rect.left >= navRight && rect.bottom > CHAT_HEADER_BOTTOM && rect.top < composerTop)
       .sort((a, b) => a.rect.top - b.rect.top);
     const labels = messages.map(({ node }) => node.getAttribute('aria-label') || node.textContent || '');
     const id = latestChatIdMention(labels);
     const route = new URL(location.href).searchParams.get('pulsusNumber');
-    requestTitleSuggestion(route, labels.map((label) => `${label.length}:${label.slice(-60)}`).join('|'));
+    const signature = labels.map((label) => `${label.length}:${label.slice(-60)}`).join('|');
+    const right = messages.length ? Math.max(...messages.map(({ rect }) => rect.right)) : window.innerWidth - 24;
+    return {
+      remove: false,
+      title: activeTitle,
+      id,
+      route,
+      signature,
+      composerTop,
+      right,
+    };
+  }
+
+  function applyChatIdButtonPlan(plan) {
+    if (!plan || lifetime.signal.aborted) return;
+    if (plan.remove) {
+      removeChatIdButton();
+      return;
+    }
+    const {
+      title,
+      id,
+      route,
+      signature,
+      composerTop,
+      right,
+    } = plan;
+    requestTitleSuggestion(route, signature);
     const suggested = titleSuggestion?.route === route && titleSuggestion.title
       && !sameChatTitle(title, titleSuggestion.title) ? titleSuggestion.title : null;
     // A suggested title (applied or not) already settles the chat's id; falling back to the
@@ -2719,10 +4139,10 @@
       return;
     }
     if (!chatIdButton) {
-      chatIdButton = document.createElement('div');
-      chatIdButton.className = 'zapia-manager-chat-id';
-      chatIdButton.dataset.zapiaManagerControl = 'true';
-      protectManagedSurface(chatIdButton);
+      chatIdButton = createManagedSurface('div', {
+        className: 'zapia-manager-chat-id',
+        protect: true,
+      });
 
       const apply = document.createElement('button');
       apply.type = 'button';
@@ -2769,14 +4189,28 @@
     const label = action.kind === 'title' ? `Rename chat to "${shown}"` : `Rename chat to [${action.value}]`;
     const apply = chatIdButton.querySelector('.zapia-manager-chat-id-apply');
     if (apply.textContent !== label) {
-      apply.textContent = label;
+      if (action.kind === 'title') {
+        const suggestedTitle = document.createElement('span');
+        applyUserContentLang(suggestedTitle);
+        suggestedTitle.textContent = shown;
+        apply.replaceChildren(
+          document.createTextNode('Rename chat to "'),
+          suggestedTitle,
+          document.createTextNode('"'),
+        );
+      } else {
+        apply.textContent = label;
+      }
       apply.title = action.kind === 'title'
         ? `Use the title the assistant suggested: ${action.value}`
         : `Set the id of this chat to [${action.value}], keeping its emoji prefix`;
     }
-    const right = messages.length ? Math.max(...messages.map(({ rect }) => rect.right)) : window.innerWidth - 24;
     chatIdButton.style.right = `${Math.max(8, window.innerWidth - Math.min(right, window.innerWidth - 8))}px`;
     chatIdButton.style.bottom = `${Math.max(8, window.innerHeight - composerTop + 10)}px`;
+  }
+
+  function syncChatIdButton() {
+    applyChatIdButtonPlan(readChatIdButtonPlan());
   }
 
   async function deleteChat(row, expectedOverride = '') {
@@ -2825,27 +4259,10 @@
     }
   }
 
-  function button(label, title, handler, options = {}) {
-    const element = configureButtonElement(
-      document.createElement('button'),
-      label,
-      title,
-      options,
-    );
-
-    element.addEventListener('click', async (event) => {
-      event.preventDefault();
-      event.stopPropagation();
-
-      try {
-        await handler();
-      } catch (error) {
-        toast(error.message, 'error');
-      }
-    });
-
-    return element;
-  }
+  const { textButton, iconButton } = createButtonHelpers(
+    document,
+    (error) => toast(error?.message || String(error), 'error'),
+  );
 
   function isEditableTarget(target) {
     const candidates = [];
@@ -2892,13 +4309,13 @@
 
   let radarOverlayDetected = false;
   let radarInteractionActive = false;
-  let radarProtectionInterval = null;
+  let radarProtectionInstalled = false;
 
-  function detectRadarOverlay() {
+  function detectRadarOverlay(buttonNodes = null) {
     let hasCloseButton = false;
     let hasRadarPrompt = false;
 
-    const buttons = document.querySelectorAll(
+    const buttons = buttonNodes ?? document.querySelectorAll(
       'flt-semantics[role="button"]',
     );
 
@@ -2962,8 +4379,8 @@
     return null;
   }
 
-  function refreshRadarOverlayState() {
-    const detected = detectRadarOverlay();
+  function refreshRadarOverlayState(buttonNodes = null) {
+    const detected = detectRadarOverlay(buttonNodes);
 
     if (detected) {
       radarOverlayDetected = true;
@@ -3070,7 +4487,8 @@
   }
 
   function installRadarProtection() {
-    if (radarProtectionInterval) return;
+    if (radarProtectionInstalled) return;
+    radarProtectionInstalled = true;
 
     const handlePointerDown = (event) => {
       const kind = radarTargetKind(event.target);
@@ -3122,11 +4540,6 @@
     );
 
     refreshRadarOverlayState();
-
-    radarProtectionInterval = every(
-      refreshRadarOverlayState,
-      500,
-    );
   }
 
   async function runCurrentChatShortcut(action) {
@@ -3152,53 +4565,84 @@
   }
 
   function configurePreferences() {
-    const dialog = document.createElement('dialog');
-
-    dialog.className = 'zapia-manager-settings';
-    dialog.dataset.zapiaManagerControl = 'true';
-    protectManagedSurface(dialog);
-
-    const title = document.createElement('h2');
-    title.textContent = 'Configure emojis and shortcuts';
+    const managed = createManagedDialog({
+      title: 'Configure emojis and shortcuts',
+    });
+    const { dialog, heading, feedback, idPrefix } = managed;
 
     const fields = document.createElement('div');
     fields.className = 'zapia-manager-settings-fields';
 
-    const feedback = document.createElement('output');
-    feedback.className = 'zapia-manager-settings-feedback';
+    const fieldRefs = {};
 
-    const field = (label, value, readonly = false) => {
-      const wrapper = document.createElement('label');
-      wrapper.textContent = label;
+    const clearFieldError = (key) => {
+      const ref = fieldRefs[key];
+      if (!ref) return;
+      ref.input.removeAttribute('aria-invalid');
+      ref.input.removeAttribute('aria-describedby');
+      ref.errorEl.textContent = '';
+      const hasAnyError = Object.values(fieldRefs).some(
+        (entry) => entry.input.getAttribute('aria-invalid') === 'true',
+      );
+      if (!hasAnyError) {
+        managed.clearFeedback();
+      }
+    };
+
+    const setFieldError = (key, message) => {
+      const ref = fieldRefs[key];
+      if (!ref) return;
+      ref.input.setAttribute('aria-invalid', 'true');
+      ref.input.setAttribute('aria-describedby', ref.errorId);
+      ref.errorEl.textContent = message;
+    };
+
+    const field = (key, label, value, readonly = false) => {
+      const wrapper = document.createElement('div');
+      wrapper.className = 'zapia-manager-settings-field';
+      const inputId = `${idPrefix}-${key}`;
+      const errorId = `${inputId}-error`;
+
+      const labelEl = document.createElement('label');
+      labelEl.htmlFor = inputId;
+      labelEl.textContent = label;
 
       const input = document.createElement('input');
+      input.id = inputId;
       input.value = value;
       input.readOnly = readonly;
 
-      wrapper.append(input);
+      const errorEl = document.createElement('span');
+      errorEl.id = errorId;
+      errorEl.className = 'zapia-manager-field-error';
+
+      wrapper.append(labelEl, input, errorEl);
       fields.append(wrapper);
 
+      fieldRefs[key] = { input, errorEl, errorId };
       return input;
     };
 
     const emojiOne = field(
+      'emojiOne',
       'First prefix emoji',
       preferences.prefixes[0],
     );
+    emojiOne.addEventListener('input', () => clearFieldError('emojiOne'));
 
     const emojiTwo = field(
+      'emojiTwo',
       'Second prefix emoji',
       preferences.prefixes[1],
     );
+    emojiTwo.addEventListener('input', () => clearFieldError('emojiTwo'));
 
     const shortcuts = {};
+    const shortcutActions = ['prefix-check', 'prefix-yellow', 'delete'];
 
-    for (const action of [
-      'prefix-check',
-      'prefix-yellow',
-      'delete',
-    ]) {
+    for (const action of shortcutActions) {
       const input = field(
+        action,
         `Shortcut: ${
           action === 'delete'
             ? 'delete'
@@ -3214,7 +4658,6 @@
 
       input.addEventListener('keydown', (event) => {
         if (shouldPassThroughShortcutKey(event)) return;
-
         event.preventDefault();
         event.stopPropagation();
 
@@ -3222,19 +4665,23 @@
         const error = shortcutValidationError(shortcut);
 
         if (error) {
-          feedback.textContent = error;
+          setFieldError(action, error);
+          managed.announce(error, 'error');
           return;
         }
 
         shortcuts[action] = shortcut;
         input.value = shortcutLabel(shortcut);
-        feedback.textContent = '';
+        clearFieldError(action);
       });
     }
 
+    const includeActivityId = `${idPrefix}-include-activity`;
     const includeActivityLabel = document.createElement('label');
+    includeActivityLabel.htmlFor = includeActivityId;
     includeActivityLabel.textContent = 'Copy context: include agent activity (tool calls, cards, drafts)';
     const includeActivity = document.createElement('input');
+    includeActivity.id = includeActivityId;
     includeActivity.type = 'checkbox';
     includeActivity.checked = preferences.copy.includeActivity;
     includeActivityLabel.append(includeActivity);
@@ -3243,13 +4690,13 @@
     const actions = document.createElement('div');
     actions.className = 'zapia-manager-settings-actions';
 
-    const cancel = button(
+    const cancel = textButton(
       'Cancel',
       'Close without saving',
-      () => dialog.close(),
+      () => managed.close(),
     );
 
-    const save = button(
+    const save = textButton(
       'Save',
       'Save emojis and shortcuts',
       () => {
@@ -3258,36 +4705,45 @@
           emojiTwo.value.trim(),
         ];
 
-        const labels = Object.values(shortcuts).map(shortcutLabel);
+        for (const key of Object.keys(fieldRefs)) {
+          clearFieldError(key);
+        }
+        managed.clearFeedback();
 
-        if (
-          prefixes.some((emoji) => !emoji || emoji.length > 16)
-          || new Set(prefixes).size !== 2
-        ) {
-          throw new Error('Use two different emojis.');
+        const validation = validatePreferencesForm({ prefixes, shortcuts });
+        if (!validation.valid) {
+          let firstInvalidInput = null;
+          for (const key of ['emojiOne', 'emojiTwo', ...shortcutActions]) {
+            const error = validation.fieldErrors[key];
+            if (!error) continue;
+            setFieldError(key, error);
+            if (!firstInvalidInput) {
+              firstInvalidInput = fieldRefs[key].input;
+            }
+          }
+          managed.announce(validation.summary, 'error');
+          firstInvalidInput?.focus();
+          return;
         }
 
-        if (
-          Object.values(shortcuts).some(shortcutValidationError)
-          || new Set(labels).size !== labels.length
-        ) {
-          throw new Error(
-            'Use valid shortcuts that differ from one another.',
-          );
-        }
+        const wasSettingsTrigger = managed.getTrigger()?.classList?.contains('zapia-manager-settings-trigger');
 
         savePreferences(
           { ...preferences, prefixes, shortcuts, copy: { includeActivity: includeActivity.checked } },
           window.localStorage,
         );
 
-        dialog.close();
+        managed.close();
         mountControls();
+        if (wasSettingsTrigger && !managed.getTrigger()?.isConnected) {
+          document.querySelector('.zapia-manager-settings-trigger')?.focus();
+        }
       },
     );
 
+    let hiddenSection = null;
     if (preferences.hiddenChats?.length) {
-      const hiddenSection = document.createElement('div');
+      hiddenSection = document.createElement('div');
       hiddenSection.className = 'zapia-manager-settings-hidden-section';
       const hiddenTitle = document.createElement('h3');
       hiddenTitle.textContent = 'Hidden chats';
@@ -3297,30 +4753,27 @@
         const row = document.createElement('div');
         row.className = 'zapia-manager-settings-hidden-row';
         const label = document.createElement('span');
+        applyUserContentLang(label);
         label.textContent = hidden.title || hidden.id;
-        const restore = button('Restore', 'Make this chat visible in catalogue', () => {
+        const restore = textButton('Restore', 'Make this chat visible in catalogue', () => {
           unhideChat(hidden.id);
-          dialog.close();
+          managed.close();
           configurePreferences();
         });
         row.append(label, restore);
         hiddenList.append(row);
       }
       hiddenSection.append(hiddenTitle, hiddenList);
-      dialog.append(hiddenSection);
     }
 
     actions.append(cancel, save);
-    dialog.append(title, fields, feedback, actions);
+    if (hiddenSection) {
+      dialog.append(heading, fields, hiddenSection, feedback, actions);
+    } else {
+      dialog.append(heading, fields, feedback, actions);
+    }
 
-    dialog.addEventListener(
-      'close',
-      () => dialog.remove(),
-      { once: true },
-    );
-
-    document.body.append(dialog);
-    dialog.showModal();
+    managed.open();
   }
 
   // Accessibility semantics (which this script needs) put full-width transparent
@@ -3430,8 +4883,12 @@
 
   const SIDEBAR_SCROLL_STEP = 160;
   const activeFilters = new Set(restoredState?.filters ?? []);
+  let filtersVersion = 0;
   let knownChats = restoredState?.chats ?? [];
   let chatListVersion = 0;
+  let normalizedTitleCache = new Map();
+  let normalizedTitleCacheVersion = -1;
+  let filteredChatsCache = { key: null, chats: [] };
   let chatScanRunning = false;
   let scanFoundCount = 0;
   let scanAbortController = null;
@@ -3439,8 +4896,6 @@
   let copyState = null;
   let activeRowAction = null;
   let isSearchComposing = false;
-  let panelShell = null;
-  const chatRowNodes = new Map();
   let catalogueComplete = Boolean(restoredState?.complete
     && knownChats.every((chat) => typeof chat.pinned === 'boolean'));
   let chatScanStarted = catalogueComplete;
@@ -3463,9 +4918,40 @@
   let activeCatalogueUrl = restoredState?.activeCatalogueUrl ?? location.href;
   for (const id of restoredState?.selection ?? []) selectedChatIds.add(id);
 
+  function rebuildNormalizedTitleCache(chats) {
+    const nextCache = new Map();
+    for (const chat of chats) {
+      const prev = normalizedTitleCache.get(chat.id);
+      if (prev && prev.title === chat.title) {
+        nextCache.set(chat.id, prev);
+      } else {
+        nextCache.set(chat.id, { title: chat.title, normalized: normalizeSearchText(chat.title) });
+      }
+    }
+    normalizedTitleCache = nextCache;
+    normalizedTitleCacheVersion = chatListVersion;
+  }
+
+  function normalizedSearchKeyForChat(chat) {
+    if (normalizedTitleCacheVersion !== chatListVersion) {
+      rebuildNormalizedTitleCache(knownChats);
+    }
+    let entry = normalizedTitleCache.get(chat.id);
+    if (!entry || entry.title !== chat.title) {
+      entry = { title: chat.title, normalized: normalizeSearchText(chat.title) };
+      normalizedTitleCache.set(chat.id, entry);
+    }
+    return entry.normalized;
+  }
+
+  if (knownChats.length) {
+    rebuildNormalizedTitleCache(knownChats);
+  }
+
   function setKnownChats(next) {
     knownChats = next;
     chatListVersion += 1;
+    rebuildNormalizedTitleCache(knownChats);
   }
 
   function pruneSelection() {
@@ -3476,17 +4962,26 @@
     }
   }
 
+  function filteredChatsCacheKey() {
+    return `${chatListVersion}|${preferencesVersion}|${filtersVersion}|${catalogueSearchQuery}|${unreadVersion}|${pendingVersion}|${threadsVersion}`;
+  }
+
   function filteredChats() {
+    const key = filteredChatsCacheKey();
+    if (filteredChatsCache.key === key) return filteredChatsCache.chats;
     const visibleKnownChats = excludeHiddenChats(knownChats, preferences.hiddenChats)
       .map((chat) => ({
         ...chat,
         unread: chat.threadId ? (unreadByThreadId.get(chat.threadId) ?? 0) : unreadCountForTitle(chat.title),
         pending: chat.threadId ? pendingThreadIds.has(chat.threadId) : isReplyPendingForTitle(chat.title),
       }));
-    return filterChatsByQuery(
+    const chats = filterChatsByQuery(
       catalogueView(visibleKnownChats, activeFilters, preferences.prefixes, preferences.view),
       catalogueSearchQuery,
+      normalizedSearchKeyForChat,
     );
+    filteredChatsCache = { key, chats };
+    return chats;
   }
 
   function nextFrame() {
@@ -3538,10 +5033,18 @@
     }
   }
 
-  function nativeChatRecord(row) {
+  function nativeChatRecord(row, rowRects = null, groupOrigins = null) {
     const group = row.parentElement;
     const bounds = nativeSections.get(group);
-    const position = row.getBoundingClientRect().top - group.getBoundingClientRect().top + group.scrollTop;
+    const rowTop = rowRects?.get(row)?.top ?? row.getBoundingClientRect().top;
+    let groupOrigin;
+    if (groupOrigins?.has(group)) {
+      groupOrigin = groupOrigins.get(group);
+    } else {
+      groupOrigin = group.getBoundingClientRect().top - group.scrollTop;
+      groupOrigins?.set(group, groupOrigin);
+    }
+    const position = rowTop - groupOrigin;
     return {
       id: chatIdentity(row), title: chatTitle(row),
       pinned: pinnedBetweenSections(position, bounds?.start, bounds?.end),
@@ -3551,7 +5054,11 @@
   function collectSidebarChats() {
     const viewport = getChatViewport();
     captureNativeSections(viewport);
-    return discoverChatRows(viewport, false).map(nativeChatRecord);
+    const rowRects = new Map();
+    const groupOrigins = new Map();
+    return discoverChatRows(viewport, false, rowRects).map(
+      (row) => nativeChatRecord(row, rowRects, groupOrigins),
+    );
   }
 
   function sidebarSignature() {
@@ -3845,7 +5352,7 @@
       await runChatAction(async () => {
         for (const [index, id] of ids.entries()) {
           batchProgress = `${verb} ${index + 1}/${ids.length}`;
-          renderManagerPanel();
+          updateBatchProgress();
           try {
             await worker(id);
             selectedChatIds.delete(id);
@@ -3887,12 +5394,13 @@
     await runBatchAction('Deleting', 'Deleted', rediscoverAndDelete);
   }
 
-  function pruneHiddenSelection() {
-    const shown = new Set(filteredChats().map(({ id }) => id));
+  function pruneHiddenSelection(chats = filteredChats()) {
+    const shown = new Set(chats.map(({ id }) => id));
 
     for (const id of [...selectedChatIds]) {
       if (!shown.has(id)) selectedChatIds.delete(id);
     }
+    return chats;
   }
 
   function toggleFilter(filter) {
@@ -3901,9 +5409,10 @@
     } else {
       activeFilters.add(filter);
     }
+    filtersVersion += 1;
 
-    pruneHiddenSelection();
-    renderManagerPanel();
+    const chats = pruneHiddenSelection();
+    renderManagerPanel(chats);
   }
 
   function hideChat(chatId, chatTitle = '') {
@@ -3914,8 +5423,8 @@
       window.localStorage,
     );
     selectedChatIds.delete(chatId);
-    pruneHiddenSelection();
-    renderManagerPanel();
+    const chats = pruneHiddenSelection();
+    renderManagerPanel(chats);
   }
 
   function unhideChat(chatId) {
@@ -3961,8 +5470,8 @@
 
   function setViewOption(key, value) {
     savePreferences({ ...preferences, view: { ...preferences.view, [key]: value } }, window.localStorage);
-    pruneHiddenSelection();
-    renderManagerPanel();
+    const chats = pruneHiddenSelection();
+    renderManagerPanel(chats);
   }
 
   function togglePanelMinimized() {
@@ -3984,14 +5493,14 @@
     catalogueSearchOpen = false;
     catalogueSearchQuery = '';
     isSearchComposing = false;
-    pruneHiddenSelection();
-    renderManagerPanel({ focusKey: 'filter:search-toggle' });
+    const chats = pruneHiddenSelection();
+    renderManagerPanel(chats, { focusKey: 'filter:search-toggle' });
   }
 
   function setCatalogueSearchQuery(query) {
     catalogueSearchQuery = query;
-    pruneHiddenSelection();
-    renderManagerPanel();
+    const chats = pruneHiddenSelection();
+    renderManagerPanel(chats);
   }
 
   let activeRowMenu = null;
@@ -4011,7 +5520,7 @@
   }
 
   function openRowMenu(triggerButton, chat, { initialFocus = 'first' } = {}) {
-    const renameItem = button('Rename', 'Rename chat', async () => {
+    const renameItem = textButton('Rename', 'Rename chat', async () => {
       closeRowMenu({ restoreFocus: false });
       await runChatAction(async () => {
         const row = await openChatForAction(chat.id);
@@ -4025,21 +5534,21 @@
       }, { refresh: false, chatId: chat.id, label: `Renaming "${chat.title}"…` });
     }, { role: 'menuitem', tabIndex: -1 });
 
-    const prefix0Item = button(`${preferences.prefixes[0]} Prefix`, `Prefix with ${preferences.prefixes[0]}`, async () => {
+    const prefix0Item = textButton(`${preferences.prefixes[0]} Prefix`, `Prefix with ${preferences.prefixes[0]}`, async () => {
       closeRowMenu({ restoreFocus: false });
       await runChatAction(async () => {
         await rediscoverAndApply(chat.id, `${preferences.prefixes[0]} `);
       }, { chatId: chat.id, label: `Prefixing "${chat.title}"…` });
     }, { role: 'menuitem', tabIndex: -1 });
 
-    const prefix1Item = button(`${preferences.prefixes[1]} Prefix`, `Prefix with ${preferences.prefixes[1]}`, async () => {
+    const prefix1Item = textButton(`${preferences.prefixes[1]} Prefix`, `Prefix with ${preferences.prefixes[1]}`, async () => {
       closeRowMenu({ restoreFocus: false });
       await runChatAction(async () => {
         await rediscoverAndApply(chat.id, `${preferences.prefixes[1]} `);
       }, { chatId: chat.id, label: `Prefixing "${chat.title}"…` });
     }, { role: 'menuitem', tabIndex: -1 });
 
-    const deleteItem = button('Delete', 'Delete chat', async () => {
+    const deleteItem = textButton('Delete', 'Delete chat', async () => {
       closeRowMenu({ restoreFocus: false });
       assertChatTitle(chat.title);
       await runChatAction(async () => {
@@ -4087,251 +5596,388 @@
     return (await fetch(url, { signal: lifetime.signal })).status;
   }
 
-  function protectManagedSurface(element) {
-    for (const type of ['pointerdown', 'pointerup', 'pointermove', 'pointercancel', 'mousedown', 'mouseup', 'click', 'wheel']) {
-      element.addEventListener(type, (event) => event.stopPropagation(), { passive: true });
+  let panelShell = null;
+
+  function closestWithClass(node, className) {
+    if (typeof node?.closest === 'function') return node.closest(`.${className}`);
+    let current = node;
+    while (current) {
+      if (current.classList?.contains?.(className)) return current;
+      current = current.parentElement ?? current.parentNode ?? null;
     }
+    return null;
   }
 
-  function createChatRowNode(chat) {
-    const option = document.createElement('div');
-    option.className = 'zapia-manager-chat-option';
-    option.dataset.chatId = chat.id;
+  function setButtonGlyph(element, glyphText) {
+    const first = element.firstChild;
+    if (first && first.nodeType === 1 && first.getAttribute?.('aria-hidden') === 'true') {
+      first.textContent = glyphText;
+      return;
+    }
+    element.textContent = glyphText;
+  }
 
+  function createChatRow(chat, busy, rowIndex = 0) {
+    const option = document.createElement('li');
+    option.className = 'zapia-manager-chat-option';
+    const current = chat.id === activeCatalogueId;
+    const isWorking = activeRowAction?.chatId === chat.id;
+    option.classList.toggle('is-current', current);
+    option.classList.toggle('is-working', isWorking);
+    option.dataset.chatId = chat.id;
+    option.dataset.pinned = String(chat.pinned);
+    option.dataset.rowIndex = String(rowIndex);
+
+    const selectTarget = document.createElement('label');
+    selectTarget.className = 'zapia-manager-chat-select';
     const select = document.createElement('input');
     select.type = 'checkbox';
+    const selected = selectedChatIds.has(chat.id);
+    select.checked = selected;
+    select.disabled = busy;
     select.dataset.focusKey = `row:select:${chat.id}`;
+    select.setAttribute('aria-label', `Select ${chat.title}`);
+    selectTarget.append(select);
 
-    const entry = {
-      chat,
-      option,
+    const open = document.createElement('button');
+    open.type = 'button';
+    open.className = 'zapia-manager-button zapia-manager-chat-title';
+    open.dataset.zapiaManagerControl = 'true';
+    open.dataset.focusKey = `row:open:${chat.id}`;
+    open.textContent = chat.title;
+    applyUserContentLang(open);
+    open.disabled = busy;
+    if (current) open.setAttribute('aria-current', 'page');
+
+    const menuOpenForRow = rowMenuController.isOpenFor(chat.id);
+    const menu = document.createElement('button');
+    menu.type = 'button';
+    menu.id = safeDomId('zapia-manager-row-menu-trigger', chat.id);
+    menu.className = 'zapia-manager-button zapia-manager-chat-menu';
+    menu.dataset.zapiaManagerControl = 'true';
+    menu.dataset.focusKey = `row:menu:${chat.id}`;
+    const menuGlyph = document.createElement('span');
+    menuGlyph.setAttribute('aria-hidden', 'true');
+    menuGlyph.textContent = '⋯';
+    menu.append(menuGlyph);
+    menu.title = `More actions for ${chat.title}`;
+    menu.setAttribute('aria-label', `More actions for ${chat.title}`);
+    menu.setAttribute('aria-haspopup', 'menu');
+    menu.setAttribute('aria-expanded', String(menuOpenForRow));
+    if (menuOpenForRow && rowMenuController.menuId()) {
+      menu.setAttribute('aria-controls', rowMenuController.menuId());
+    }
+    menu.disabled = busy;
+
+    option.append(selectTarget, open);
+
+    let statusEl = null;
+    if (isWorking) {
+      statusEl = document.createElement('span');
+      statusEl.className = 'zapia-manager-row-status';
+      statusEl.textContent = activeRowAction.rowLabel || 'Working…';
+      option.append(statusEl);
+    }
+
+    let spinner = null;
+    if (chat.pending && !isWorking) {
+      spinner = document.createElement('span');
+      spinner.className = 'zapia-manager-pending';
+      spinner.textContent = '\u21bb';
+      spinner.setAttribute('role', 'img');
+      spinner.setAttribute('aria-label', 'Zapia is replying');
+      spinner.title = 'Zapia is replying';
+      option.append(spinner);
+    }
+
+    let badge = null;
+    let badgeVisible = null;
+    let badgeSr = null;
+    if (chat.unread > 0 && !isWorking) {
+      badge = document.createElement('span');
+      badge.className = 'zapia-manager-unread';
+      const visibleCount = document.createElement('span');
+      visibleCount.setAttribute('aria-hidden', 'true');
+      visibleCount.textContent = chat.unread > 99 ? '99+' : String(chat.unread);
+      const srCount = document.createElement('span');
+      srCount.className = 'zapia-manager-sr-only';
+      srCount.textContent = `${chat.unread} unread message${chat.unread === 1 ? '' : 's'}`;
+      badge.append(visibleCount, srCount);
+      badgeVisible = visibleCount;
+      badgeSr = srCount;
+      option.append(badge);
+    }
+
+    option.append(menu);
+
+    return {
+      id: chat.id,
+      el: option,
       select,
-      open: null,
-      status: null,
-      pending: null,
-      unread: null,
-      menu: null,
+      open,
+      statusEl,
+      menu,
+      spinner,
+      badge,
+      badgeVisible,
+      badgeSr,
+      chat,
+      rowIndex,
+      title: chat.title,
+      pinned: chat.pinned,
+      unread: chat.unread,
+      pending: chat.pending,
+      selected,
+      current,
+      working: isWorking,
+      busy,
     };
-
-    const selectRange = (checked) => {
-      const ids = chatRangeIds(filteredChats(), selectionAnchorId, entry.chat.id);
-      if (!ids) return false;
-      for (const id of ids) {
-        if (checked) selectedChatIds.add(id);
-        else selectedChatIds.delete(id);
-      }
-      return true;
-    };
-
-    select.addEventListener('click', (event) => {
-      const checked = select.checked;
-      if (!(event.shiftKey && selectRange(checked))) {
-        if (checked) selectedChatIds.add(entry.chat.id);
-        else selectedChatIds.delete(entry.chat.id);
-        selectionAnchorId = entry.chat.id;
-      }
-      renderManagerPanel();
-    });
-
-    // Shift+click must extend the selection, not select the text of the rows in between.
-    option.addEventListener('mousedown', (event) => {
-      if (event.shiftKey) event.preventDefault();
-    });
-
-    const open = button(chat.title, `Open ${chat.title}`, () => openCatalogueChat(entry.chat.id), {
-      className: 'zapia-manager-chat-title',
-      focusKey: `row:open:${chat.id}`,
-    });
-    open.removeAttribute('title');
-    open.addEventListener('click', (event) => {
-      if (!event.shiftKey) return;
-      event.preventDefault();
-      event.stopImmediatePropagation();
-      if (!selectRange(true)) {
-        selectedChatIds.add(entry.chat.id);
-        selectionAnchorId = entry.chat.id;
-      }
-      renderManagerPanel();
-    }, true);
-
-    const status = document.createElement('span');
-    status.className = 'zapia-manager-row-status';
-    status.hidden = true;
-
-    const menu = button(
-      '⋯',
-      `More actions for ${chat.title}`,
-      () => openRowMenu(menu, entry.chat, { initialFocus: 'first' }),
-      {
-        id: safeDomId('zapia-manager-row-menu-trigger', chat.id),
-        className: 'zapia-manager-chat-menu',
-        focusKey: `row:menu:${chat.id}`,
-        aria: {
-          haspopup: 'menu',
-          expanded: 'false',
-        },
-      },
-    );
-    menu.addEventListener('keydown', (event) => {
-      rowMenuController.handleTriggerKeydown(event, (initialFocus) => {
-        openRowMenu(menu, entry.chat, { initialFocus });
-      });
-    });
-
-    entry.open = open;
-    entry.status = status;
-    entry.menu = menu;
-
-    option.append(select, open, status, menu);
-    return entry;
   }
 
-  function updateChatRowNode(entry, chat, locks, rowIndex) {
-    entry.chat = chat;
-    const isCurrent = chat.id === activeCatalogueId;
-    const isWorking = activeRowAction?.chatId === chat.id;
-
-    entry.option.classList.toggle('is-current', isCurrent);
-    entry.option.classList.toggle('is-working', isWorking);
-    entry.option.dataset.chatId = chat.id;
-    entry.option.dataset.pinned = String(chat.pinned);
-    entry.option.dataset.rowIndex = String(rowIndex);
-
-    entry.select.checked = selectedChatIds.has(chat.id);
-    entry.select.disabled = locks.rowActionLocked;
-    entry.select.dataset.focusKey = `row:select:${chat.id}`;
-    entry.select.setAttribute('aria-label', `Select ${chat.title}`);
-
-    if (entry.open.textContent !== chat.title) {
-      entry.open.textContent = chat.title;
+  function syncRowWorkingState(record, isWorking) {
+    if (record.working === isWorking && (!isWorking || record.statusEl?.textContent === (activeRowAction?.rowLabel || 'Working…'))) {
+      return;
     }
-    entry.open.dataset.focusKey = `row:open:${chat.id}`;
-    entry.open.setAttribute('aria-label', `Open ${chat.title}`);
-    entry.open.disabled = locks.rowActionLocked;
-    if (isCurrent) entry.open.setAttribute('aria-current', 'page');
-    else entry.open.removeAttribute('aria-current');
-
-    entry.status.hidden = !isWorking;
+    record.working = isWorking;
+    record.el.classList.toggle('is-working', isWorking);
     if (isWorking) {
-      const label = activeRowAction.rowLabel || 'Working…';
-      if (entry.status.textContent !== label) entry.status.textContent = label;
+      if (!record.statusEl) {
+        const statusEl = document.createElement('span');
+        statusEl.className = 'zapia-manager-row-status';
+        record.el.insertBefore(statusEl, record.spinner ?? record.badge ?? record.menu);
+        record.statusEl = statusEl;
+      }
+      const label = activeRowAction?.rowLabel || 'Working…';
+      if (record.statusEl.textContent !== label) record.statusEl.textContent = label;
+      if (record.spinner) {
+        record.spinner.remove();
+        record.spinner = null;
+      }
+      if (record.badge) {
+        record.badge.remove();
+        record.badge = null;
+        record.badgeVisible = null;
+        record.badgeSr = null;
+      }
+    } else if (record.statusEl) {
+      record.statusEl.remove();
+      record.statusEl = null;
     }
+  }
 
-    if (chat.pending && !isWorking) {
-      if (!entry.pending) {
+  function patchChatRow(record, chat, busy, rowIndex = 0) {
+    record.chat = chat;
+    if (record.rowIndex !== rowIndex) {
+      record.rowIndex = rowIndex;
+      record.el.dataset.rowIndex = String(rowIndex);
+    }
+    const current = chat.id === activeCatalogueId;
+    if (record.current !== current) {
+      record.current = current;
+      record.el.classList.toggle('is-current', current);
+      if (current) record.open.setAttribute('aria-current', 'page');
+      else record.open.removeAttribute('aria-current');
+    }
+    const isWorking = activeRowAction?.chatId === chat.id;
+    syncRowWorkingState(record, isWorking);
+    if (record.pinned !== chat.pinned) {
+      record.pinned = chat.pinned;
+      record.el.dataset.pinned = String(chat.pinned);
+    }
+    if (record.title !== chat.title) {
+      record.title = chat.title;
+      record.select.setAttribute('aria-label', `Select ${chat.title}`);
+      record.open.textContent = chat.title;
+      record.menu.title = `More actions for ${chat.title}`;
+      record.menu.setAttribute('aria-label', `More actions for ${chat.title}`);
+    }
+    const selected = selectedChatIds.has(chat.id);
+    if (record.selected !== selected) {
+      record.selected = selected;
+      record.select.checked = selected;
+    }
+    if (record.busy !== busy) {
+      record.busy = busy;
+      record.select.disabled = busy;
+      record.open.disabled = busy;
+      record.menu.disabled = busy;
+    }
+    const showPending = Boolean(chat.pending && !isWorking);
+    if (record.pending !== showPending || (showPending && !record.spinner)) {
+      record.pending = showPending;
+      if (showPending && !record.spinner) {
         const spinner = document.createElement('span');
         spinner.className = 'zapia-manager-pending';
         spinner.textContent = '\u21bb';
         spinner.setAttribute('role', 'img');
         spinner.setAttribute('aria-label', 'Zapia is replying');
         spinner.title = 'Zapia is replying';
-        entry.pending = spinner;
+        record.el.insertBefore(spinner, record.badge ?? record.menu);
+        record.spinner = spinner;
+      } else if (!showPending && record.spinner) {
+        record.spinner.remove();
+        record.spinner = null;
       }
-      if (!entry.pending.isConnected) {
-        entry.option.insertBefore(entry.pending, entry.unread?.isConnected ? entry.unread : entry.menu);
-      }
-    } else if (entry.pending?.isConnected) {
-      entry.pending.remove();
     }
-
-    if (chat.unread > 0 && !isWorking) {
-      if (!entry.unread) {
-        const badge = document.createElement('span');
-        badge.className = 'zapia-manager-unread';
-        entry.unread = badge;
+    const showUnread = !isWorking ? chat.unread : 0;
+    if (record.unread !== showUnread || (showUnread > 0 && !record.badge)) {
+      record.unread = showUnread;
+      if (showUnread > 0) {
+        if (!record.badge) {
+          const badge = document.createElement('span');
+          badge.className = 'zapia-manager-unread';
+          const visibleCount = document.createElement('span');
+          visibleCount.setAttribute('aria-hidden', 'true');
+          const srCount = document.createElement('span');
+          srCount.className = 'zapia-manager-sr-only';
+          badge.append(visibleCount, srCount);
+          record.el.insertBefore(badge, record.menu);
+          record.badge = badge;
+          record.badgeVisible = visibleCount;
+          record.badgeSr = srCount;
+        }
+        record.badgeVisible.textContent = showUnread > 99 ? '99+' : String(showUnread);
+        record.badgeSr.textContent = `${showUnread} unread message${showUnread === 1 ? '' : 's'}`;
+      } else if (record.badge) {
+        record.badge.remove();
+        record.badge = null;
+        record.badgeVisible = null;
+        record.badgeSr = null;
       }
-      const badgeText = chat.unread > 99 ? '99+' : String(chat.unread);
-      if (entry.unread.textContent !== badgeText) entry.unread.textContent = badgeText;
-      entry.unread.setAttribute('aria-label', `${chat.unread} unread message${chat.unread === 1 ? '' : 's'}`);
-      if (!entry.unread.isConnected) {
-        entry.option.insertBefore(entry.unread, entry.menu);
-      }
-    } else if (entry.unread?.isConnected) {
-      entry.unread.remove();
     }
-
-    const menuOpenForRow = rowMenuController.isOpenFor(chat.id);
-    entry.menu.id = safeDomId('zapia-manager-row-menu-trigger', chat.id);
-    entry.menu.dataset.focusKey = `row:menu:${chat.id}`;
-    entry.menu.setAttribute('aria-label', `More actions for ${chat.title}`);
-    entry.menu.title = `More actions for ${chat.title}`;
-    entry.menu.setAttribute('aria-haspopup', 'menu');
-    entry.menu.setAttribute('aria-expanded', String(menuOpenForRow));
-    if (menuOpenForRow && rowMenuController.menuId()) {
-      entry.menu.setAttribute('aria-controls', rowMenuController.menuId());
-    } else {
-      entry.menu.removeAttribute('aria-controls');
-    }
-    entry.menu.disabled = locks.rowActionLocked;
   }
 
-  function mountManagerPanelShell(panel) {
+  function reconcileChatListRows(shell, chats, busy) {
+    const { list, rowsById, emptyEl } = shell;
+    if (!chats.length) {
+      for (const record of rowsById.values()) record.el.remove();
+      rowsById.clear();
+      if (activeRowMenu) closeRowMenu({ restoreFocus: false });
+      const emptyText = chatScanRunning ? 'Loading chats…' : 'No chats found.';
+      if (emptyEl.textContent !== emptyText) emptyEl.textContent = emptyText;
+      if (emptyEl.parentNode !== list) list.append(emptyEl);
+      return;
+    }
+
+    if (emptyEl.parentNode === list) emptyEl.remove();
+
+    const nextIds = new Set(chats.map((chat) => chat.id));
+    for (const [id, record] of rowsById) {
+      if (!nextIds.has(id)) {
+        record.el.remove();
+        rowsById.delete(id);
+      }
+    }
+    if (activeRowMenu && !nextIds.has(activeRowMenu.dataset.chatId)) {
+      closeRowMenu({ restoreFocus: false });
+    }
+
+    let cursor = list.firstChild;
+    for (let rowIndex = 0; rowIndex < chats.length; rowIndex += 1) {
+      const chat = chats[rowIndex];
+      let record = rowsById.get(chat.id);
+      if (!record) {
+        record = createChatRow(chat, busy, rowIndex);
+        rowsById.set(chat.id, record);
+      } else {
+        patchChatRow(record, chat, busy, rowIndex);
+      }
+      if (record.el !== cursor) {
+        list.insertBefore(record.el, cursor);
+      } else {
+        cursor = cursor.nextSibling;
+      }
+    }
+  }
+
+  function syncProgressBanner(shell) {
+    if (!shell?.progressBanner) return;
+    const banner = formatProgressBanner({
+      scanning: chatScanRunning,
+      scanFound: scanFoundCount,
+      copyState,
+      batchProgress,
+      activeRowAction,
+    });
+    const bannerKey = `${banner.visible}|${banner.text}|${banner.cancelable}|${banner.indeterminate}|${banner.percent ?? ''}`;
+    if (shell.lastBannerKey === bannerKey) return;
+    shell.lastBannerKey = bannerKey;
+    shell.progressBanner.hidden = !banner.visible;
+    if (banner.visible) {
+      if (shell.progressText.textContent !== banner.text) {
+        shell.progressText.textContent = banner.text;
+      }
+      shell.progressCancel.hidden = !banner.cancelable;
+      shell.progressCancel.disabled = false;
+      shell.progressBar.classList.toggle('is-indeterminate', banner.indeterminate);
+      shell.progressBar.style.width = banner.percent === null ? '' : `${banner.percent}%`;
+    }
+  }
+
+  function ensureManagerPanelShell() {
+    if (panelShell && panelShell.panel.isConnected !== false && panelShell.panel.parentNode) {
+      return panelShell;
+    }
+    document.querySelector('[data-zapia-manager-panel]')?.remove();
+
+    const panel = createManagedSurface('section', {
+      className: 'zapia-manager-sidebar',
+      protect: true,
+    });
+    panel.dataset.zapiaManagerPanel = 'true';
+    panel.setAttribute('aria-labelledby', 'zapia-manager-panel-title');
+
     const heading = document.createElement('div');
     heading.className = 'zapia-manager-panel-heading';
     const headingCopy = document.createElement('div');
     headingCopy.className = 'zapia-manager-panel-heading-copy';
-    const title = document.createElement('strong');
+    const title = document.createElement('h2');
+    title.id = 'zapia-manager-panel-title';
     title.textContent = 'Chats';
     const summary = document.createElement('span');
     summary.setAttribute('role', 'status');
     headingCopy.append(title, document.createTextNode(' '), summary);
-
     const headingActions = document.createElement('div');
     headingActions.className = 'zapia-manager-panel-heading-actions';
-    const settings = button('⚙', 'Configure emojis and shortcuts', configurePreferences, {
+    const notificationsTrigger = iconButton(
+      '',
+      'Notifications',
+      () => notificationCenter.toggleDrawer(),
+      {
+        className: 'zapia-manager-notifications-trigger',
+        focusKey: 'panel:notifications',
+        aria: {
+          expanded: 'false',
+          controls: notificationCenter.DRAWER_ID,
+        },
+      },
+    );
+    notificationsTrigger.firstChild?.remove?.();
+    notificationsTrigger.append(createNotificationIcon(document, 'bell'));
+    const settingsBtn = iconButton('⚙', 'Configure emojis and shortcuts', configurePreferences, {
       className: 'zapia-manager-settings-trigger',
       focusKey: 'panel:settings',
     });
-    const minimize = button('-', 'Minimize chat panel', togglePanelMinimized, {
+    const minimizeBtn = iconButton('-', 'Minimize chat panel', togglePanelMinimized, {
       className: 'zapia-manager-minimize-trigger',
       focusKey: 'panel:minimize',
     });
-    headingActions.append(settings, minimize);
+    headingActions.append(notificationsTrigger, settingsBtn, minimizeBtn);
     heading.append(headingCopy, headingActions);
 
     const staleNotice = document.createElement('div');
     staleNotice.className = 'zapia-manager-stale-notice';
-    staleNotice.hidden = true;
     const staleMessage = document.createElement('span');
-    const staleClean = button(
+    const staleCleanBtn = textButton(
       'Clean up',
       'Remove these chats from the Zapia cache stored in this browser',
       purgeStaleThreads,
       { focusKey: 'stale:cleanup' },
     );
-    staleNotice.append(staleMessage, staleClean);
+    staleNotice.append(staleMessage, staleCleanBtn);
 
     const filters = document.createElement('div');
     filters.className = 'zapia-manager-filters';
-
-    const filterChips = document.createElement('div');
-    filterChips.className = 'zapia-manager-filter-chips';
-    const unprefixed = button(
-      '\u00a0',
-      'Show only chats without a prefix while keeping pinned chats',
-      () => setViewOption('onlyUnprefixed', !preferences.view.onlyUnprefixed),
-      {
-        className: 'zapia-manager-filter zapia-manager-unprefixed-filter',
-        focusKey: 'filter:unprefixed',
-      },
-    );
-    filterChips.append(unprefixed);
-
-    const chipButtons = new Map();
-    for (const [key, label, hint] of [
-      ['numbered', '[nº]', 'Show chats with a numeric [id]'],
-      ['prefix-0', preferences.prefixes[0], 'Show chats with the first emoji'],
-      ['prefix-1', preferences.prefixes[1], 'Show chats with the second emoji'],
-      ['unread', '●', 'Show only chats with unread messages'],
-    ]) {
-      const chip = button(label, hint, () => toggleFilter(key), {
-        className: key === 'unread' ? 'zapia-manager-filter zapia-manager-unread-filter' : 'zapia-manager-filter',
-        focusKey: `filter:${key}`,
-      });
-      chipButtons.set(key, chip);
-      filterChips.append(chip);
-    }
-
     const searchInput = document.createElement('input');
     searchInput.className = 'zapia-manager-search-input';
     searchInput.dataset.zapiaManagerControl = 'true';
@@ -4339,7 +5985,6 @@
     searchInput.type = 'search';
     searchInput.placeholder = 'Search chats';
     searchInput.setAttribute('aria-label', 'Search chats');
-    searchInput.hidden = true;
     searchInput.addEventListener('compositionstart', () => {
       isSearchComposing = true;
     });
@@ -4357,20 +6002,51 @@
       clearCatalogueSearch();
     });
 
-    const searchToggle = button('🔍', 'Search chats', () => {
-      if (catalogueSearchOpen) clearCatalogueSearch();
-      else openCatalogueSearch();
-    }, {
-      className: 'zapia-manager-search',
-      focusKey: 'filter:search-toggle',
-    });
+    const unprefixed = textButton(
+      'Plain',
+      'Show only chats without a prefix while keeping pinned chats',
+      () => setViewOption('onlyUnprefixed', !preferences.view.onlyUnprefixed),
+      {
+        className: 'zapia-manager-filter zapia-manager-unprefixed-filter',
+        focusKey: 'filter:unprefixed',
+        pressed: preferences.view.onlyUnprefixed,
+      },
+    );
 
-    const refresh = button('↻', 'Refresh the complete chat list', scanAllChats, {
+    const filterButtons = new Map();
+    const filterChipList = [unprefixed];
+    for (const [key, label, hint, isIcon] of [
+      ['numbered', '[nº]', 'Show chats with a numeric [id]', false],
+      ['prefix-0', preferences.prefixes[0], 'Show chats with the first emoji', true],
+      ['prefix-1', preferences.prefixes[1], 'Show chats with the second emoji', true],
+      ['unread', '●', 'Show only chats with unread messages', true],
+    ]) {
+      const chipOptions = {
+        className: key === 'unread' ? 'zapia-manager-filter zapia-manager-unread-filter' : 'zapia-manager-filter',
+        focusKey: `filter:${key}`,
+        pressed: activeFilters.has(key),
+      };
+      const chip = isIcon
+        ? iconButton(label, hint, () => toggleFilter(key), chipOptions)
+        : textButton(label, hint, () => toggleFilter(key), chipOptions);
+      filterButtons.set(key, chip);
+      filterChipList.push(chip);
+    }
+
+    const searchBtn = iconButton(
+      '🔍',
+      'Search chats',
+      () => (catalogueSearchOpen ? clearCatalogueSearch() : openCatalogueSearch()),
+      {
+        className: 'zapia-manager-search',
+        focusKey: 'filter:search-toggle',
+      },
+    );
+    const refreshBtn = iconButton('↻', 'Refresh the complete chat list', scanAllChats, {
       className: 'zapia-manager-refresh',
       focusKey: 'filter:refresh',
     });
-
-    filters.append(filterChips, searchInput, searchToggle, refresh);
+    filters.append(...filterChipList, searchBtn, refreshBtn);
 
     const progressBanner = document.createElement('div');
     progressBanner.className = 'zapia-manager-progress-banner';
@@ -4381,7 +6057,7 @@
     progressRow.className = 'zapia-manager-progress-row';
     const progressText = document.createElement('span');
     progressText.className = 'zapia-manager-progress-text';
-    const progressCancel = button('Cancel', 'Cancel the current operation', cancelActiveOperation, {
+    const progressCancel = textButton('Cancel', 'Cancel the current operation', cancelActiveOperation, {
       className: 'zapia-manager-progress-cancel',
       focusKey: 'progress:cancel',
     });
@@ -4399,35 +6075,59 @@
     const advancedTitle = document.createElement('summary');
     advancedTitle.dataset.focusKey = 'view:summary';
     advanced.append(advancedTitle);
-    advanced.addEventListener('toggle', () => {
-      panel.dataset.viewOptionsOpen = String(advanced.open);
-    });
+    advanced.addEventListener('toggle', () => { panel.dataset.viewOptionsOpen = String(advanced.open); });
     const viewOptionControls = new Map();
-    for (const key of ['prioritizeAgents', 'prioritizeIds', 'hideCompleted']) {
+    for (const [key, label] of [
+      ['prioritizeAgents', `Prioritize agents and skills (${preferences.prefixes[1]})`],
+      ['prioritizeIds', 'Prioritize pending IDs'],
+      ['hideCompleted', `Hide completed (${preferences.prefixes[0]})`],
+      ['pauseAnimations', 'Pause animations'],
+    ]) {
       const field = document.createElement('label');
       const input = document.createElement('input');
       input.type = 'checkbox';
       input.dataset.viewOption = key;
       input.dataset.focusKey = `view:${key}`;
       input.addEventListener('change', () => setViewOption(key, input.checked));
-      const textNode = document.createTextNode('');
+      const textNode = document.createTextNode(label);
       field.append(input, textNode);
       advanced.append(field);
       viewOptionControls.set(key, { input, textNode });
     }
 
-    const list = document.createElement('div');
+    const list = document.createElement('ul');
     list.className = 'zapia-manager-chat-list';
-    list.addEventListener('scroll', () => closeRowMenu({ restoreFocus: false }), { passive: true });
-    const empty = document.createElement('span');
+    list.setAttribute('role', 'list');
+    const empty = document.createElement('li');
     empty.className = 'zapia-manager-empty';
-    empty.hidden = true;
-    list.append(empty);
 
     const actions = document.createElement('div');
     actions.className = 'zapia-manager-panel-actions';
-    actions.hidden = true;
-    const copyContext = button(
+    const prefixOk = textButton(
+      `${preferences.prefixes[0]} Prefix (${shortcutLabel(preferences.shortcuts['prefix-check'])})`,
+      'Apply the first prefix to selected chats',
+      () => applyPrefixToSelectedChats(`${preferences.prefixes[0]} `),
+      { focusKey: 'batch:prefix-0' },
+    );
+    const prefixYellow = textButton(
+      `${preferences.prefixes[1]} Prefix (${shortcutLabel(preferences.shortcuts['prefix-yellow'])})`,
+      'Apply the second prefix to selected chats',
+      () => applyPrefixToSelectedChats(`${preferences.prefixes[1]} `),
+      { focusKey: 'batch:prefix-1' },
+    );
+    const removeBtn = textButton(
+      `Delete (${shortcutLabel(preferences.shortcuts.delete)})`,
+      'Delete selected chats',
+      deleteSelectedChats,
+      { focusKey: 'batch:delete' },
+    );
+    const clearBtn = textButton('Clear selection', 'Clear chat selection', () => {
+      selectedChatIds.clear();
+      selectionAnchorId = null;
+      deletionQueue = [];
+      renderManagerPanel();
+    }, { focusKey: 'batch:clear' });
+    const copyContextBtn = textButton(
       'Copy context',
       'Copy the title and full conversation of the selected chats to the clipboard',
       copySelectedChatsContext,
@@ -4436,131 +6136,218 @@
         focusKey: 'batch:copy-context',
       },
     );
-    const prefixOk = button(
-      '',
-      'Apply the first prefix to selected chats',
-      () => applyPrefixToSelectedChats(`${preferences.prefixes[0]} `),
-      { focusKey: 'batch:prefix-0' },
-    );
-    const prefixYellow = button(
-      '',
-      'Apply the second prefix to selected chats',
-      () => applyPrefixToSelectedChats(`${preferences.prefixes[1]} `),
-      { focusKey: 'batch:prefix-1' },
-    );
-    const remove = button('', 'Delete selected chats', deleteSelectedChats, {
-      focusKey: 'batch:delete',
-    });
-    const clear = button('Clear selection', 'Clear chat selection', () => {
-      selectedChatIds.clear();
-      selectionAnchorId = null;
-      deletionQueue = [];
-      renderManagerPanel();
-    }, { focusKey: 'batch:clear' });
-    actions.append(copyContext, prefixOk, prefixYellow, remove, clear);
+    actions.append(copyContextBtn, prefixOk, prefixYellow, removeBtn, clearBtn);
 
-    panel.append(heading, staleNotice, filters, progressBanner, advanced, list, actions);
+    panel.append(heading, filters, progressBanner, advanced, list);
+    document.body.append(panel);
 
-    if (restoredState?.listScroll) {
-      list.scrollTop = restoredState.listScroll;
-      restoredState.listScroll = 0;
-    }
-
-    return {
+    const shell = {
       panel,
+      heading,
       summary,
-      settings,
-      minimize,
+      notificationsTrigger,
+      notificationsBadge: null,
+      lastNotificationKey: null,
+      settingsBtn,
+      minimizeBtn,
       staleNotice,
       staleMessage,
-      staleClean,
+      staleCleanBtn,
       filters,
-      filterChips,
-      unprefixed,
-      chipButtons,
       searchInput,
-      searchToggle,
-      refresh,
+      unprefixedBtn: unprefixed,
+      filterButtons,
+      filterChipList,
+      searchBtn,
+      refreshBtn,
       progressBanner,
       progressText,
       progressCancel,
       progressBar,
+      lastBannerKey: null,
       advanced,
       advancedTitle,
       viewOptionControls,
       list,
-      empty,
+      emptyEl: empty,
       actions,
-      copyContext,
+      copyContextBtn,
       prefixOk,
       prefixYellow,
-      remove,
-      clear,
+      removeBtn,
+      clearBtn,
+      rowsById: new Map(),
+      renderedChats: [],
+      savedScrollTop: restoredState?.listScroll ?? 0,
+      initialScrollPending: Boolean(restoredState?.listScroll),
+      lastMinimized: null,
+      lastSummaryText: null,
+      lastBusy: null,
+      lastLocksKey: null,
+      lastWorkingChatId: null,
+      lastStaleCount: -1,
+      lastSearchOpen: false,
+      lastFiltersKey: null,
+      lastViewOptionsKey: null,
+      lastListKey: null,
+      lastActiveCatalogueId: undefined,
+      lastSelectedIds: new Set(),
+      lastActionsVisible: false,
+      lastActionsPrefsVersion: -1,
+      lastCopyProgress: null,
     };
+
+    list.addEventListener('scroll', () => closeRowMenu({ restoreFocus: false }), { passive: true });
+    list.addEventListener('mousedown', (event) => {
+      if (event.shiftKey && closestWithClass(event.target, 'zapia-manager-chat-option')) {
+        event.preventDefault();
+      }
+    });
+    list.addEventListener('keydown', (event) => {
+      const menuBtn = closestWithClass(event.target, 'zapia-manager-chat-menu');
+      if (!menuBtn || menuBtn.disabled) return;
+      const option = closestWithClass(menuBtn, 'zapia-manager-chat-option');
+      const chatId = option?.dataset?.chatId;
+      if (!chatId) return;
+      const record = shell.rowsById.get(chatId);
+      const chat = record?.chat ?? knownChats.find((candidate) => candidate.id === chatId);
+      if (!chat) return;
+      rowMenuController.handleTriggerKeydown(event, (initialFocus) => {
+        try {
+          openRowMenu(menuBtn, chat, { initialFocus });
+        } catch (error) {
+          toast(error.message, 'error');
+        }
+      });
+    });
+    list.addEventListener('click', (event) => {
+      const target = event.target;
+      const option = closestWithClass(target, 'zapia-manager-chat-option');
+      if (!option) return;
+      const chatId = option.dataset?.chatId;
+      if (!chatId) return;
+
+      const selectRange = (checked) => {
+        const ids = chatRangeIds(shell.renderedChats, selectionAnchorId, chatId);
+        if (!ids) return false;
+        for (const id of ids) {
+          if (checked) selectedChatIds.add(id);
+          else selectedChatIds.delete(id);
+        }
+        return true;
+      };
+
+      if (target?.tagName === 'INPUT' && target.type === 'checkbox') {
+        if (target.disabled) return;
+        const checked = Boolean(target.checked);
+        if (!(event.shiftKey && selectRange(checked))) {
+          if (checked) selectedChatIds.add(chatId);
+          else selectedChatIds.delete(chatId);
+          selectionAnchorId = chatId;
+        }
+        renderManagerPanel();
+        return;
+      }
+
+      const openBtn = closestWithClass(target, 'zapia-manager-chat-title');
+      if (openBtn) {
+        if (openBtn.disabled) return;
+        event.preventDefault();
+        event.stopPropagation();
+        if (event.shiftKey) {
+          if (!selectRange(true)) {
+            selectedChatIds.add(chatId);
+            selectionAnchorId = chatId;
+          }
+          renderManagerPanel();
+          return;
+        }
+        void Promise.resolve(openCatalogueChat(chatId)).catch((error) => toast(error.message, 'error'));
+        return;
+      }
+
+      const menuBtn = closestWithClass(target, 'zapia-manager-chat-menu');
+      if (menuBtn) {
+        if (menuBtn.disabled) return;
+        event.preventDefault();
+        event.stopPropagation();
+        const record = shell.rowsById.get(chatId);
+        const chat = record?.chat ?? knownChats.find((candidate) => candidate.id === chatId);
+        if (chat) {
+          try {
+            openRowMenu(menuBtn, chat, { initialFocus: 'first' });
+          } catch (error) {
+            toast(error.message, 'error');
+          }
+        }
+      }
+    });
+
+    panelShell = shell;
+    return shell;
   }
 
-  function renderManagerPanel({ focusKey: requestedFocusKey = null } = {}) {
-    let panel = document.querySelector('[data-zapia-manager-panel]');
-    if (!panel) {
-      panel = document.createElement('section');
-      panel.className = 'zapia-manager-sidebar';
-      panel.dataset.zapiaManagerPanel = 'true';
-      panel.dataset.zapiaManagerControl = 'true';
-      panel.setAttribute('aria-label', 'Chats');
-      protectManagedSurface(panel);
-      document.body.append(panel);
-      chatRowNodes.clear();
-      panelShell = mountManagerPanelShell(panel);
-    } else if (!panelShell || panelShell.panel !== panel) {
-      panel.replaceChildren();
-      chatRowNodes.clear();
-      panelShell = mountManagerPanelShell(panel);
-    }
-
-    syncNativeSidebarLayout();
-    const minimized = preferences.panel.minimized;
-    panel.classList.toggle('is-minimized', minimized);
-    if (minimized) closeRowMenu();
-
-    const state = [
-      JSON.stringify(preferences),
-      catalogueSearchOpen,
-      catalogueSearchQuery,
-      [...activeFilters].sort().join(','),
-      chatScanRunning,
-      scanFoundCount,
-      chatActionDepth > 0,
-      activeRowAction ? `${activeRowAction.chatId ?? ''}:${activeRowAction.label ?? ''}` : '',
-      chatListVersion,
-      activeCatalogueId,
-      [...selectedChatIds].join('\u0001'),
-      staleThreadIds.join(','),
-      copyProgress,
-      batchProgress,
-      unreadSignature(),
-      pendingSignature(),
-    ].join('|');
-    if (panel.dataset.zapiaManagerState === state) {
-      if (requestedFocusKey) {
-        restoreFocusSnapshot(panel, { key: requestedFocusKey, rowRole: null, rowIndex: -1 }, { minimized });
-      }
+  function updateBatchProgress() {
+    if (!panelShell) {
+      renderManagerPanel();
       return;
     }
-    const capturedFocus = captureFocusSnapshot(panel);
-    const focusSnapshot = requestedFocusKey
-      ? {
-        key: requestedFocusKey,
-        rowRole: parseRowFocusKey(requestedFocusKey)?.role ?? null,
-        rowIndex: capturedFocus?.rowIndex ?? -1,
-        selectionStart: null,
-        selectionEnd: null,
-        selectionDirection: null,
-      }
-      : capturedFocus;
-    panel.dataset.zapiaManagerState = state;
+    const summaryText = batchProgress ? `${batchProgress}…` : chatScanRunning ? 'Loading…'
+      : selectedChatIds.size ? `${selectedChatIds.size} selected`
+        : activeFilters.size || preferences.view.onlyUnprefixed || catalogueSearchQuery
+          ? `${panelShell.renderedChats.length} of ${knownChats.length}`
+          : String(knownChats.length);
+    if (panelShell.lastSummaryText !== summaryText) {
+      panelShell.summary.textContent = summaryText;
+      panelShell.lastSummaryText = summaryText;
+    }
+    syncProgressBanner(panelShell);
+  }
 
-    const shell = panelShell;
-    const chats = filteredChats();
+  function updateCopyProgress() {
+    if (!panelShell) {
+      renderManagerPanel();
+      return;
+    }
+    if (panelShell.lastCopyProgress !== copyProgress) {
+      panelShell.copyContextBtn.textContent = copyProgress ? `Copying ${copyProgress}…` : 'Copy context';
+      panelShell.copyContextBtn.disabled = Boolean(copyProgress || chatActionDepth > 0);
+      panelShell.lastCopyProgress = copyProgress;
+    }
+    syncProgressBanner(panelShell);
+  }
+
+  function renderManagerPanel(precomputedChats = null, options = {}) {
+    let skipLayoutSync = Boolean(options?.skipLayoutSync);
+    let requestedFocusKey = options?.focusKey ?? null;
+    if (precomputedChats && !Array.isArray(precomputedChats) && typeof precomputedChats === 'object') {
+      skipLayoutSync = Boolean(precomputedChats.skipLayoutSync);
+      requestedFocusKey = precomputedChats.focusKey ?? null;
+      precomputedChats = precomputedChats.chats ?? null;
+    }
+    const hadShell = Boolean(panelShell && panelShell.panel.isConnected !== false && panelShell.panel.parentNode);
+    const shell = ensureManagerPanelShell();
+    const { panel } = shell;
+
+    const previousActive = typeof document !== 'undefined' ? document.activeElement : null;
+    const activeInPanel = Boolean(
+      hadShell
+      && previousActive
+      && previousActive !== document.body
+      && previousActive !== document.documentElement
+      && panel.contains(previousActive),
+    );
+    const capturedFocus = activeInPanel ? captureFocusSnapshot(panel, previousActive) : null;
+
+    const minimized = preferences.panel.minimized;
+    if (minimized) {
+      notificationCenter.closeDrawer();
+      closeRowMenu();
+    }
+    const minimizedChanged = shell.lastMinimized !== minimized;
+    if (!skipLayoutSync && (!hadShell || minimizedChanged)) {
+      syncNativeSidebarLayout();
+    }
     const copyRunning = Boolean(copyState || copyProgress);
     const locks = computeControlLocks({
       chatScanRunning,
@@ -4568,156 +6355,305 @@
       copyRunning,
       onlyUnprefixed: preferences.view.onlyUnprefixed,
     });
-    const banner = formatProgressBanner({
-      scanning: chatScanRunning,
-      scanFound: scanFoundCount,
-      copyState,
-      batchProgress,
-      activeRowAction,
-    });
+    const busy = locks.mutatingLocked;
+    const locksKey = `${locks.mutatingLocked}|${locks.rowActionLocked}|${locks.refreshLocked}|${locks.copyLocked}|${locks.searchLocked}|${locks.filtersLocked}`;
+    const chats = precomputedChats ?? filteredChats();
 
     try {
-      shell.summary.textContent = selectedChatIds.size
-        ? `${selectedChatIds.size} selected`
-        : activeFilters.size || preferences.view.onlyUnprefixed || catalogueSearchQuery
-          ? `${chats.length} of ${knownChats.length}`
-          : String(knownChats.length);
+      panel.classList.toggle('is-minimized', minimized);
+      panel.classList.toggle('is-animations-paused', preferences.view.pauseAnimations);
 
-      shell.settings.disabled = locks.mutatingLocked;
-      shell.minimize.textContent = minimized ? '+' : '-';
-      const minimizeLabel = minimized ? 'Expand chat panel' : 'Minimize chat panel';
-      shell.minimize.title = minimizeLabel;
-      shell.minimize.setAttribute('aria-label', minimizeLabel);
+      const notificationState = notificationCenter.getState();
+      const notificationKey = `${notificationState.drawerOpen}|${notificationState.historyCount}|${notificationState.historyVersion}`;
+      if (shell.lastNotificationKey !== notificationKey) {
+        const triggerLabel = notificationState.historyCount
+          ? `Notifications (${notificationState.historyCount})`
+          : 'Notifications';
+        shell.notificationsTrigger.title = triggerLabel;
+        shell.notificationsTrigger.setAttribute('aria-label', triggerLabel);
+        shell.notificationsTrigger.setAttribute('aria-expanded', String(notificationState.drawerOpen));
+        shell.notificationsTrigger.classList.toggle('is-open', notificationState.drawerOpen);
+        if (notificationState.historyCount > 0) {
+          if (!shell.notificationsBadge) {
+            const badge = document.createElement('span');
+            badge.className = 'zapia-manager-notifications-badge';
+            shell.notificationsTrigger.append(badge);
+            shell.notificationsBadge = badge;
+          }
+          shell.notificationsBadge.textContent = String(notificationState.historyCount);
+        } else if (shell.notificationsBadge) {
+          shell.notificationsBadge.remove();
+          shell.notificationsBadge = null;
+        }
+        shell.lastNotificationKey = notificationKey;
+      }
+
+      const summaryText = batchProgress ? `${batchProgress}…` : chatScanRunning ? 'Loading…'
+        : selectedChatIds.size ? `${selectedChatIds.size} selected`
+          : activeFilters.size || preferences.view.onlyUnprefixed || catalogueSearchQuery ? `${chats.length} of ${knownChats.length}` : String(knownChats.length);
+      if (shell.lastSummaryText !== summaryText) {
+        shell.summary.textContent = summaryText;
+        shell.lastSummaryText = summaryText;
+      }
+
+      if (shell.lastLocksKey !== locksKey) {
+        shell.settingsBtn.disabled = locks.mutatingLocked;
+      }
+
+      if (shell.lastMinimized !== minimized) {
+        setButtonGlyph(shell.minimizeBtn, minimized ? '+' : '-');
+        const minimizeHint = minimized ? 'Expand chat panel' : 'Minimize chat panel';
+        shell.minimizeBtn.title = minimizeHint;
+        shell.minimizeBtn.setAttribute('aria-label', minimizeHint);
+        if (minimized) {
+          if (shell.list.parentNode === panel) shell.savedScrollTop = shell.list.scrollTop;
+          for (const section of [shell.staleNotice, shell.filters, shell.progressBanner, shell.advanced, shell.list, shell.actions]) {
+            if (section.parentNode === panel) section.remove();
+          }
+        } else {
+          if (shell.filters.parentNode !== panel) panel.append(shell.filters);
+          if (shell.progressBanner.parentNode !== panel) panel.append(shell.progressBanner);
+          if (shell.advanced.parentNode !== panel) panel.append(shell.advanced);
+          if (shell.list.parentNode !== panel) {
+            panel.append(shell.list);
+            shell.list.scrollTop = shell.savedScrollTop;
+          }
+        }
+        shell.lastMinimized = minimized;
+      }
 
       if (minimized) {
-        shell.staleNotice.hidden = true;
-        shell.filters.hidden = true;
-        shell.progressBanner.hidden = true;
-        shell.advanced.hidden = true;
-        shell.list.hidden = true;
-        shell.actions.hidden = true;
+        shell.lastBusy = busy;
+        shell.lastLocksKey = locksKey;
         return;
       }
 
-      const hasStale = staleThreadIds.length > 0;
-      shell.staleNotice.hidden = !hasStale;
-      if (hasStale) {
-        shell.staleMessage.textContent = `${staleThreadIds.length} chat${staleThreadIds.length === 1 ? '' : 's'} no longer exist${staleThreadIds.length === 1 ? 's' : ''} on Zapia and cannot open.`;
-        shell.staleClean.disabled = locks.mutatingLocked;
-      }
-
-      shell.filters.hidden = false;
-      shell.filterChips.hidden = catalogueSearchOpen;
-      shell.searchInput.hidden = !catalogueSearchOpen;
-      shell.searchInput.disabled = locks.searchLocked;
-      if (!isSearchComposing && shell.searchInput.value !== catalogueSearchQuery) {
-        shell.searchInput.value = catalogueSearchQuery;
-      }
-
-      shell.unprefixed.classList.toggle('is-active', preferences.view.onlyUnprefixed);
-      shell.unprefixed.setAttribute('aria-pressed', String(preferences.view.onlyUnprefixed));
-      shell.unprefixed.disabled = locks.filtersLocked;
-
-      for (const [key, chip] of shell.chipButtons.entries()) {
-        if (key === 'prefix-0') chip.textContent = preferences.prefixes[0];
-        else if (key === 'prefix-1') chip.textContent = preferences.prefixes[1];
-        chip.classList.toggle('is-active', activeFilters.has(key));
-        chip.setAttribute('aria-pressed', String(activeFilters.has(key)));
-        chip.disabled = locks.filtersLocked;
-      }
-
-      shell.searchToggle.textContent = catalogueSearchOpen ? '×' : '🔍';
-      const searchLabel = catalogueSearchOpen ? 'Clear search' : 'Search chats';
-      shell.searchToggle.title = searchLabel;
-      shell.searchToggle.setAttribute('aria-label', searchLabel);
-      shell.searchToggle.classList.toggle('is-clear', catalogueSearchOpen);
-      shell.searchToggle.disabled = locks.searchLocked;
-
-      shell.refresh.disabled = locks.refreshLocked;
-
-      shell.progressBanner.hidden = !banner.visible;
-      if (banner.visible) {
-        shell.progressText.textContent = banner.text;
-        shell.progressCancel.hidden = !banner.cancelable;
-        shell.progressCancel.disabled = false;
-        shell.progressBar.classList.toggle('is-indeterminate', banner.indeterminate);
-        shell.progressBar.style.width = banner.percent === null ? '' : `${banner.percent}%`;
-      }
-
-      shell.advanced.hidden = false;
-      shell.advancedTitle.textContent = `Filters and priorities${Object.entries(preferences.view)
-        .some(([key, value]) => key !== 'onlyUnprefixed' && value) ? ' • active' : ''}`;
-      const viewLabels = {
-        prioritizeAgents: `Prioritize agents and skills (${preferences.prefixes[1]})`,
-        prioritizeIds: 'Prioritize pending IDs',
-        hideCompleted: `Hide completed (${preferences.prefixes[0]})`,
-      };
-      for (const [key, { input, textNode }] of shell.viewOptionControls.entries()) {
-        input.checked = preferences.view[key];
-        input.disabled = locks.viewOptionLocked(key);
-        if (textNode.textContent !== viewLabels[key]) textNode.textContent = viewLabels[key];
-      }
-
-      shell.list.hidden = false;
-      const nextIds = new Set(chats.map((chat) => chat.id));
-      for (const [id, entry] of chatRowNodes.entries()) {
-        if (!nextIds.has(id)) {
-          entry.option.remove();
-          chatRowNodes.delete(id);
+      // Stale notice section
+      const staleCount = staleThreadIds.length;
+      if (staleCount > 0) {
+        if (shell.staleNotice.parentNode !== panel) {
+          panel.insertBefore(shell.staleNotice, shell.filters);
         }
+        if (shell.lastStaleCount !== staleCount) {
+          shell.staleMessage.textContent = `${staleCount} chat${staleCount === 1 ? '' : 's'} no longer exist${staleCount === 1 ? '' : 's'} on Zapia and cannot open.`;
+          shell.lastStaleCount = staleCount;
+        }
+        if (shell.staleCleanBtn.disabled !== locks.mutatingLocked) {
+          shell.staleCleanBtn.disabled = locks.mutatingLocked;
+        }
+      } else if (shell.staleNotice.parentNode === panel) {
+        shell.staleNotice.remove();
+        shell.lastStaleCount = 0;
       }
 
-      if (activeRowMenu && !nextIds.has(activeRowMenu.dataset.chatId)) {
-        closeRowMenu({ restoreFocus: false });
+      // Filters / Search bar section
+      if (shell.lastSearchOpen !== catalogueSearchOpen) {
+        if (catalogueSearchOpen) {
+          for (const chip of shell.filterChipList) {
+            if (chip.parentNode === shell.filters) chip.remove();
+          }
+          if (shell.searchInput.parentNode !== shell.filters) {
+            shell.filters.insertBefore(shell.searchInput, shell.searchBtn);
+          }
+          setButtonGlyph(shell.searchBtn, '×');
+          shell.searchBtn.title = 'Clear search';
+          shell.searchBtn.setAttribute('aria-label', 'Clear search');
+          shell.searchBtn.classList.add('is-clear');
+        } else {
+          if (shell.searchInput.parentNode === shell.filters) shell.searchInput.remove();
+          for (const chip of shell.filterChipList) {
+            if (chip.parentNode !== shell.filters) {
+              shell.filters.insertBefore(chip, shell.searchBtn);
+            }
+          }
+          setButtonGlyph(shell.searchBtn, '🔍');
+          shell.searchBtn.title = 'Search chats';
+          shell.searchBtn.setAttribute('aria-label', 'Search chats');
+          shell.searchBtn.classList.remove('is-clear');
+        }
+        shell.lastSearchOpen = catalogueSearchOpen;
       }
 
-      if (!chats.length) {
-        shell.empty.hidden = false;
-        shell.empty.textContent = chatScanRunning ? 'Loading chats…' : 'No chats found.';
+      if (catalogueSearchOpen) {
+        if (!isSearchComposing && shell.searchInput.value !== catalogueSearchQuery) {
+          shell.searchInput.value = catalogueSearchQuery;
+        }
+        if (shell.searchInput.disabled !== locks.searchLocked) {
+          shell.searchInput.disabled = locks.searchLocked;
+        }
       } else {
-        shell.empty.hidden = true;
-        let cursor = shell.list.firstElementChild;
-        if (cursor === shell.empty) cursor = cursor.nextElementSibling;
-        for (const [rowIndex, chat] of chats.entries()) {
-          let entry = chatRowNodes.get(chat.id);
-          if (!entry) {
-            entry = createChatRowNode(chat);
-            chatRowNodes.set(chat.id, entry);
+        const filtersKey = `${preferencesVersion}|${filtersVersion}`;
+        if (shell.lastFiltersKey !== filtersKey) {
+          shell.unprefixedBtn.classList.toggle('is-active', preferences.view.onlyUnprefixed);
+          shell.unprefixedBtn.setAttribute('aria-pressed', String(preferences.view.onlyUnprefixed));
+          setButtonGlyph(shell.filterButtons.get('prefix-0'), preferences.prefixes[0]);
+          setButtonGlyph(shell.filterButtons.get('prefix-1'), preferences.prefixes[1]);
+          for (const [key, chip] of shell.filterButtons) {
+            const active = activeFilters.has(key);
+            chip.classList.toggle('is-active', active);
+            chip.setAttribute('aria-pressed', String(active));
           }
-          updateChatRowNode(entry, chat, locks, rowIndex);
-          if (cursor === entry.option) {
-            cursor = cursor.nextElementSibling;
-          } else {
-            shell.list.insertBefore(entry.option, cursor);
-          }
+          shell.lastFiltersKey = filtersKey;
         }
       }
 
-      const hasSelection = selectedChatIds.size > 0;
-      shell.actions.hidden = !hasSelection;
-      if (hasSelection) {
-        shell.prefixOk.textContent = `${preferences.prefixes[0]} Prefix (${shortcutLabel(preferences.shortcuts['prefix-check'])})`;
-        shell.prefixYellow.textContent = `${preferences.prefixes[1]} Prefix (${shortcutLabel(preferences.shortcuts['prefix-yellow'])})`;
-        shell.remove.textContent = `Delete (${shortcutLabel(preferences.shortcuts.delete)})`;
-        for (const action of [shell.prefixOk, shell.prefixYellow, shell.remove, shell.clear]) {
-          action.disabled = locks.mutatingLocked;
+      if (shell.lastLocksKey !== locksKey) {
+        shell.unprefixedBtn.disabled = locks.filtersLocked;
+        for (const chip of shell.filterButtons.values()) {
+          chip.disabled = locks.filtersLocked;
         }
-        shell.remove.disabled = locks.mutatingLocked || !selectedChatIds.size;
-        shell.copyContext.textContent = copyProgress ? `Copying ${copyProgress}…` : 'Copy context';
-        shell.copyContext.disabled = locks.copyLocked;
+        shell.searchBtn.disabled = locks.searchLocked;
+        shell.refreshBtn.disabled = locks.refreshLocked;
       }
+
+      syncProgressBanner(shell);
+
+      // View options <details> section
+      const viewOptionsKey = `${preferencesVersion}|${locksKey}`;
+      if (shell.lastViewOptionsKey !== viewOptionsKey) {
+        shell.advancedTitle.textContent = `Filters and priorities${Object.entries(preferences.view)
+          .some(([key, value]) => key !== 'onlyUnprefixed' && value) ? ' • active' : ''}`;
+        const viewLabels = {
+          prioritizeAgents: `Prioritize agents and skills (${preferences.prefixes[1]})`,
+          prioritizeIds: 'Prioritize pending IDs',
+          hideCompleted: `Hide completed (${preferences.prefixes[0]})`,
+          pauseAnimations: 'Pause animations',
+        };
+        for (const [key, control] of shell.viewOptionControls) {
+          control.input.checked = preferences.view[key];
+          control.input.disabled = locks.viewOptionLocked(key);
+          if (control.textNode.nodeValue !== viewLabels[key]) {
+            control.textNode.nodeValue = viewLabels[key];
+          }
+        }
+        shell.lastViewOptionsKey = viewOptionsKey;
+      }
+
+      // Chat list section
+      const workingChatId = activeRowAction?.chatId ?? null;
+      const listKey = `${filteredChatsCacheKey()}|${chatScanRunning}`;
+      if (shell.lastListKey !== listKey) {
+        reconcileChatListRows(shell, chats, locks.rowActionLocked);
+        shell.renderedChats = chats;
+        shell.lastListKey = listKey;
+        shell.lastActiveCatalogueId = activeCatalogueId;
+        shell.lastWorkingChatId = workingChatId;
+        shell.lastSelectedIds = new Set(selectedChatIds);
+        if (shell.initialScrollPending) {
+          shell.list.scrollTop = shell.savedScrollTop;
+          shell.initialScrollPending = false;
+        }
+      } else {
+        if (shell.lastBusy !== locks.rowActionLocked) {
+          for (const record of shell.rowsById.values()) {
+            if (record.busy !== locks.rowActionLocked) {
+              record.busy = locks.rowActionLocked;
+              record.select.disabled = locks.rowActionLocked;
+              record.open.disabled = locks.rowActionLocked;
+              record.menu.disabled = locks.rowActionLocked;
+            }
+          }
+        }
+        if (shell.lastWorkingChatId !== workingChatId) {
+          const prevWorking = shell.lastWorkingChatId ? shell.rowsById.get(shell.lastWorkingChatId) : null;
+          if (prevWorking) patchChatRow(prevWorking, prevWorking.chat, locks.rowActionLocked, prevWorking.rowIndex);
+          const nextWorking = workingChatId ? shell.rowsById.get(workingChatId) : null;
+          if (nextWorking) patchChatRow(nextWorking, nextWorking.chat, locks.rowActionLocked, nextWorking.rowIndex);
+          shell.lastWorkingChatId = workingChatId;
+        }
+        if (shell.lastActiveCatalogueId !== activeCatalogueId) {
+          const prevRecord = shell.lastActiveCatalogueId ? shell.rowsById.get(shell.lastActiveCatalogueId) : null;
+          if (prevRecord) {
+            prevRecord.current = false;
+            prevRecord.el.classList.remove('is-current');
+            prevRecord.open.removeAttribute('aria-current');
+          }
+          const nextRecord = activeCatalogueId ? shell.rowsById.get(activeCatalogueId) : null;
+          if (nextRecord) {
+            nextRecord.current = true;
+            nextRecord.el.classList.add('is-current');
+            nextRecord.open.setAttribute('aria-current', 'page');
+          }
+          shell.lastActiveCatalogueId = activeCatalogueId;
+        }
+        let selectionChanged = false;
+        for (const id of shell.lastSelectedIds) {
+          if (!selectedChatIds.has(id)) {
+            selectionChanged = true;
+            const record = shell.rowsById.get(id);
+            if (record && record.selected) {
+              record.selected = false;
+              record.select.checked = false;
+            }
+          }
+        }
+        for (const id of selectedChatIds) {
+          if (!shell.lastSelectedIds.has(id)) {
+            selectionChanged = true;
+            const record = shell.rowsById.get(id);
+            if (record && !record.selected) {
+              record.selected = true;
+              record.select.checked = true;
+            }
+          }
+        }
+        if (selectionChanged) {
+          shell.lastSelectedIds = new Set(selectedChatIds);
+        }
+      }
+
+      // Bottom actions section
+      const actionsVisible = selectedChatIds.size > 0;
+      if (actionsVisible) {
+        if (shell.actions.parentNode !== panel) {
+          panel.append(shell.actions);
+        }
+        if (shell.lastActionsPrefsVersion !== preferencesVersion) {
+          shell.prefixOk.textContent = `${preferences.prefixes[0]} Prefix (${shortcutLabel(preferences.shortcuts['prefix-check'])})`;
+          shell.prefixYellow.textContent = `${preferences.prefixes[1]} Prefix (${shortcutLabel(preferences.shortcuts['prefix-yellow'])})`;
+          shell.removeBtn.textContent = `Delete (${shortcutLabel(preferences.shortcuts.delete)})`;
+          shell.lastActionsPrefsVersion = preferencesVersion;
+        }
+        if (shell.lastLocksKey !== locksKey || !shell.lastActionsVisible) {
+          for (const action of [shell.prefixOk, shell.prefixYellow, shell.removeBtn, shell.clearBtn]) {
+            action.disabled = locks.mutatingLocked;
+          }
+          shell.removeBtn.disabled = locks.mutatingLocked || !selectedChatIds.size;
+        }
+        if (shell.lastCopyProgress !== copyProgress || shell.lastLocksKey !== locksKey) {
+          shell.copyContextBtn.textContent = copyProgress ? `Copying ${copyProgress}…` : 'Copy context';
+          shell.copyContextBtn.disabled = locks.copyLocked;
+          shell.lastCopyProgress = copyProgress;
+        }
+      } else if (shell.actions.parentNode === panel) {
+        shell.actions.remove();
+      }
+      shell.lastActionsVisible = actionsVisible;
+      shell.lastBusy = locks.rowActionLocked;
+      shell.lastLocksKey = locksKey;
     } finally {
-      if (focusSnapshot) {
-        const active = document.activeElement;
-        const activeStillValid = !requestedFocusKey
-          && active
-          && panel.contains(active)
-          && !active.disabled
-          && !active.hidden
-          && !active.closest?.('[hidden]')
-          && (active.dataset?.focusKey ?? active.getAttribute?.('data-focus-key')) === focusSnapshot.key;
-        if (!activeStillValid) {
-          restoreFocusSnapshot(panel, focusSnapshot, { minimized });
+      if (requestedFocusKey) {
+        restoreFocusSnapshot(
+          panel,
+          {
+            key: requestedFocusKey,
+            rowRole: parseRowFocusKey(requestedFocusKey)?.role ?? null,
+            rowIndex: capturedFocus?.rowIndex ?? -1,
+            selectionStart: null,
+            selectionEnd: null,
+            selectionDirection: null,
+          },
+          { minimized },
+        );
+      } else if (capturedFocus) {
+        const focusLost = !previousActive
+          || !panel.contains(previousActive)
+          || Boolean(previousActive.disabled)
+          || Boolean(previousActive.hidden)
+          || Boolean(previousActive.closest?.('[hidden]'))
+          || (minimized && capturedFocus.key !== 'panel:minimize');
+        if (focusLost) {
+          restoreFocusSnapshot(panel, capturedFocus, { minimized });
         }
       }
     }
@@ -4725,8 +6661,8 @@
 
   function removeManagerPanel() {
     closeRowMenu();
+    panelShell?.panel.remove();
     panelShell = null;
-    chatRowNodes.clear();
     document.querySelector(
       '[data-zapia-manager-panel]',
     )?.remove();
@@ -4811,21 +6747,23 @@
     selectedChatIds.delete(id);
     if (activeCatalogueId === id) activeCatalogueId = null;
   }
-  function syncNativeSidebarLayout() {
-    const panel = document.querySelector('[data-zapia-manager-panel]');
-    if (!panel) return;
-    const viewport = getChatViewport();
-    if (nativeNavigationAtHome(viewport)) {
-      sidebarTopOffset = viewport.top - viewport.navRect.top;
+  function readNativeSidebarLayoutPlan({
+    viewport = getChatViewport(),
+    navAtHome = undefined,
+    radarOpen = isRadarOverlayOpen(),
+    renameMenuActionRect = undefined,
+    buttonNodes = null,
+    requirePanel = false,
+  } = {}) {
+    if (requirePanel && !(panelShell?.panel ?? document.querySelector('[data-zapia-manager-panel]'))) {
+      return null;
     }
-    if (activeCatalogueUrl !== location.href) {
-      activeCatalogueUrl = location.href;
-      if (!chatActionDepth) activeCatalogueId = null;
-    }
+    const atHome = navAtHome !== undefined ? navAtHome : nativeNavigationAtHome(viewport);
+    const nextSidebarTopOffset = atHome && viewport ? viewport.top - viewport.navRect.top : sidebarTopOffset;
     const bounds = viewport
       ? sidebarPlacement(
         viewport.navRect,
-        viewport.nav ? sidebarTopOffset : viewport.top - viewport.navRect.top,
+        viewport.nav ? nextSidebarTopOffset : viewport.top - viewport.navRect.top,
         viewport.bottom,
         innerWidth,
         innerHeight,
@@ -4835,27 +6773,60 @@
     const nativeEntry = focused instanceof Element
       && !focused.closest('[data-zapia-manager-control]')
       && isEditableTarget(focused)
-      && viewport
+      && Boolean(viewport)
       && focused.getBoundingClientRect().left < viewport.navRect.right;
-    const action = visibleMenuAction(MENU_RENAME_ACTION);
-    const menuOverlaps = Boolean(bounds && action && rectanglesOverlap(bounds, action.getBoundingClientRect()));
-    panel.classList.toggle('is-sidebar-hidden', !bounds || isRadarOverlayOpen() || nativeEntry || menuOverlaps);
-    if (bounds) {
+    let actionRect = renameMenuActionRect;
+    if (actionRect === undefined) {
+      const action = visibleMenuAction(MENU_RENAME_ACTION, buttonNodes);
+      actionRect = action ? action.getBoundingClientRect() : null;
+    }
+    const menuOverlaps = Boolean(bounds && actionRect && rectanglesOverlap(bounds, actionRect));
+    const hidden = !bounds || radarOpen || nativeEntry || menuOverlaps;
+    const shouldScrollHome = Boolean(
+      viewport?.nav && !preferences.panel.minimized && !atHome && !nativeEntry && !radarOpen
+      && !sidebarHomePending && !chatScanRunning && !chatActionDepth,
+    );
+    return {
+      atHome,
+      nextSidebarTopOffset,
+      bounds,
+      hidden,
+      shouldScrollHome,
+    };
+  }
+
+  function applyNativeSidebarLayoutPlan(plan) {
+    if (!plan) return;
+    const panel = document.querySelector('[data-zapia-manager-panel]');
+    if (!panel) return;
+    if (plan.atHome) {
+      sidebarTopOffset = plan.nextSidebarTopOffset;
+    }
+    if (activeCatalogueUrl !== location.href) {
+      activeCatalogueUrl = location.href;
+      if (!chatActionDepth) activeCatalogueId = null;
+    }
+    panel.classList.toggle('is-sidebar-hidden', plan.hidden);
+    if (plan.bounds) {
       for (const [name, value] of Object.entries({
-        left: `${bounds.left}px`, top: `${bounds.top}px`,
-        width: `${bounds.width}px`, height: `${bounds.height}px`,
+        left: `${plan.bounds.left}px`, top: `${plan.bounds.top}px`,
+        width: `${plan.bounds.width}px`, height: `${plan.bounds.height}px`,
       })) {
         if (panel.style[name] !== value) panel.style[name] = value;
       }
     }
-    if (viewport?.nav && !preferences.panel.minimized && !nativeNavigationAtHome(viewport) && !nativeEntry && !isRadarOverlayOpen()
-      && !sidebarHomePending && !chatScanRunning && !chatActionDepth) {
+    if (plan.shouldScrollHome) {
       sidebarHomePending = true;
       void scrollSidebarToTop().catch((error) => toast(error.message, 'error')).finally(() => {
         sidebarHomePending = false;
         if (!lifetime.signal.aborted) syncNativeSidebarLayout();
       });
     }
+  }
+
+  function syncNativeSidebarLayout() {
+    const plan = readNativeSidebarLayoutPlan({ requirePanel: true });
+    applyNativeSidebarLayoutPlan(plan);
   }
 
   function installSidebarWheelGuard() {
@@ -4870,46 +6841,98 @@
     }, { capture: true, passive: false, signal: lifetime.signal });
   }
 
-  function mountControls() {
-    if (lifetime.signal.aborted) return;
-    syncNativeSidebarLayout();
+  function readMountControlsPlan({
+    viewport = getChatViewport(),
+    focusedTextEntry = hasFocusedTextEntry(),
+    radarOpen = isRadarOverlayOpen(),
+    sidebarLayoutPlan = null,
+  } = {}) {
+    const previousScroll = document.querySelector('[data-zapia-manager-panel] .zapia-manager-chat-list')?.scrollTop ?? null;
+    const layoutPlan = sidebarLayoutPlan ?? readNativeSidebarLayoutPlan({ viewport, radarOpen });
+    if (focusedTextEntry || radarOpen) {
+      return {
+        blocked: true,
+        viewport,
+        layoutPlan,
+        previousScroll,
+      };
+    }
 
-    if (apiSession && !chatScanStarted && !chatScanRunning && chatActionDepth === 0 && !getChatViewport()?.nav) {
+    const hasAccessibilityPlaceholder = Boolean(
+      document.querySelector('flt-semantics-placeholder[aria-label="Enable accessibility"]'),
+    );
+    const rowRects = new Map();
+    const rows = discoverChatRows(viewport, true, rowRects);
+    const hoverActionOpen = hasChatHoverAction(viewport);
+    captureNativeSections(viewport);
+    const groupOrigins = new Map();
+    const rowRecords = !chatScanRunning && !hoverActionOpen
+      ? rows.map((row) => nativeChatRecord(row, rowRects, groupOrigins))
+      : null;
+
+    return {
+      blocked: false,
+      viewport,
+      layoutPlan,
+      previousScroll,
+      hasAccessibilityPlaceholder,
+      rows,
+      hoverActionOpen,
+      rowRecords,
+    };
+  }
+
+  function applyMountControlsPlan(plan, { forceRender = false } = {}) {
+    if (!plan || lifetime.signal.aborted) return;
+    const {
+      blocked,
+      viewport,
+      layoutPlan,
+      previousScroll,
+      hasAccessibilityPlaceholder,
+      rows,
+      hoverActionOpen,
+      rowRecords,
+    } = plan;
+
+    if (apiSession && !chatScanStarted && !chatScanRunning && chatActionDepth === 0 && !viewport?.nav) {
       chatScanStarted = true;
       void scanAllChats().catch((error) => toast(error.message, 'error'));
     }
 
-    if (
-      hasFocusedTextEntry()
-      || isRadarOverlayOpen()
-    ) {
+    if (blocked) {
+      if (forceRender) {
+        renderManagerPanel({ skipLayoutSync: true, previousScroll });
+      }
+      applyNativeSidebarLayoutPlan(layoutPlan);
       return;
     }
 
-    enableFlutterSemantics();
-
-    const viewport = getChatViewport();
-    const rows = discoverChatRows(viewport);
-    const hoverActionOpen = hasChatHoverAction(viewport);
-    captureNativeSections(viewport);
+    if (hasAccessibilityPlaceholder) {
+      enableFlutterSemantics();
+    }
 
     if (!shouldShowChatManager(rows) && !knownChats.length) {
       if (!hoverActionOpen) {
         removeManagerPanel();
+      } else {
+        applyNativeSidebarLayoutPlan(layoutPlan);
       }
-
       return;
     }
 
     if (hoverActionOpen) {
-      if (knownChats.length) renderManagerPanel();
+      if (knownChats.length) {
+        renderManagerPanel({ skipLayoutSync: true, previousScroll });
+      }
+      applyNativeSidebarLayoutPlan(layoutPlan);
       return;
     }
 
-    if (!chatScanRunning) {
+    if (!chatScanRunning && rowRecords) {
       const merged = mergeChatList(
         knownChats,
-        rows.map(nativeChatRecord).filter(isOnServer),
+        rowRecords.filter(isOnServer),
       );
 
       if (merged.length !== knownChats.length
@@ -4923,7 +6946,13 @@
       void scanAllChats().catch((error) => toast(error.message, 'error'));
     }
 
-    renderManagerPanel();
+    renderManagerPanel({ skipLayoutSync: true, previousScroll });
+    applyNativeSidebarLayoutPlan(layoutPlan);
+  }
+
+  function mountControls() {
+    if (lifetime.signal.aborted) return;
+    applyMountControlsPlan(readMountControlsPlan());
   }
 
   function scheduleMount() {
@@ -4937,135 +6966,12 @@
     });
   }
 
-  function installStyles() {
-    const style = document.createElement('style');
+  function installStyles(doc = document) {
+    const style = doc.createElement('style');
     style.dataset.zapiaManagerStyle = 'true';
-    style.textContent = `
-      .zapia-manager-sidebar {
-        position: fixed; z-index: 2147483647 !important; box-sizing: border-box;
-        display: flex; flex-direction: column; overflow: hidden;
-        left: 0; top: 0; width: 280px; max-height: calc(100vh - 80px);
-        border: 0; border-right: 1px solid #272929; border-radius: 0;
-        background: #181919; color: #f2f3f3;
-        font: 13px/1.35 Inter, system-ui, sans-serif; pointer-events: auto !important;
-      }
-      .zapia-manager-sidebar.is-sidebar-hidden { visibility: hidden; pointer-events: none !important; }
-      .zapia-manager-sidebar [hidden] { display: none !important; }
-      .zapia-manager-sidebar.is-minimized { height: auto !important; overflow: visible; border: 0; border-right: 1px solid transparent; background: transparent; pointer-events: none !important; }
-      .zapia-manager-sidebar.is-minimized .zapia-manager-panel-heading { justify-content: flex-end; }
-      .zapia-manager-sidebar.is-minimized .zapia-manager-panel-heading-copy,
-      .zapia-manager-sidebar.is-minimized .zapia-manager-settings-trigger { display: none; }
-      .zapia-manager-sidebar.is-minimized .zapia-manager-panel-heading-actions,
-      .zapia-manager-sidebar.is-minimized .zapia-manager-minimize-trigger { pointer-events: auto !important; }
-      .zapia-manager-panel-heading-copy { display: flex; align-items: baseline; gap: 6px; min-width: 0; }
-      .zapia-manager-panel-heading-copy strong { font-size: 13px; font-weight: 600; color: #f2f3f3; }
-      .zapia-manager-panel-heading-copy span { font-size: 11px; color: #a4abaa; }
-      .zapia-manager-panel-heading { flex: 0 0 auto; display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 2px 22px 14px 12px; min-block-size: 32px; }
-      .zapia-manager-filters { flex: 0 0 auto; display: flex; align-items: center; gap: 6px; padding: 0 12px 8px; border-bottom: 1px solid #292b2b; }
-      .zapia-manager-filter-chips { display: flex; align-items: center; gap: 6px; flex: 0 0 auto; }
-      .zapia-manager-progress-banner { flex: 0 0 auto; display: flex; flex-direction: column; gap: 6px; padding: 8px 12px; background: #19312d; border-bottom: 1px solid #294641; color: #e3f5f1; font-size: 12px; }
-      .zapia-manager-progress-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; min-inline-size: 0; }
-      .zapia-manager-progress-text { flex: 1 1 auto; min-inline-size: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 500; }
-      .zapia-manager-progress-cancel { flex: 0 0 auto; min-block-size: 22px; padding: 2px 8px; border-radius: 5px; border: 1px solid #3c5d57; background: #181919; color: #cbd4dc; font-size: 11px; line-height: 1.2; }
-      .zapia-manager-progress-cancel:hover:not(:disabled) { background: #262b2b; color: #f2f3f3; border-color: #5b7f78; }
-      .zapia-manager-progress-track { inline-size: 100%; block-size: 3px; border-radius: 999px; background: #293635; overflow: hidden; }
-      .zapia-manager-progress-bar { block-size: 100%; inline-size: 40%; border-radius: 999px; background: #14b8a6; transition: width 160ms ease; }
-      .zapia-manager-progress-bar.is-indeterminate { inline-size: 42%; animation: zapia-manager-progress-slide 1.2s ease-in-out infinite; }
-      @keyframes zapia-manager-progress-slide { 0% { transform: translateX(-100%); } 100% { transform: translateX(260%); } }
-      .zapia-manager-button { border: 1px solid #373b3b; border-radius: 6px; background: transparent; color: inherit; cursor: pointer; font: inherit; min-block-size: 28px; padding: 4px 7px; pointer-events: auto !important; }
-      .zapia-manager-button:hover:not(:disabled) { background: #2a2e2e; }
-      .zapia-manager-button:focus-visible { outline: 2px solid #32bfa6; outline-offset: 2px; }
-      .zapia-manager-button:disabled { opacity: .45; cursor: default; }
-      .zapia-manager-settings-trigger, .zapia-manager-minimize-trigger { border: 0; font-size: 13px; color: #b3baba; padding: 0; min-block-size: 22px; line-height: 1; }
-      .zapia-manager-minimize-trigger { display: inline-flex; align-items: center; justify-content: center; inline-size: 24px; block-size: 24px; }
-      .zapia-manager-settings-trigger { padding: 2px 4px; }
-      .zapia-manager-filter { min-inline-size: 32px; font-size: 12px; min-block-size: 26px; }
-      .zapia-manager-filter.is-active { background: #24443d; border-color: #34a38d; }
-      .zapia-manager-search { margin-inline-start: auto; min-block-size: 26px; min-inline-size: 28px; }
-      .zapia-manager-search.is-clear { margin-inline-start: 0; }
-      .zapia-manager-search-input { box-sizing: border-box; flex: 1 1 auto; min-inline-size: 0; border: 1px solid #454d4b; border-radius: 6px; background: #242828; color: inherit; font: inherit; padding: 4px 7px; }
-      .zapia-manager-search-input:focus-visible { outline: 2px solid #32bfa6; outline-offset: 1px; }
-      .zapia-manager-refresh { min-block-size: 26px; min-inline-size: 28px; }
-      .zapia-manager-view-options { flex: 0 0 auto; padding: 0 12px 4px; border-bottom: 1px solid #292b2b; font-size: 11px; color: #cbd4dc; }
-      .zapia-manager-view-options summary { cursor: pointer; padding: 4px 0; color: #b3baba; user-select: none; }
-      .zapia-manager-view-options label { display: flex; align-items: center; gap: 7px; padding: 3px 0; line-height: 1.3; }
-      .zapia-manager-view-options label:has(input:disabled) { opacity: .5; }
-      .zapia-manager-view-options input { flex: 0 0 auto; inline-size: 14px; block-size: 14px; margin: 0; accent-color: #32bfa6; }
-      .zapia-manager-chat-list { flex: 1 1 auto; min-block-size: 0; overflow: auto; overscroll-behavior: contain; padding: 4px 6px 8px; scrollbar-width: thin; scrollbar-color: #4e5553 transparent; }
-      .zapia-manager-chat-option { display: flex; align-items: center; gap: 7px; padding: 2px 6px; min-inline-size: 0; border-radius: 7px; user-select: text; }
-      .zapia-manager-chat-option:hover, .zapia-manager-chat-option.is-current { background: #2a2e2e; }
-      .zapia-manager-chat-option.is-working { background: #252b2b; }
-      .zapia-manager-chat-option.is-working .zapia-manager-chat-title { color: #4fdbc8; }
-      .zapia-manager-row-status { flex: 0 0 auto; font-size: 11px; color: #a4abaa; white-space: nowrap; }
-      .zapia-manager-chat-option input { flex: 0 0 auto; inline-size: 14px; block-size: 14px; margin: 0; accent-color: #32bfa6; }
-      .zapia-manager-chat-title { flex: 1 1 auto; min-inline-size: 0; text-align: left; border: 0; padding: 8px 0; overflow-wrap: anywhere; user-select: text; font-size: 12px; line-height: 1.4; }
-      .zapia-manager-chat-title:hover:not(:disabled) { background: transparent; }
-      .zapia-manager-unread { flex: 0 0 auto; min-inline-size: 18px; padding: 0 6px; border-radius: 9px; background: #1f8f7a; color: #e9fffa; font-size: 11px; font-weight: 700; line-height: 18px; text-align: center; box-sizing: border-box; }
-      .zapia-manager-unread-filter { color: #2fb59b; }
-      .zapia-manager-pending { flex: 0 0 auto; inline-size: 18px; text-align: center; font-size: 15px; line-height: 18px; color: #8fa3b3; animation: zapia-manager-spin 1.4s linear infinite; }
-      @keyframes zapia-manager-spin { to { transform: rotate(360deg); } }
-      .zapia-manager-chat-menu { flex: 0 0 auto; border: 0; padding: 0 2px; min-inline-size: 20px; opacity: 0; }
-      .zapia-manager-chat-option:hover .zapia-manager-chat-menu,
-      .zapia-manager-chat-option:focus-within .zapia-manager-chat-menu,
-      .zapia-manager-chat-menu[aria-expanded="true"] { opacity: 1; }
-      .zapia-manager-row-menu {
-        position: fixed; z-index: 2147483647; display: flex; flex-direction: column;
-        min-inline-size: 148px; background: #1e2020; border: 1px solid #373b3b;
-        border-radius: 8px; box-shadow: 0 8px 24px #000a; padding: 4px; gap: 2px;
-        font: 13px/1.35 Inter, system-ui, sans-serif; pointer-events: auto !important;
-      }
-      .zapia-manager-row-menu button {
-        display: flex; align-items: center; justify-content: flex-start;
-        inline-size: 100%; border: 0; border-radius: 5px; background: transparent;
-        color: #f2f3f3; padding: 6px 10px; font-size: 12px; text-align: left;
-        cursor: pointer; min-block-size: 26px;
-      }
-      .zapia-manager-row-menu button:hover:not(:disabled),
-      .zapia-manager-row-menu button:focus { background: #2a2e2e; }
-      .zapia-manager-row-menu button:focus-visible { outline: 2px solid #32bfa6; outline-offset: -2px; }
-      .zapia-manager-row-menu button:disabled { opacity: .45; cursor: default; }
-      .zapia-manager-row-menu button.is-danger { color: #f28b82; }
-      .zapia-manager-row-menu button.is-danger:hover:not(:disabled),
-      .zapia-manager-row-menu button.is-danger:focus { background: #4a2222; }
-      .zapia-manager-empty { display: block; padding: 12px 8px; color: #a4abaa; }
-      .zapia-manager-panel-actions { flex: 0 0 auto; display: grid; grid-template-columns: 1fr 1fr; gap: 5px; padding: 8px; border-top: 1px solid #292b2b; font-size: 11px; }
-      .zapia-manager-settings { z-index: 2147483647; inline-size: min(360px, calc(100vw - 32px)); border: 1px solid #454d4b; border-radius: 10px; background: #181919; color: #f2f3f3; box-shadow: 0 16px 40px #0008; font: 14px/1.35 Inter, system-ui, sans-serif; }
-      .zapia-manager-settings::backdrop { background: #0009; }
-      .zapia-manager-settings h2 { margin: 0 0 12px; font-size: 16px; }
-      .zapia-manager-settings-fields { display: grid; gap: 10px; }
-      .zapia-manager-settings label { display: grid; gap: 4px; color: #cbd4dc; font-size: 12px; }
-      .zapia-manager-settings input { box-sizing: border-box; inline-size: 100%; border: 1px solid #454d4b; border-radius: 5px; background: #242828; color: #f2f3f3; font: inherit; padding: 7px; }
-      .zapia-manager-settings-feedback { display: block; min-block-size: 18px; margin-top: 8px; color: #f0b65a; font-size: 12px; }
-      .zapia-manager-settings-actions { display: flex; justify-content: flex-end; gap: 7px; margin-top: 14px; }
-      .zapia-manager-settings-hidden-section { margin-top: 14px; padding-top: 10px; border-top: 1px solid #373b3b; }
-      .zapia-manager-settings-hidden-section h3 { margin: 0 0 8px; font-size: 13px; color: #f0b65a; }
-      .zapia-manager-settings-hidden-list { display: grid; gap: 6px; max-block-size: 140px; overflow: auto; }
-      .zapia-manager-settings-hidden-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; font-size: 12px; padding: 3px 0; border-bottom: 1px dashed #2a2e2e; }
-      .zapia-manager-settings-hidden-row span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-inline-size: 200px; }
-      .zapia-manager-toast { position: fixed; z-index: 2147483647 !important; right: 16px; bottom: 16px; max-inline-size: min(420px, calc(100vw - 32px)); padding: 10px; border-radius: 6px; background: #222; color: #fff; font: 14px system-ui, sans-serif; pointer-events: auto !important; }
-      .zapia-manager-toast-error { background: #9f1d1d; }
-      .zapia-manager-toast-warning { background: #7b5600; }
-      .zapia-manager-chat-info-copy-feedback { position: fixed; z-index: 2147483647 !important; transform: translateX(-50%); border: 1px solid #44c29d; border-radius: 999px; background: #164f42; color: #e9fffa; box-shadow: 0 4px 14px #0009; padding: 6px 10px; font: 600 12px system-ui, sans-serif; pointer-events: none !important; }
-      .zapia-manager-chat-info-copy-button { position: fixed; z-index: 2147483647 !important; border: 1px solid #373b3b; border-radius: 6px; background: #181919; color: #f2f3f3; font: 600 12px/1.2 Inter, system-ui, sans-serif; padding: 4px 8px; min-block-size: 26px; box-shadow: 0 2px 10px #0006; pointer-events: auto !important; }
-      .zapia-manager-chat-info-copy-button:hover:not(:disabled) { background: #2a2e2e; }
-      .zapia-manager-chat-info-copy-button:focus-visible { outline: 2px solid #32bfa6; outline-offset: 2px; }
-      flt-semantics[role="group"], flt-semantics[role="group"] * {
-        -webkit-user-select: text !important; user-select: text !important;
-      }
-      .zapia-manager-chat-id { position: fixed; z-index: 2147483647 !important; display: flex; overflow: hidden; max-inline-size: min(420px, calc(100vw - 32px)); border: 1px solid #31b8a4; border-radius: 999px; background: #1f554e; box-shadow: 0 2px 0 #000; pointer-events: auto !important; }
-      .zapia-manager-chat-id-apply, .zapia-manager-chat-id-dismiss { border: 0; background: transparent; color: #fff; font: 600 14px system-ui, sans-serif; cursor: pointer; }
-      .zapia-manager-chat-id-apply { overflow: hidden; padding: 8px 12px; text-overflow: ellipsis; white-space: nowrap; }
-      .zapia-manager-chat-id-apply:disabled { cursor: wait; opacity: .6; }
-      .zapia-manager-chat-id-dismiss { flex: 0 0 32px; border-inline-start: 1px solid rgba(255,255,255,.28); font-size: 22px; line-height: 1; }
-      .zapia-manager-chat-id-dismiss:hover, .zapia-manager-chat-id-dismiss:focus-visible { background: rgba(0,0,0,.22); outline: 0; }
-      .zapia-manager-stale-notice { flex: 0 0 auto; display: flex; align-items: center; gap: 8px; padding: 6px 8px; font-size: 11px; background: #3a2e12; color: #f0d9a0; border-bottom: 1px solid #292b2b; }
-      .zapia-manager-stale-notice span { flex: 1; min-width: 0; }
-      .zapia-manager-copy-context { grid-column: 1 / -1; }
-      .zapia-manager-settings input[type="checkbox"] { inline-size: auto; justify-self: start; }
-      .zapia-manager-context-dialog { inline-size: min(640px, calc(100vw - 32px)); }
-      .zapia-manager-context-text { box-sizing: border-box; inline-size: 100%; block-size: min(50vh, 320px); border: 1px solid #454d4b; border-radius: 5px; background: #242828; color: #f2f3f3; font: 12px/1.4 ui-monospace, monospace; padding: 8px; resize: none; }
-    `;
-    document.head.append(style);
+    style.textContent = SIDEBAR_STYLES;
+    doc.head.append(style);
+    return style;
   }
 
   const THREAD_CACHE_DB = 'basechatsbox';
@@ -5073,6 +6979,7 @@
   const STALE_BACKUP_KEY = 'zapia_manager_stale_thread_backup_v1';
   const threadPages = new Map();
   let unreadByThreadId = new Map();
+  let unreadVersion = 0;
   let titleIndexCache = null;
   let staleThreadIds = [];
   let staleCheckScheduled = false;
@@ -5080,6 +6987,7 @@
   const REPLY_STATUS_DB = 'threadreplystatusbox';
   let pendingThreadIds = new Set();
   let pendingTitleKeys = new Set();
+  let pendingVersion = 0;
   let threadsVersion = 0;
   let reconciledKey = '';
   let serverKeysCache = { version: -1, keys: null };
@@ -5099,14 +7007,17 @@
     return next;
   }
 
-  function syncOpenThreadRead() {
+  function syncOpenThreadRead({ deferRender = false } = {}) {
     const id = new URL(location.href).searchParams.get('pulsusNumber');
-    if (!id || id === routeThreadId) return;
+    if (!id || id === routeThreadId) return false;
     routeThreadId = id;
     if ((unreadByThreadId.get(id) ?? 0) > 0) {
       unreadByThreadId = mergeUnreadCounts(unreadByThreadId, [], { openId: id });
-      renderManagerPanel();
+      unreadVersion += 1;
+      if (!deferRender) renderManagerPanel();
+      return true;
     }
+    return false;
   }
   const SESSION_PARAMS = ['contact_number', 'device_id', 'user_email', 'auth_token'];
   let apiSession = null;
@@ -5162,6 +7073,7 @@
         openId: new URL(location.href).searchParams.get('pulsusNumber'),
       },
     );
+    unreadVersion += 1;
     if (!request.unreadOnly) {
       threadPages.set(request.before, {
         before: request.before,
@@ -5318,26 +7230,33 @@
     return !keys || keys.has(matchKey(chat.title));
   }
 
+  let untitledRefreshPending = false;
+
   function reconcileCatalogue({ allowDuringScan = false } = {}) {
     if ((!allowDuringScan && chatScanRunning) || chatActionDepth > 0) return;
+    const key = `${chatListVersion}:${threadsVersion}`;
+    if (key === reconciledKey && !untitledRefreshPending) return;
+    const server = threadListFromPages([...threadPages.values()]);
+    const keys = server ? serverLabelKeys() : null;
     // Zapia delivers the generated title without refetching the list, so ask for it ourselves
     // while a new chat is untitled (every 4 s, at most 40 times).
-    if (threadListFromPages([...threadPages.values()]) && !serverLabelKeys()) {
+    if (server && !keys) {
+      untitledRefreshPending = true;
       if (apiSession && untitledRefreshes < 40 && Date.now() - lastUntitledRefresh >= 4000) {
         untitledRefreshes += 1;
         lastUntitledRefresh = Date.now();
         void fetchThreadChain().catch(() => {});
       }
-    } else {
-      untitledRefreshes = 0;
+      if (key === reconciledKey) return;
+      chainAttempts = 0;
+      reconciledKey = key;
+      return;
     }
-    const key = `${chatListVersion}:${threadsVersion}`;
-    if (key === reconciledKey) return;
-    const server = threadListFromPages([...threadPages.values()]);
-    if (!server) return;
+    untitledRefreshPending = false;
+    untitledRefreshes = 0;
+    if (key === reconciledKey || !server) return;
     chainAttempts = 0;
     reconciledKey = key;
-    if (!serverLabelKeys()) return;
 
     const { next, dropped } = reconcileChatList(knownChats, server.values());
     const signature = (list) => list.map((chat) => `${chat.id}|${chat.pinned}|${chat.threadId ?? ''}|${chat.duplicate ? 1 : 0}`).join('\n');
@@ -5393,6 +7312,7 @@
     if (lifetime.signal.aborted || signature === pendingSignature()) return;
     pendingThreadIds = next;
     pendingTitleKeys = titles;
+    pendingVersion += 1;
     renderManagerPanel();
   }
 
@@ -5648,29 +7568,42 @@
   }
 
   function showContextDialog(text) {
-    const dialog = document.createElement('dialog');
-    dialog.className = 'zapia-manager-settings zapia-manager-context-dialog';
-    dialog.dataset.zapiaManagerControl = 'true';
-    protectManagedSurface(dialog);
+    const managed = createManagedDialog({
+      title: 'Chat context ready',
+      className: 'zapia-manager-context-dialog',
+    });
+    const { dialog, heading, feedback, idPrefix } = managed;
 
-    const heading = document.createElement('h2');
-    heading.textContent = 'Chat context ready';
+    const textareaId = `${idPrefix}-context-text`;
+    const label = document.createElement('label');
+    label.className = 'zapia-manager-context-label';
+    label.htmlFor = textareaId;
+    label.textContent = 'Chat context transcript';
+
     const area = document.createElement('textarea');
+    area.id = textareaId;
     area.className = 'zapia-manager-context-text';
+    applyUserContentLang(area);
     area.readOnly = true;
     area.value = text;
+
     const actions = document.createElement('div');
     actions.className = 'zapia-manager-settings-actions';
-    const copy = button('Copy', 'Copy the context to the clipboard', async () => {
-      await navigator.clipboard.writeText(text);
-      toast('Copied to the clipboard.');
+    const copy = textButton('Copy', 'Copy the context to the clipboard', async () => {
+      try {
+        await navigator.clipboard.writeText(text);
+        managed.announce('Copied to the clipboard.', 'info');
+      } catch (error) {
+        managed.announce(
+          error?.message || 'Could not copy to the clipboard.',
+          'error',
+        );
+      }
     });
-    const close = button('Close', 'Close this window', () => dialog.close());
-    dialog.addEventListener('close', () => dialog.remove(), { once: true });
+    const close = textButton('Close', 'Close this window', () => managed.close());
     actions.append(close, copy);
-    dialog.append(heading, area, actions);
-    document.body.append(dialog);
-    dialog.showModal();
+    dialog.append(heading, label, area, feedback, actions);
+    managed.open();
     area.select();
   }
 
@@ -5692,8 +7625,8 @@
       for (const [index, chat] of chats.entries()) {
         if (signal.aborted) throw createAbortError('Copy canceled.');
         copyState = { chatIndex: index + 1, totalChats: chats.length, page: 1 };
-        copyProgress = formatCopyProgress(copyState);
-        renderManagerPanel();
+        copyProgress = `${index + 1}/${chats.length}`;
+        updateCopyProgress();
         const threadIds = chat.threadId ? [chat.threadId] : threadIdsForTitle(chat.title);
         if (!threadIds.length) {
           missing.push(chat.title);
@@ -5706,8 +7639,7 @@
               signal,
               onPage: (page) => {
                 copyState = { chatIndex: index + 1, totalChats: chats.length, page };
-                copyProgress = formatCopyProgress(copyState);
-                renderManagerPanel();
+                updateCopyProgress();
               },
             }),
             preferences.copy.includeActivity,
@@ -5727,7 +7659,7 @@
       copyAbortController = null;
       copyState = null;
       copyProgress = '';
-      renderManagerPanel();
+      updateCopyProgress();
     }
 
     if (aborted) return;
@@ -5747,6 +7679,28 @@
     );
   }
 
+  function cancelSyncLoopTimer() {
+    if (syncLoopTimer !== null) {
+      window.clearTimeout(syncLoopTimer);
+      ownedTimeouts.delete(syncLoopTimer);
+      syncLoopTimer = null;
+    }
+  }
+
+  function installVisibilitySync() {
+    document.addEventListener('visibilitychange', () => {
+      if (lifetime.signal.aborted) return;
+      if (document.hidden) {
+        cancelSyncLoopTimer();
+        cancelBrowserTabTitleTimer();
+        return;
+      }
+      reconcileCatalogue();
+      void refreshPendingReplies();
+      syncLoop();
+    }, { signal: lifetime.signal });
+  }
+
   function boot() {
     if (!location.pathname.startsWith('/chat')) return;
     console.info('[Zapia Manager] started', { version: SCRIPT_VERSION, path: location.pathname });
@@ -5754,8 +7708,14 @@
     enableFlutterSemantics();
     releaseFlutterTapOverlay();
     installStyles();
+    notificationCenter.mount();
     installChatInfoTitleCopy();
-    if (isChatInfoPath(location.pathname)) return;
+    if (isChatInfoPath(location.pathname)) {
+      every(() => {
+        if (!document.hidden) syncChatInfoTitleCopyButton();
+      }, 500);
+      return;
+    }
 
     installKeyboardShortcuts();
     installMessageClickGuard();
@@ -5763,23 +7723,75 @@
     installRadarProtection();
     installRadarKeyboardNavigation();
     installBrowserTabTitleSync();
-    every(refreshPendingReplies, 2000);
-    every(reconcileCatalogue, 1000);
-    void refreshPendingReplies();
+    every(() => {
+      if (!document.hidden) void refreshPendingReplies();
+    }, 2000);
+    every(() => {
+      if (!document.hidden) reconcileCatalogue();
+    }, 1000);
+    if (!document.hidden) void refreshPendingReplies();
     if (knownChats.length) renderManagerPanel();
     installSidebarWheelGuard();
-    syncNativeSidebarLayout();
+    installVisibilitySync();
     syncLoop();
   }
 
   function syncLoop() {
-    syncOpenThreadRead();
-    syncChatIdButton();
-    releaseFlutterTapOverlay();
-    if (!hasFocusedTextEntry() && !isRadarOverlayOpen()) mountControls();
-    else syncNativeSidebarLayout();
+    cancelSyncLoopTimer();
+    if (lifetime.signal.aborted || document.hidden) return;
 
-    later(syncLoop, 500);
+    // Phase 1: DOM reads only (no style/class/DOM mutations)
+    const openThreadReadChanged = syncOpenThreadRead({ deferRender: true });
+    const allSemantics = [...document.querySelectorAll('flt-semantics')];
+    const buttonNodes = allSemantics.filter((node) => node.getAttribute('role') === 'button');
+    refreshRadarOverlayState(buttonNodes);
+    const radarOpen = isRadarOverlayOpen();
+    const focusedTextEntry = hasFocusedTextEntry();
+    const viewport = getChatViewport(allSemantics);
+    const navAtHome = nativeNavigationAtHome(viewport);
+    const headerTitle = currentChatHeaderTitle(buttonNodes);
+    const activeTabTitle = getActiveChatTitleForBrowserTab(headerTitle, buttonNodes);
+    const renameMenuAction = visibleMenuAction(MENU_RENAME_ACTION, buttonNodes);
+    const renameMenuActionRect = renameMenuAction ? renameMenuAction.getBoundingClientRect() : null;
+    const tapOverlayPlan = readFlutterTapOverlayPlan(buttonNodes);
+    const chatIdPlan = readChatIdButtonPlan({
+      viewport,
+      allSemantics,
+      title: headerTitle,
+      radarOpen,
+      hasRenameMenu: Boolean(renameMenuAction),
+      buttonNodes,
+    });
+    const sidebarLayoutPlan = readNativeSidebarLayoutPlan({
+      viewport,
+      navAtHome,
+      radarOpen,
+      renameMenuActionRect,
+      buttonNodes,
+    });
+    const mountPlan = readMountControlsPlan({
+      viewport,
+      focusedTextEntry,
+      radarOpen,
+      sidebarLayoutPlan,
+    });
+
+    // Phase 2: DOM writes only (no geometry reads)
+    if (Date.now() - lastBrowserTabTitleSyncAt >= BROWSER_TAB_TITLE_THROTTLE_MS) {
+      applyBrowserTabTitle(activeTabTitle);
+    }
+    applyFlutterTapOverlayPlan(tapOverlayPlan);
+    applyChatIdButtonPlan(chatIdPlan);
+    applyMountControlsPlan(mountPlan, { forceRender: openThreadReadChanged });
+    if (isChatInfoPath(location.pathname)) {
+      syncChatInfoTitleCopyButton();
+    } else if (chatInfoTitleCopyButton) {
+      removeChatInfoTitleCopyButton();
+    }
+
+    if (!lifetime.signal.aborted && !document.hidden) {
+      syncLoopTimer = later(syncLoop, 500);
+    }
   }
   window.__zapiaManager = Object.freeze({
     version: SCRIPT_VERSION,
