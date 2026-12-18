@@ -15,6 +15,9 @@ Run:
 
 ```sh
 node --check zapia-manager.user.js
+node --check scripts/reload-userscript.mjs
+node --check scripts/smoke-zapia.mjs
+node --check test/zapia-manager.test.mjs
 node --test test/zapia-manager.test.mjs
 node scripts/smoke-zapia.mjs --target CDP_TARGET_ID --version X.Y.Z
 ```
