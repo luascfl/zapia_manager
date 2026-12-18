@@ -710,6 +710,31 @@
     return isShortcut(shortcut) ? shortcut : null;
   }
 
+  function shouldPassThroughShortcutKey(event) {
+    if (!event) return false;
+    const key = typeof event.key === 'string' ? event.key : '';
+    const code = typeof event.code === 'string' ? event.code : '';
+    const hasPrimaryModifier = Boolean(
+      event.ctrlKey || event.altKey || event.metaKey,
+    );
+
+    if (key === 'Tab' || code === 'Tab') {
+      return !hasPrimaryModifier;
+    }
+
+    if (key === 'Escape' || code === 'Escape') {
+      return !hasPrimaryModifier && !event.shiftKey;
+    }
+
+    return (
+      key === 'Shift'
+      || key === 'Control'
+      || key === 'Alt'
+      || key === 'Meta'
+      || /^(?:Shift|Control|Alt|Meta)(?:Left|Right)$/u.test(code)
+    );
+  }
+
   function shortcutFromEvent(event) {
     return {
       ctrlKey: event.ctrlKey,
@@ -864,6 +889,412 @@
     return url.href;
   }
 
+  function safeDomId(prefix, value) {
+    const encoded = Array.from(String(value ?? ''), (char) => (
+      /[a-zA-Z0-9_-]/.test(char) ? char : `_${char.codePointAt(0).toString(16)}_`
+    )).join('');
+    return `${prefix}-${encoded || 'item'}`;
+  }
+
+  function parseRowFocusKey(key) {
+    if (typeof key !== 'string') return null;
+    const match = key.match(/^row:(select|open|menu):(.+)$/);
+    if (!match) return null;
+    return { role: match[1], chatId: match[2] };
+  }
+
+  function findControlByFocusKey(root, focusKey) {
+    if (!root || !focusKey) return null;
+    const controls = root.querySelectorAll('[data-focus-key]');
+    for (const control of controls) {
+      if (control.dataset?.focusKey === focusKey || control.getAttribute?.('data-focus-key') === focusKey) {
+        return control;
+      }
+    }
+    return null;
+  }
+
+  function captureFocusSnapshot(
+    panel,
+    activeElement = typeof document !== 'undefined' ? document.activeElement : null,
+  ) {
+    if (!panel || !activeElement || !panel.contains(activeElement)) return null;
+    const target = activeElement.dataset?.focusKey || activeElement.getAttribute?.('data-focus-key')
+      ? activeElement
+      : activeElement.closest?.('[data-focus-key]') ?? null;
+    if (!target || !panel.contains(target)) return null;
+    const key = target.dataset?.focusKey ?? target.getAttribute?.('data-focus-key');
+    if (!key) return null;
+
+    const parsedRow = parseRowFocusKey(key);
+    let rowIndex = -1;
+    if (parsedRow) {
+      const row = target.closest?.('.zapia-manager-chat-option');
+      if (row) {
+        const attrIndex = Number(row.dataset?.rowIndex);
+        if (Number.isInteger(attrIndex) && attrIndex >= 0) {
+          rowIndex = attrIndex;
+        } else {
+          const rows = [...panel.querySelectorAll('.zapia-manager-chat-option')];
+          rowIndex = rows.indexOf(row);
+        }
+      }
+    }
+
+    let selectionStart = null;
+    let selectionEnd = null;
+    let selectionDirection = null;
+    if (
+      typeof target.selectionStart === 'number'
+      && typeof target.selectionEnd === 'number'
+    ) {
+      selectionStart = target.selectionStart;
+      selectionEnd = target.selectionEnd;
+      selectionDirection = target.selectionDirection ?? 'none';
+    }
+
+    return {
+      key,
+      rowRole: parsedRow?.role ?? null,
+      rowIndex,
+      selectionStart,
+      selectionEnd,
+      selectionDirection,
+    };
+  }
+
+  function resolveFocusTargetKey(snapshot, controls, { minimized = false } = {}) {
+    if (!snapshot?.key || !Array.isArray(controls) || !controls.length) return null;
+    const enabled = controls.filter((control) => !control.disabled && !control.hidden);
+    if (!enabled.length) return null;
+
+    if (minimized) {
+      return enabled.find((control) => control.key === 'panel:minimize')?.key ?? enabled[0].key;
+    }
+
+    const exact = enabled.find((control) => control.key === snapshot.key);
+    if (exact) return exact.key;
+
+    if (snapshot.rowRole && snapshot.rowIndex >= 0) {
+      const rowGroups = new Map();
+      for (const control of enabled) {
+        if (typeof control.rowIndex === 'number' && control.rowIndex >= 0) {
+          if (!rowGroups.has(control.rowIndex)) rowGroups.set(control.rowIndex, []);
+          rowGroups.get(control.rowIndex).push(control);
+        }
+      }
+      const rowIndices = [...rowGroups.keys()].sort((a, b) => a - b);
+      if (rowIndices.length) {
+        const targetIndex = rowIndices.find((idx) => idx >= snapshot.rowIndex)
+          ?? rowIndices[rowIndices.length - 1];
+        const rowControls = rowGroups.get(targetIndex) ?? [];
+        const sameRole = rowControls.find((control) => control.rowRole === snapshot.rowRole);
+        if (sameRole) return sameRole.key;
+        if (rowControls.length) return rowControls[0].key;
+      }
+    }
+
+    if (snapshot.key === 'filter:search-input') {
+      const searchToggle = enabled.find((control) => control.key === 'filter:search-toggle');
+      if (searchToggle) return searchToggle.key;
+    }
+
+    const toolbarFallback = enabled.find((control) => control.inToolbar);
+    if (toolbarFallback) return toolbarFallback.key;
+
+    const minimizeFallback = enabled.find((control) => control.key === 'panel:minimize');
+    if (minimizeFallback) return minimizeFallback.key;
+
+    return enabled[0].key;
+  }
+
+  function restoreFocusSnapshot(panel, snapshot, { minimized = false } = {}) {
+    if (!panel || !snapshot) return null;
+    const elements = [...panel.querySelectorAll('[data-focus-key]')];
+    if (!elements.length) return null;
+    const byKey = new Map();
+    const descriptors = elements.map((element) => {
+      const key = element.dataset?.focusKey ?? element.getAttribute?.('data-focus-key');
+      byKey.set(key, element);
+      const parsedRow = parseRowFocusKey(key);
+      const row = parsedRow ? element.closest?.('.zapia-manager-chat-option') : null;
+      const rowIndex = row && row.dataset?.rowIndex !== undefined ? Number(row.dataset.rowIndex) : -1;
+      const inToolbar = Boolean(element.closest?.('.zapia-manager-filters'));
+      const hidden = Boolean(
+        (minimized && key !== 'panel:minimize')
+        || element.hidden
+        || element.closest?.('[hidden]'),
+      );
+      return {
+        key,
+        disabled: Boolean(element.disabled),
+        hidden,
+        rowRole: parsedRow?.role ?? null,
+        rowIndex: Number.isInteger(rowIndex) ? rowIndex : -1,
+        inToolbar,
+      };
+    });
+
+    const targetKey = resolveFocusTargetKey(snapshot, descriptors, { minimized });
+    const target = targetKey ? byKey.get(targetKey) : null;
+    if (!target) return null;
+
+    target.focus({ preventScroll: true });
+    if (
+      targetKey === snapshot.key
+      && typeof snapshot.selectionStart === 'number'
+      && typeof target.setSelectionRange === 'function'
+    ) {
+      const max = typeof target.value === 'string' ? target.value.length : snapshot.selectionEnd;
+      const start = Math.max(0, Math.min(snapshot.selectionStart, max));
+      const end = Math.max(start, Math.min(snapshot.selectionEnd ?? start, max));
+      try {
+        target.setSelectionRange(start, end, snapshot.selectionDirection ?? 'none');
+      } catch {
+        // Ignore selection restoration errors on unsupported input types.
+      }
+    }
+    return target;
+  }
+
+  function nextMenuItemIndex(currentIndex, key, itemCount) {
+    if (!Number.isInteger(itemCount) || itemCount <= 0) return -1;
+    if (key === 'Home') return 0;
+    if (key === 'End') return itemCount - 1;
+    if (key === 'ArrowDown') {
+      return currentIndex < 0 ? 0 : (currentIndex + 1) % itemCount;
+    }
+    if (key === 'ArrowUp') {
+      return currentIndex < 0 ? itemCount - 1 : (currentIndex - 1 + itemCount) % itemCount;
+    }
+    return currentIndex;
+  }
+
+  function createAriaMenuController({
+    resolveTrigger,
+    onMenuCreated,
+    protectSurface,
+    doc = typeof document !== 'undefined' ? document : null,
+    win = typeof window !== 'undefined' ? window : null,
+  } = {}) {
+    let state = null;
+    let menuSequence = 0;
+
+    function currentTrigger() {
+      if (!state) return null;
+      const resolved = typeof resolveTrigger === 'function'
+        ? resolveTrigger(state.triggerFocusKey, state.chatId)
+        : null;
+      if (resolved) return resolved;
+      return state.triggerButton?.isConnected ? state.triggerButton : null;
+    }
+
+    function syncTriggerAttributes(trigger, open, menuId = null) {
+      if (!trigger) return;
+      trigger.setAttribute('aria-haspopup', 'menu');
+      trigger.setAttribute('aria-expanded', open ? 'true' : 'false');
+      if (open && menuId) trigger.setAttribute('aria-controls', menuId);
+      else trigger.removeAttribute('aria-controls');
+    }
+
+    function focusItem(index) {
+      if (!state || !state.items.length) return;
+      const clamped = ((index % state.items.length) + state.items.length) % state.items.length;
+      state.activeIndex = clamped;
+      state.items[clamped]?.focus({ preventScroll: true });
+    }
+
+    function close({ restoreFocus = false } = {}) {
+      if (!state) return false;
+      const closing = state;
+      const trigger = currentTrigger();
+      state = null;
+      syncTriggerAttributes(trigger, false);
+      if (closing.triggerButton && closing.triggerButton !== trigger) {
+        syncTriggerAttributes(closing.triggerButton, false);
+      }
+      closing.menu.remove();
+      if (restoreFocus && trigger && !trigger.disabled) {
+        trigger.focus({ preventScroll: true });
+      }
+      return true;
+    }
+
+    function open({
+      triggerButton,
+      chatId,
+      triggerFocusKey = null,
+      items = [],
+      initialFocus = 'first',
+      positionMenu = null,
+    }) {
+      if (state && state.chatId === chatId) {
+        close({ restoreFocus: true });
+        return null;
+      }
+      close({ restoreFocus: false });
+
+      const activeDoc = doc ?? document;
+      const menuId = `zapia-manager-row-menu-${++menuSequence}`;
+      const menu = activeDoc.createElement('div');
+      menu.id = menuId;
+      menu.className = 'zapia-manager-row-menu';
+      menu.setAttribute('role', 'menu');
+      menu.dataset.zapiaManagerControl = 'true';
+      menu.dataset.chatId = String(chatId ?? '');
+      if (triggerButton?.id) {
+        menu.setAttribute('aria-labelledby', triggerButton.id);
+      } else if (triggerButton?.getAttribute?.('aria-label')) {
+        menu.setAttribute('aria-label', triggerButton.getAttribute('aria-label'));
+      }
+      if (typeof protectSurface === 'function') protectSurface(menu);
+
+      const menuItems = [];
+      for (const item of items) {
+        item.setAttribute('role', 'menuitem');
+        item.tabIndex = -1;
+        menuItems.push(item);
+        menu.append(item);
+      }
+
+      menu.addEventListener('keydown', (event) => {
+        if (!state || state.menu !== menu) return;
+        const enabledItems = state.items.filter((item) => !item.disabled);
+        const activeElement = activeDoc.activeElement;
+        const currentEnabledIndex = enabledItems.indexOf(activeElement);
+
+        if (event.key === 'ArrowDown' || event.key === 'ArrowUp' || event.key === 'Home' || event.key === 'End') {
+          event.preventDefault();
+          event.stopPropagation();
+          if (!enabledItems.length) return;
+          const nextIdx = nextMenuItemIndex(currentEnabledIndex, event.key, enabledItems.length);
+          if (nextIdx >= 0) {
+            state.activeIndex = state.items.indexOf(enabledItems[nextIdx]);
+            enabledItems[nextIdx].focus({ preventScroll: true });
+          }
+          return;
+        }
+        if (event.key === 'Enter' || event.key === ' ') {
+          event.preventDefault();
+          event.stopPropagation();
+          const target = currentEnabledIndex >= 0
+            ? enabledItems[currentEnabledIndex]
+            : enabledItems[0];
+          target?.click();
+          return;
+        }
+        if (event.key === 'Escape' || event.key === 'Tab') {
+          event.preventDefault();
+          event.stopPropagation();
+          close({ restoreFocus: true });
+        }
+      });
+
+      activeDoc.body.append(menu);
+      syncTriggerAttributes(triggerButton, true, menuId);
+
+      state = {
+        chatId,
+        menuId,
+        menu,
+        items: menuItems,
+        triggerButton,
+        triggerFocusKey: triggerFocusKey ?? triggerButton?.dataset?.focusKey ?? null,
+        activeIndex: -1,
+      };
+
+      if (typeof positionMenu === 'function') {
+        positionMenu(menu, triggerButton);
+      } else if (triggerButton?.getBoundingClientRect && menu.getBoundingClientRect) {
+        const rect = triggerButton.getBoundingClientRect();
+        const menuRect = menu.getBoundingClientRect();
+        const activeWin = win ?? (typeof window !== 'undefined' ? window : { innerHeight: 800 });
+        const top = Math.min(rect.bottom + 4, activeWin.innerHeight - menuRect.height - 8);
+        const left = Math.max(8, rect.right - menuRect.width);
+        menu.style.top = `${Math.max(0, top)}px`;
+        menu.style.left = `${left}px`;
+      }
+
+      if (typeof onMenuCreated === 'function') onMenuCreated(menu, state);
+
+      const enabledIndices = menuItems
+        .map((item, idx) => (item.disabled ? -1 : idx))
+        .filter((idx) => idx >= 0);
+      if (enabledIndices.length) {
+        const targetIndex = initialFocus === 'last'
+          ? enabledIndices[enabledIndices.length - 1]
+          : enabledIndices[0];
+        focusItem(targetIndex);
+      }
+
+      return menu;
+    }
+
+    function handleTriggerKeydown(event, openCallback) {
+      if (event.key === 'ArrowDown' || event.key === 'Enter' || event.key === ' ') {
+        event.preventDefault();
+        event.stopPropagation();
+        openCallback('first');
+        return true;
+      }
+      if (event.key === 'ArrowUp') {
+        event.preventDefault();
+        event.stopPropagation();
+        openCallback('last');
+        return true;
+      }
+      return false;
+    }
+
+    return {
+      open,
+      close,
+      handleTriggerKeydown,
+      isOpen: () => Boolean(state),
+      isOpenFor: (chatId) => Boolean(state && state.chatId === chatId),
+      menuId: () => state?.menuId ?? null,
+      menuElement: () => state?.menu ?? null,
+      contains: (node) => Boolean(state && state.menu.contains(node)),
+    };
+  }
+
+  function chatInfoCopyButtonPosition(titleRect, buttonRect, viewportWidth) {
+    if (!titleRect) return null;
+    const width = buttonRect?.width || 72;
+    const height = buttonRect?.height || 26;
+    const maxLeft = Math.max(8, (viewportWidth || 1024) - width - 8);
+    const left = Math.max(8, Math.min(titleRect.right + 8, maxLeft));
+    const top = Math.max(4, Math.round(titleRect.top + (titleRect.height - height) / 2));
+    return { left: Math.round(left), top };
+  }
+
+  function configureButtonElement(element, label, title, options = {}) {
+    element.type = 'button';
+    element.className = 'zapia-manager-button';
+    element.dataset.zapiaManagerControl = 'true';
+    element.textContent = label;
+    if (title) {
+      element.title = title;
+      element.setAttribute('aria-label', title);
+    }
+    if (options.id) element.id = options.id;
+    if (options.className) {
+      for (const cls of options.className.split(/\s+/).filter(Boolean)) {
+        element.classList.add(cls);
+      }
+    }
+    if (options.focusKey) element.dataset.focusKey = options.focusKey;
+    if (options.role) element.setAttribute('role', options.role);
+    if (options.tabIndex !== undefined) element.tabIndex = options.tabIndex;
+    if (options.aria) {
+      for (const [name, value] of Object.entries(options.aria)) {
+        if (value === null || value === undefined) continue;
+        const attr = name.startsWith('aria-') ? name : `aria-${name}`;
+        element.setAttribute(attr, String(value));
+      }
+    }
+    return element;
+  }
 
   function createAbortError(message = 'Operation canceled.') {
     const error = new Error(message);
@@ -986,6 +1417,16 @@
 
   const testApi = {
     existingThreadUrl,
+    safeDomId,
+    parseRowFocusKey,
+    findControlByFocusKey,
+    captureFocusSnapshot,
+    resolveFocusTargetKey,
+    restoreFocusSnapshot,
+    nextMenuItemIndex,
+    createAriaMenuController,
+    chatInfoCopyButtonPosition,
+    configureButtonElement,
     normalizeSpace,
     stripManagedPrefix,
     withPrefix,
@@ -1054,6 +1495,7 @@
     withoutChatId,
     parseShortcut,
     shortcutLabel,
+    shouldPassThroughShortcutKey,
     shortcutFromEvent,
     shortcutValidationError,
     loadPreferences,
@@ -1972,6 +2414,7 @@
     const notice = document.createElement('output');
     notice.className = 'zapia-manager-chat-info-copy-feedback';
     notice.dataset.zapiaManagerControl = 'true';
+    notice.setAttribute('role', 'status');
     notice.textContent = '✓ Copied';
     notice.style.left = `${rect.left + rect.width / 2}px`;
     notice.style.top = `${rect.bottom + 8}px`;
@@ -1981,10 +2424,76 @@
 
   function isChatInfoTitleEvent(event) {
     if (!event.isTrusted || !isChatInfoPath(location.pathname)) return null;
+    if (event.target?.closest?.('[data-zapia-manager-control]')) return null;
     const node = chatInfoTitleNode();
     return node && pointInRect(node.getBoundingClientRect(), event.clientX, event.clientY)
       ? node
       : null;
+  }
+
+  let chatInfoTitleCopyButton = null;
+
+  function removeChatInfoTitleCopyButton() {
+    if (!chatInfoTitleCopyButton) return;
+    chatInfoTitleCopyButton.remove();
+    chatInfoTitleCopyButton = null;
+  }
+
+  async function triggerChatInfoTitleCopy(node = chatInfoTitleNode()) {
+    if (!node) return;
+    const title = semanticLabel(node);
+    if (!title) return;
+    try {
+      await copyChatInfoTitle(title);
+      showChatInfoTitleCopied(node);
+    } catch {
+      toast('Could not copy the chat title.', 'error');
+    }
+  }
+
+  function syncChatInfoTitleCopyButton() {
+    if (lifetime.signal.aborted) return;
+    const node = chatInfoTitleNode();
+    if (!node) {
+      removeChatInfoTitleCopyButton();
+      return;
+    }
+    const title = semanticLabel(node);
+    if (!chatInfoTitleCopyButton || !chatInfoTitleCopyButton.isConnected) {
+      chatInfoTitleCopyButton = button(
+        'Copy title',
+        `Copy chat title: ${title}`,
+        () => triggerChatInfoTitleCopy(),
+        {
+          className: 'zapia-manager-chat-info-copy-button',
+          focusKey: 'chat-info:copy-title',
+        },
+      );
+      protectManagedSurface(chatInfoTitleCopyButton);
+      chatInfoTitleCopyButton.addEventListener('keydown', (event) => {
+        if (event.key !== 'Enter' && event.key !== ' ') return;
+        event.preventDefault();
+        event.stopPropagation();
+        chatInfoTitleCopyButton.click();
+      });
+      document.body.append(chatInfoTitleCopyButton);
+    } else {
+      const label = `Copy chat title: ${title}`;
+      if (chatInfoTitleCopyButton.title !== label) {
+        chatInfoTitleCopyButton.title = label;
+        chatInfoTitleCopyButton.setAttribute('aria-label', label);
+      }
+    }
+
+    const pos = chatInfoCopyButtonPosition(
+      node.getBoundingClientRect(),
+      chatInfoTitleCopyButton.getBoundingClientRect(),
+      window.innerWidth,
+    );
+    if (pos) {
+      chatInfoTitleCopyButton.style.left = `${pos.left}px`;
+      chatInfoTitleCopyButton.style.top = `${pos.top}px`;
+    }
   }
 
   function installChatInfoTitleCopy() {
@@ -1993,10 +2502,7 @@
       if (!node) return;
       event.preventDefault();
       event.stopImmediatePropagation();
-      const title = semanticLabel(node);
-      void copyChatInfoTitle(title)
-        .then(() => showChatInfoTitleCopied(node))
-        .catch(() => toast('Could not copy the chat title.', 'error'));
+      void triggerChatInfoTitleCopy(node);
     }, { capture: true, signal: lifetime.signal });
 
     window.addEventListener('click', (event) => {
@@ -2004,6 +2510,20 @@
       event.preventDefault();
       event.stopImmediatePropagation();
     }, { capture: true, signal: lifetime.signal });
+
+    window.addEventListener('resize', syncChatInfoTitleCopyButton, { passive: true, signal: lifetime.signal });
+    window.addEventListener('popstate', syncChatInfoTitleCopyButton, { signal: lifetime.signal });
+
+    if (document.body && typeof MutationObserver !== 'undefined') {
+      const observer = new MutationObserver(() => {
+        syncChatInfoTitleCopyButton();
+      });
+      observer.observe(document.body, { childList: true, subtree: true });
+      ownedObservers.add(observer);
+    }
+
+    syncChatInfoTitleCopyButton();
+    every(syncChatInfoTitleCopyButton, 500);
   }
 
   async function dismissNativeMenu() {
@@ -2305,15 +2825,13 @@
     }
   }
 
-  function button(label, title, handler) {
-    const element = document.createElement('button');
-
-    element.type = 'button';
-    element.className = 'zapia-manager-button';
-    element.dataset.zapiaManagerControl = 'true';
-    element.textContent = label;
-    element.title = title;
-    element.setAttribute('aria-label', title);
+  function button(label, title, handler, options = {}) {
+    const element = configureButtonElement(
+      document.createElement('button'),
+      label,
+      title,
+      options,
+    );
 
     element.addEventListener('click', async (event) => {
       event.preventDefault();
@@ -2695,6 +3213,8 @@
       shortcuts[action] = preferences.shortcuts[action];
 
       input.addEventListener('keydown', (event) => {
+        if (shouldPassThroughShortcutKey(event)) return;
+
         event.preventDefault();
         event.stopPropagation();
 
@@ -2875,8 +3395,10 @@
 
   function installKeyboardShortcuts() {
     document.addEventListener('keydown', (event) => {
-      if (event.key === 'Escape' && activeRowMenu) {
-        closeRowMenu();
+      if (event.key === 'Escape' && rowMenuController.isOpen()) {
+        event.preventDefault();
+        event.stopPropagation();
+        closeRowMenu({ restoreFocus: true });
         return;
       }
 
@@ -2900,8 +3422,8 @@
     }, { signal: lifetime.signal });
 
     document.addEventListener('pointerdown', (event) => {
-      if (activeRowMenu && !activeRowMenu.contains(event.target) && !event.target.closest?.('.zapia-manager-chat-menu')) {
-        closeRowMenu();
+      if (rowMenuController.isOpen() && !rowMenuController.contains(event.target) && !event.target.closest?.('.zapia-manager-chat-menu')) {
+        closeRowMenu({ restoreFocus: false });
       }
     }, { signal: lifetime.signal, capture: true });
   }
@@ -3455,8 +3977,7 @@
 
   function openCatalogueSearch() {
     catalogueSearchOpen = true;
-    renderManagerPanel();
-    panelShell?.searchInput?.focus();
+    renderManagerPanel({ focusKey: 'filter:search-input' });
   }
 
   function clearCatalogueSearch() {
@@ -3464,7 +3985,7 @@
     catalogueSearchQuery = '';
     isSearchComposing = false;
     pruneHiddenSelection();
-    renderManagerPanel();
+    renderManagerPanel({ focusKey: 'filter:search-toggle' });
   }
 
   function setCatalogueSearchQuery(query) {
@@ -3475,29 +3996,23 @@
 
   let activeRowMenu = null;
 
-  function closeRowMenu() {
-    if (activeRowMenu) {
-      activeRowMenu.remove();
-      activeRowMenu = null;
-    }
+  const rowMenuController = createAriaMenuController({
+    resolveTrigger: (focusKey) => {
+      const panel = document.querySelector('[data-zapia-manager-panel]');
+      return findControlByFocusKey(panel, focusKey);
+    },
+    protectSurface: protectManagedSurface,
+  });
+
+  function closeRowMenu(options = {}) {
+    const restoreFocus = Boolean(options && typeof options === 'object' && options.restoreFocus);
+    rowMenuController.close({ restoreFocus });
+    activeRowMenu = rowMenuController.menuElement();
   }
 
-  function openRowMenu(triggerButton, chat) {
-    if (activeRowMenu?.dataset.chatId === chat.id) {
-      closeRowMenu();
-      return;
-    }
-    closeRowMenu();
-
-    const menu = document.createElement('div');
-    menu.className = 'zapia-manager-row-menu';
-    menu.dataset.zapiaManagerControl = 'true';
-    menu.dataset.chatId = chat.id;
-    protectManagedSurface(menu);
-
-
+  function openRowMenu(triggerButton, chat, { initialFocus = 'first' } = {}) {
     const renameItem = button('Rename', 'Rename chat', async () => {
-      closeRowMenu();
+      closeRowMenu({ restoreFocus: false });
       await runChatAction(async () => {
         const row = await openChatForAction(chat.id);
         if (row) await activateNativeChat(row);
@@ -3508,42 +4023,37 @@
         );
         editAction.click();
       }, { refresh: false, chatId: chat.id, label: `Renaming "${chat.title}"…` });
-    });
+    }, { role: 'menuitem', tabIndex: -1 });
 
     const prefix0Item = button(`${preferences.prefixes[0]} Prefix`, `Prefix with ${preferences.prefixes[0]}`, async () => {
-      closeRowMenu();
+      closeRowMenu({ restoreFocus: false });
       await runChatAction(async () => {
         await rediscoverAndApply(chat.id, `${preferences.prefixes[0]} `);
       }, { chatId: chat.id, label: `Prefixing "${chat.title}"…` });
-    });
+    }, { role: 'menuitem', tabIndex: -1 });
 
     const prefix1Item = button(`${preferences.prefixes[1]} Prefix`, `Prefix with ${preferences.prefixes[1]}`, async () => {
-      closeRowMenu();
+      closeRowMenu({ restoreFocus: false });
       await runChatAction(async () => {
         await rediscoverAndApply(chat.id, `${preferences.prefixes[1]} `);
       }, { chatId: chat.id, label: `Prefixing "${chat.title}"…` });
-    });
+    }, { role: 'menuitem', tabIndex: -1 });
 
     const deleteItem = button('Delete', 'Delete chat', async () => {
-      closeRowMenu();
+      closeRowMenu({ restoreFocus: false });
       assertChatTitle(chat.title);
       await runChatAction(async () => {
         await rediscoverAndDelete(chat.id);
       }, { chatId: chat.id, label: `Deleting "${chat.title}"…` });
+    }, { role: 'menuitem', tabIndex: -1, className: 'is-danger' });
+
+    activeRowMenu = rowMenuController.open({
+      triggerButton,
+      chatId: chat.id,
+      triggerFocusKey: `row:menu:${chat.id}`,
+      items: [renameItem, prefix0Item, prefix1Item, deleteItem],
+      initialFocus,
     });
-    deleteItem.classList.add('is-danger');
-
-    menu.append(renameItem, prefix0Item, prefix1Item, deleteItem);
-    document.body.append(menu);
-    activeRowMenu = menu;
-
-    const rect = triggerButton.getBoundingClientRect();
-    const menuRect = menu.getBoundingClientRect();
-    const top = Math.min(rect.bottom + 4, window.innerHeight - menuRect.height - 8);
-    const left = Math.max(8, rect.right - menuRect.width);
-
-    menu.style.top = `${Math.max(0, top)}px`;
-    menu.style.left = `${left}px`;
   }
 
   async function openCatalogueChat(id) {
@@ -3590,6 +4100,7 @@
 
     const select = document.createElement('input');
     select.type = 'checkbox';
+    select.dataset.focusKey = `row:select:${chat.id}`;
 
     const entry = {
       chat,
@@ -3627,9 +4138,11 @@
       if (event.shiftKey) event.preventDefault();
     });
 
-    const open = button(chat.title, `Open ${chat.title}`, () => openCatalogueChat(entry.chat.id));
+    const open = button(chat.title, `Open ${chat.title}`, () => openCatalogueChat(entry.chat.id), {
+      className: 'zapia-manager-chat-title',
+      focusKey: `row:open:${chat.id}`,
+    });
     open.removeAttribute('title');
-    open.classList.add('zapia-manager-chat-title');
     open.addEventListener('click', (event) => {
       if (!event.shiftKey) return;
       event.preventDefault();
@@ -3645,8 +4158,25 @@
     status.className = 'zapia-manager-row-status';
     status.hidden = true;
 
-    const menu = button('⋯', `More actions for ${chat.title}`, () => openRowMenu(menu, entry.chat));
-    menu.classList.add('zapia-manager-chat-menu');
+    const menu = button(
+      '⋯',
+      `More actions for ${chat.title}`,
+      () => openRowMenu(menu, entry.chat, { initialFocus: 'first' }),
+      {
+        id: safeDomId('zapia-manager-row-menu-trigger', chat.id),
+        className: 'zapia-manager-chat-menu',
+        focusKey: `row:menu:${chat.id}`,
+        aria: {
+          haspopup: 'menu',
+          expanded: 'false',
+        },
+      },
+    );
+    menu.addEventListener('keydown', (event) => {
+      rowMenuController.handleTriggerKeydown(event, (initialFocus) => {
+        openRowMenu(menu, entry.chat, { initialFocus });
+      });
+    });
 
     entry.open = open;
     entry.status = status;
@@ -3656,7 +4186,7 @@
     return entry;
   }
 
-  function updateChatRowNode(entry, chat, locks) {
+  function updateChatRowNode(entry, chat, locks, rowIndex) {
     entry.chat = chat;
     const isCurrent = chat.id === activeCatalogueId;
     const isWorking = activeRowAction?.chatId === chat.id;
@@ -3665,14 +4195,17 @@
     entry.option.classList.toggle('is-working', isWorking);
     entry.option.dataset.chatId = chat.id;
     entry.option.dataset.pinned = String(chat.pinned);
+    entry.option.dataset.rowIndex = String(rowIndex);
 
     entry.select.checked = selectedChatIds.has(chat.id);
     entry.select.disabled = locks.rowActionLocked;
+    entry.select.dataset.focusKey = `row:select:${chat.id}`;
     entry.select.setAttribute('aria-label', `Select ${chat.title}`);
 
     if (entry.open.textContent !== chat.title) {
       entry.open.textContent = chat.title;
     }
+    entry.open.dataset.focusKey = `row:open:${chat.id}`;
     entry.open.setAttribute('aria-label', `Open ${chat.title}`);
     entry.open.disabled = locks.rowActionLocked;
     if (isCurrent) entry.open.setAttribute('aria-current', 'page');
@@ -3717,8 +4250,18 @@
       entry.unread.remove();
     }
 
+    const menuOpenForRow = rowMenuController.isOpenFor(chat.id);
+    entry.menu.id = safeDomId('zapia-manager-row-menu-trigger', chat.id);
+    entry.menu.dataset.focusKey = `row:menu:${chat.id}`;
     entry.menu.setAttribute('aria-label', `More actions for ${chat.title}`);
     entry.menu.title = `More actions for ${chat.title}`;
+    entry.menu.setAttribute('aria-haspopup', 'menu');
+    entry.menu.setAttribute('aria-expanded', String(menuOpenForRow));
+    if (menuOpenForRow && rowMenuController.menuId()) {
+      entry.menu.setAttribute('aria-controls', rowMenuController.menuId());
+    } else {
+      entry.menu.removeAttribute('aria-controls');
+    }
     entry.menu.disabled = locks.rowActionLocked;
   }
 
@@ -3735,10 +4278,14 @@
 
     const headingActions = document.createElement('div');
     headingActions.className = 'zapia-manager-panel-heading-actions';
-    const settings = button('⚙', 'Configure emojis and shortcuts', configurePreferences);
-    settings.classList.add('zapia-manager-settings-trigger');
-    const minimize = button('-', 'Minimize chat panel', togglePanelMinimized);
-    minimize.classList.add('zapia-manager-minimize-trigger');
+    const settings = button('⚙', 'Configure emojis and shortcuts', configurePreferences, {
+      className: 'zapia-manager-settings-trigger',
+      focusKey: 'panel:settings',
+    });
+    const minimize = button('-', 'Minimize chat panel', togglePanelMinimized, {
+      className: 'zapia-manager-minimize-trigger',
+      focusKey: 'panel:minimize',
+    });
     headingActions.append(settings, minimize);
     heading.append(headingCopy, headingActions);
 
@@ -3750,6 +4297,7 @@
       'Clean up',
       'Remove these chats from the Zapia cache stored in this browser',
       purgeStaleThreads,
+      { focusKey: 'stale:cleanup' },
     );
     staleNotice.append(staleMessage, staleClean);
 
@@ -3762,8 +4310,11 @@
       '\u00a0',
       'Show only chats without a prefix while keeping pinned chats',
       () => setViewOption('onlyUnprefixed', !preferences.view.onlyUnprefixed),
+      {
+        className: 'zapia-manager-filter zapia-manager-unprefixed-filter',
+        focusKey: 'filter:unprefixed',
+      },
     );
-    unprefixed.classList.add('zapia-manager-filter', 'zapia-manager-unprefixed-filter');
     filterChips.append(unprefixed);
 
     const chipButtons = new Map();
@@ -3773,9 +4324,10 @@
       ['prefix-1', preferences.prefixes[1], 'Show chats with the second emoji'],
       ['unread', '●', 'Show only chats with unread messages'],
     ]) {
-      const chip = button(label, hint, () => toggleFilter(key));
-      chip.classList.add('zapia-manager-filter');
-      if (key === 'unread') chip.classList.add('zapia-manager-unread-filter');
+      const chip = button(label, hint, () => toggleFilter(key), {
+        className: key === 'unread' ? 'zapia-manager-filter zapia-manager-unread-filter' : 'zapia-manager-filter',
+        focusKey: `filter:${key}`,
+      });
       chipButtons.set(key, chip);
       filterChips.append(chip);
     }
@@ -3783,6 +4335,7 @@
     const searchInput = document.createElement('input');
     searchInput.className = 'zapia-manager-search-input';
     searchInput.dataset.zapiaManagerControl = 'true';
+    searchInput.dataset.focusKey = 'filter:search-input';
     searchInput.type = 'search';
     searchInput.placeholder = 'Search chats';
     searchInput.setAttribute('aria-label', 'Search chats');
@@ -3807,11 +4360,15 @@
     const searchToggle = button('🔍', 'Search chats', () => {
       if (catalogueSearchOpen) clearCatalogueSearch();
       else openCatalogueSearch();
+    }, {
+      className: 'zapia-manager-search',
+      focusKey: 'filter:search-toggle',
     });
-    searchToggle.classList.add('zapia-manager-search');
 
-    const refresh = button('↻', 'Refresh the complete chat list', scanAllChats);
-    refresh.classList.add('zapia-manager-refresh');
+    const refresh = button('↻', 'Refresh the complete chat list', scanAllChats, {
+      className: 'zapia-manager-refresh',
+      focusKey: 'filter:refresh',
+    });
 
     filters.append(filterChips, searchInput, searchToggle, refresh);
 
@@ -3824,8 +4381,10 @@
     progressRow.className = 'zapia-manager-progress-row';
     const progressText = document.createElement('span');
     progressText.className = 'zapia-manager-progress-text';
-    const progressCancel = button('Cancel', 'Cancel the current operation', cancelActiveOperation);
-    progressCancel.classList.add('zapia-manager-progress-cancel');
+    const progressCancel = button('Cancel', 'Cancel the current operation', cancelActiveOperation, {
+      className: 'zapia-manager-progress-cancel',
+      focusKey: 'progress:cancel',
+    });
     progressRow.append(progressText, progressCancel);
     const progressTrack = document.createElement('div');
     progressTrack.className = 'zapia-manager-progress-track';
@@ -3838,6 +4397,7 @@
     advanced.className = 'zapia-manager-view-options';
     advanced.open = panel.dataset.viewOptionsOpen === 'true';
     const advancedTitle = document.createElement('summary');
+    advancedTitle.dataset.focusKey = 'view:summary';
     advanced.append(advancedTitle);
     advanced.addEventListener('toggle', () => {
       panel.dataset.viewOptionsOpen = String(advanced.open);
@@ -3848,6 +4408,7 @@
       const input = document.createElement('input');
       input.type = 'checkbox';
       input.dataset.viewOption = key;
+      input.dataset.focusKey = `view:${key}`;
       input.addEventListener('change', () => setViewOption(key, input.checked));
       const textNode = document.createTextNode('');
       field.append(input, textNode);
@@ -3857,7 +4418,7 @@
 
     const list = document.createElement('div');
     list.className = 'zapia-manager-chat-list';
-    list.addEventListener('scroll', closeRowMenu, { passive: true });
+    list.addEventListener('scroll', () => closeRowMenu({ restoreFocus: false }), { passive: true });
     const empty = document.createElement('span');
     empty.className = 'zapia-manager-empty';
     empty.hidden = true;
@@ -3870,25 +4431,32 @@
       'Copy context',
       'Copy the title and full conversation of the selected chats to the clipboard',
       copySelectedChatsContext,
+      {
+        className: 'zapia-manager-copy-context',
+        focusKey: 'batch:copy-context',
+      },
     );
-    copyContext.classList.add('zapia-manager-copy-context');
     const prefixOk = button(
       '',
       'Apply the first prefix to selected chats',
       () => applyPrefixToSelectedChats(`${preferences.prefixes[0]} `),
+      { focusKey: 'batch:prefix-0' },
     );
     const prefixYellow = button(
       '',
       'Apply the second prefix to selected chats',
       () => applyPrefixToSelectedChats(`${preferences.prefixes[1]} `),
+      { focusKey: 'batch:prefix-1' },
     );
-    const remove = button('', 'Delete selected chats', deleteSelectedChats);
+    const remove = button('', 'Delete selected chats', deleteSelectedChats, {
+      focusKey: 'batch:delete',
+    });
     const clear = button('Clear selection', 'Clear chat selection', () => {
       selectedChatIds.clear();
       selectionAnchorId = null;
       deletionQueue = [];
       renderManagerPanel();
-    });
+    }, { focusKey: 'batch:clear' });
     actions.append(copyContext, prefixOk, prefixYellow, remove, clear);
 
     panel.append(heading, staleNotice, filters, progressBanner, advanced, list, actions);
@@ -3931,7 +4499,7 @@
     };
   }
 
-  function renderManagerPanel() {
+  function renderManagerPanel({ focusKey: requestedFocusKey = null } = {}) {
     let panel = document.querySelector('[data-zapia-manager-panel]');
     if (!panel) {
       panel = document.createElement('section');
@@ -3972,7 +4540,23 @@
       unreadSignature(),
       pendingSignature(),
     ].join('|');
-    if (panel.dataset.zapiaManagerState === state) return;
+    if (panel.dataset.zapiaManagerState === state) {
+      if (requestedFocusKey) {
+        restoreFocusSnapshot(panel, { key: requestedFocusKey, rowRole: null, rowIndex: -1 }, { minimized });
+      }
+      return;
+    }
+    const capturedFocus = captureFocusSnapshot(panel);
+    const focusSnapshot = requestedFocusKey
+      ? {
+        key: requestedFocusKey,
+        rowRole: parseRowFocusKey(requestedFocusKey)?.role ?? null,
+        rowIndex: capturedFocus?.rowIndex ?? -1,
+        selectionStart: null,
+        selectionEnd: null,
+        selectionDirection: null,
+      }
+      : capturedFocus;
     panel.dataset.zapiaManagerState = state;
 
     const shell = panelShell;
@@ -3992,134 +4576,150 @@
       activeRowAction,
     });
 
-    shell.summary.textContent = selectedChatIds.size
-      ? `${selectedChatIds.size} selected`
-      : activeFilters.size || preferences.view.onlyUnprefixed || catalogueSearchQuery
-        ? `${chats.length} of ${knownChats.length}`
-        : String(knownChats.length);
+    try {
+      shell.summary.textContent = selectedChatIds.size
+        ? `${selectedChatIds.size} selected`
+        : activeFilters.size || preferences.view.onlyUnprefixed || catalogueSearchQuery
+          ? `${chats.length} of ${knownChats.length}`
+          : String(knownChats.length);
 
-    shell.settings.disabled = locks.mutatingLocked;
-    shell.minimize.textContent = minimized ? '+' : '-';
-    const minimizeLabel = minimized ? 'Expand chat panel' : 'Minimize chat panel';
-    shell.minimize.title = minimizeLabel;
-    shell.minimize.setAttribute('aria-label', minimizeLabel);
+      shell.settings.disabled = locks.mutatingLocked;
+      shell.minimize.textContent = minimized ? '+' : '-';
+      const minimizeLabel = minimized ? 'Expand chat panel' : 'Minimize chat panel';
+      shell.minimize.title = minimizeLabel;
+      shell.minimize.setAttribute('aria-label', minimizeLabel);
 
-    if (minimized) {
-      shell.staleNotice.hidden = true;
-      shell.filters.hidden = true;
-      shell.progressBanner.hidden = true;
-      shell.advanced.hidden = true;
-      shell.list.hidden = true;
-      shell.actions.hidden = true;
-      return;
-    }
-
-    const hasStale = staleThreadIds.length > 0;
-    shell.staleNotice.hidden = !hasStale;
-    if (hasStale) {
-      shell.staleMessage.textContent = `${staleThreadIds.length} chat${staleThreadIds.length === 1 ? '' : 's'} no longer exist${staleThreadIds.length === 1 ? 's' : ''} on Zapia and cannot open.`;
-      shell.staleClean.disabled = locks.mutatingLocked;
-    }
-
-    shell.filters.hidden = false;
-    shell.filterChips.hidden = catalogueSearchOpen;
-    shell.searchInput.hidden = !catalogueSearchOpen;
-    shell.searchInput.disabled = locks.searchLocked;
-    if (!isSearchComposing && shell.searchInput.value !== catalogueSearchQuery) {
-      shell.searchInput.value = catalogueSearchQuery;
-    }
-
-    shell.unprefixed.classList.toggle('is-active', preferences.view.onlyUnprefixed);
-    shell.unprefixed.setAttribute('aria-pressed', String(preferences.view.onlyUnprefixed));
-    shell.unprefixed.disabled = locks.filtersLocked;
-
-    for (const [key, chip] of shell.chipButtons.entries()) {
-      if (key === 'prefix-0') chip.textContent = preferences.prefixes[0];
-      else if (key === 'prefix-1') chip.textContent = preferences.prefixes[1];
-      chip.classList.toggle('is-active', activeFilters.has(key));
-      chip.setAttribute('aria-pressed', String(activeFilters.has(key)));
-      chip.disabled = locks.filtersLocked;
-    }
-
-    shell.searchToggle.textContent = catalogueSearchOpen ? '×' : '🔍';
-    const searchLabel = catalogueSearchOpen ? 'Clear search' : 'Search chats';
-    shell.searchToggle.title = searchLabel;
-    shell.searchToggle.setAttribute('aria-label', searchLabel);
-    shell.searchToggle.classList.toggle('is-clear', catalogueSearchOpen);
-    shell.searchToggle.disabled = locks.searchLocked;
-
-    shell.refresh.disabled = locks.refreshLocked;
-
-    shell.progressBanner.hidden = !banner.visible;
-    if (banner.visible) {
-      shell.progressText.textContent = banner.text;
-      shell.progressCancel.hidden = !banner.cancelable;
-      shell.progressCancel.disabled = false;
-      shell.progressBar.classList.toggle('is-indeterminate', banner.indeterminate);
-      shell.progressBar.style.width = banner.percent === null ? '' : `${banner.percent}%`;
-    }
-
-    shell.advanced.hidden = false;
-    shell.advancedTitle.textContent = `Filters and priorities${Object.entries(preferences.view)
-      .some(([key, value]) => key !== 'onlyUnprefixed' && value) ? ' • active' : ''}`;
-    const viewLabels = {
-      prioritizeAgents: `Prioritize agents and skills (${preferences.prefixes[1]})`,
-      prioritizeIds: 'Prioritize pending IDs',
-      hideCompleted: `Hide completed (${preferences.prefixes[0]})`,
-    };
-    for (const [key, { input, textNode }] of shell.viewOptionControls.entries()) {
-      input.checked = preferences.view[key];
-      input.disabled = locks.viewOptionLocked(key);
-      if (textNode.textContent !== viewLabels[key]) textNode.textContent = viewLabels[key];
-    }
-
-    shell.list.hidden = false;
-    const nextIds = new Set(chats.map((chat) => chat.id));
-    for (const [id, entry] of chatRowNodes.entries()) {
-      if (!nextIds.has(id)) {
-        entry.option.remove();
-        chatRowNodes.delete(id);
+      if (minimized) {
+        shell.staleNotice.hidden = true;
+        shell.filters.hidden = true;
+        shell.progressBanner.hidden = true;
+        shell.advanced.hidden = true;
+        shell.list.hidden = true;
+        shell.actions.hidden = true;
+        return;
       }
-    }
 
-    if (activeRowMenu && !nextIds.has(activeRowMenu.dataset.chatId)) {
-      closeRowMenu();
-    }
+      const hasStale = staleThreadIds.length > 0;
+      shell.staleNotice.hidden = !hasStale;
+      if (hasStale) {
+        shell.staleMessage.textContent = `${staleThreadIds.length} chat${staleThreadIds.length === 1 ? '' : 's'} no longer exist${staleThreadIds.length === 1 ? 's' : ''} on Zapia and cannot open.`;
+        shell.staleClean.disabled = locks.mutatingLocked;
+      }
 
-    if (!chats.length) {
-      shell.empty.hidden = false;
-      shell.empty.textContent = chatScanRunning ? 'Loading chats…' : 'No chats found.';
-    } else {
-      shell.empty.hidden = true;
-      let cursor = shell.list.firstElementChild;
-      if (cursor === shell.empty) cursor = cursor.nextElementSibling;
-      for (const chat of chats) {
-        let entry = chatRowNodes.get(chat.id);
-        if (!entry) {
-          entry = createChatRowNode(chat);
-          chatRowNodes.set(chat.id, entry);
-        }
-        updateChatRowNode(entry, chat, locks);
-        if (cursor === entry.option) {
-          cursor = cursor.nextElementSibling;
-        } else {
-          shell.list.insertBefore(entry.option, cursor);
+      shell.filters.hidden = false;
+      shell.filterChips.hidden = catalogueSearchOpen;
+      shell.searchInput.hidden = !catalogueSearchOpen;
+      shell.searchInput.disabled = locks.searchLocked;
+      if (!isSearchComposing && shell.searchInput.value !== catalogueSearchQuery) {
+        shell.searchInput.value = catalogueSearchQuery;
+      }
+
+      shell.unprefixed.classList.toggle('is-active', preferences.view.onlyUnprefixed);
+      shell.unprefixed.setAttribute('aria-pressed', String(preferences.view.onlyUnprefixed));
+      shell.unprefixed.disabled = locks.filtersLocked;
+
+      for (const [key, chip] of shell.chipButtons.entries()) {
+        if (key === 'prefix-0') chip.textContent = preferences.prefixes[0];
+        else if (key === 'prefix-1') chip.textContent = preferences.prefixes[1];
+        chip.classList.toggle('is-active', activeFilters.has(key));
+        chip.setAttribute('aria-pressed', String(activeFilters.has(key)));
+        chip.disabled = locks.filtersLocked;
+      }
+
+      shell.searchToggle.textContent = catalogueSearchOpen ? '×' : '🔍';
+      const searchLabel = catalogueSearchOpen ? 'Clear search' : 'Search chats';
+      shell.searchToggle.title = searchLabel;
+      shell.searchToggle.setAttribute('aria-label', searchLabel);
+      shell.searchToggle.classList.toggle('is-clear', catalogueSearchOpen);
+      shell.searchToggle.disabled = locks.searchLocked;
+
+      shell.refresh.disabled = locks.refreshLocked;
+
+      shell.progressBanner.hidden = !banner.visible;
+      if (banner.visible) {
+        shell.progressText.textContent = banner.text;
+        shell.progressCancel.hidden = !banner.cancelable;
+        shell.progressCancel.disabled = false;
+        shell.progressBar.classList.toggle('is-indeterminate', banner.indeterminate);
+        shell.progressBar.style.width = banner.percent === null ? '' : `${banner.percent}%`;
+      }
+
+      shell.advanced.hidden = false;
+      shell.advancedTitle.textContent = `Filters and priorities${Object.entries(preferences.view)
+        .some(([key, value]) => key !== 'onlyUnprefixed' && value) ? ' • active' : ''}`;
+      const viewLabels = {
+        prioritizeAgents: `Prioritize agents and skills (${preferences.prefixes[1]})`,
+        prioritizeIds: 'Prioritize pending IDs',
+        hideCompleted: `Hide completed (${preferences.prefixes[0]})`,
+      };
+      for (const [key, { input, textNode }] of shell.viewOptionControls.entries()) {
+        input.checked = preferences.view[key];
+        input.disabled = locks.viewOptionLocked(key);
+        if (textNode.textContent !== viewLabels[key]) textNode.textContent = viewLabels[key];
+      }
+
+      shell.list.hidden = false;
+      const nextIds = new Set(chats.map((chat) => chat.id));
+      for (const [id, entry] of chatRowNodes.entries()) {
+        if (!nextIds.has(id)) {
+          entry.option.remove();
+          chatRowNodes.delete(id);
         }
       }
-    }
 
-    const hasSelection = selectedChatIds.size > 0;
-    shell.actions.hidden = !hasSelection;
-    if (hasSelection) {
-      shell.prefixOk.textContent = `${preferences.prefixes[0]} Prefix (${shortcutLabel(preferences.shortcuts['prefix-check'])})`;
-      shell.prefixYellow.textContent = `${preferences.prefixes[1]} Prefix (${shortcutLabel(preferences.shortcuts['prefix-yellow'])})`;
-      shell.remove.textContent = `Delete (${shortcutLabel(preferences.shortcuts.delete)})`;
-      for (const action of [shell.prefixOk, shell.prefixYellow, shell.remove, shell.clear]) {
-        action.disabled = locks.mutatingLocked;
+      if (activeRowMenu && !nextIds.has(activeRowMenu.dataset.chatId)) {
+        closeRowMenu({ restoreFocus: false });
       }
-      shell.remove.disabled = locks.mutatingLocked || !selectedChatIds.size;
-      shell.copyContext.textContent = copyProgress ? `Copying ${copyProgress}…` : 'Copy context';
-      shell.copyContext.disabled = locks.copyLocked;
+
+      if (!chats.length) {
+        shell.empty.hidden = false;
+        shell.empty.textContent = chatScanRunning ? 'Loading chats…' : 'No chats found.';
+      } else {
+        shell.empty.hidden = true;
+        let cursor = shell.list.firstElementChild;
+        if (cursor === shell.empty) cursor = cursor.nextElementSibling;
+        for (const [rowIndex, chat] of chats.entries()) {
+          let entry = chatRowNodes.get(chat.id);
+          if (!entry) {
+            entry = createChatRowNode(chat);
+            chatRowNodes.set(chat.id, entry);
+          }
+          updateChatRowNode(entry, chat, locks, rowIndex);
+          if (cursor === entry.option) {
+            cursor = cursor.nextElementSibling;
+          } else {
+            shell.list.insertBefore(entry.option, cursor);
+          }
+        }
+      }
+
+      const hasSelection = selectedChatIds.size > 0;
+      shell.actions.hidden = !hasSelection;
+      if (hasSelection) {
+        shell.prefixOk.textContent = `${preferences.prefixes[0]} Prefix (${shortcutLabel(preferences.shortcuts['prefix-check'])})`;
+        shell.prefixYellow.textContent = `${preferences.prefixes[1]} Prefix (${shortcutLabel(preferences.shortcuts['prefix-yellow'])})`;
+        shell.remove.textContent = `Delete (${shortcutLabel(preferences.shortcuts.delete)})`;
+        for (const action of [shell.prefixOk, shell.prefixYellow, shell.remove, shell.clear]) {
+          action.disabled = locks.mutatingLocked;
+        }
+        shell.remove.disabled = locks.mutatingLocked || !selectedChatIds.size;
+        shell.copyContext.textContent = copyProgress ? `Copying ${copyProgress}…` : 'Copy context';
+        shell.copyContext.disabled = locks.copyLocked;
+      }
+    } finally {
+      if (focusSnapshot) {
+        const active = document.activeElement;
+        const activeStillValid = !requestedFocusKey
+          && active
+          && panel.contains(active)
+          && !active.disabled
+          && !active.hidden
+          && !active.closest?.('[hidden]')
+          && (active.dataset?.focusKey ?? active.getAttribute?.('data-focus-key')) === focusSnapshot.key;
+        if (!activeStillValid) {
+          restoreFocusSnapshot(panel, focusSnapshot, { minimized });
+        }
+      }
     }
   }
 
@@ -4405,7 +5005,9 @@
       .zapia-manager-pending { flex: 0 0 auto; inline-size: 18px; text-align: center; font-size: 15px; line-height: 18px; color: #8fa3b3; animation: zapia-manager-spin 1.4s linear infinite; }
       @keyframes zapia-manager-spin { to { transform: rotate(360deg); } }
       .zapia-manager-chat-menu { flex: 0 0 auto; border: 0; padding: 0 2px; min-inline-size: 20px; opacity: 0; }
-      .zapia-manager-chat-option:hover .zapia-manager-chat-menu, .zapia-manager-chat-option:focus-within .zapia-manager-chat-menu { opacity: 1; }
+      .zapia-manager-chat-option:hover .zapia-manager-chat-menu,
+      .zapia-manager-chat-option:focus-within .zapia-manager-chat-menu,
+      .zapia-manager-chat-menu[aria-expanded="true"] { opacity: 1; }
       .zapia-manager-row-menu {
         position: fixed; z-index: 2147483647; display: flex; flex-direction: column;
         min-inline-size: 148px; background: #1e2020; border: 1px solid #373b3b;
@@ -4418,10 +5020,13 @@
         color: #f2f3f3; padding: 6px 10px; font-size: 12px; text-align: left;
         cursor: pointer; min-block-size: 26px;
       }
-      .zapia-manager-row-menu button:hover:not(:disabled) { background: #2a2e2e; }
+      .zapia-manager-row-menu button:hover:not(:disabled),
+      .zapia-manager-row-menu button:focus { background: #2a2e2e; }
+      .zapia-manager-row-menu button:focus-visible { outline: 2px solid #32bfa6; outline-offset: -2px; }
       .zapia-manager-row-menu button:disabled { opacity: .45; cursor: default; }
       .zapia-manager-row-menu button.is-danger { color: #f28b82; }
-      .zapia-manager-row-menu button.is-danger:hover:not(:disabled) { background: #4a2222; }
+      .zapia-manager-row-menu button.is-danger:hover:not(:disabled),
+      .zapia-manager-row-menu button.is-danger:focus { background: #4a2222; }
       .zapia-manager-empty { display: block; padding: 12px 8px; color: #a4abaa; }
       .zapia-manager-panel-actions { flex: 0 0 auto; display: grid; grid-template-columns: 1fr 1fr; gap: 5px; padding: 8px; border-top: 1px solid #292b2b; font-size: 11px; }
       .zapia-manager-settings { z-index: 2147483647; inline-size: min(360px, calc(100vw - 32px)); border: 1px solid #454d4b; border-radius: 10px; background: #181919; color: #f2f3f3; box-shadow: 0 16px 40px #0008; font: 14px/1.35 Inter, system-ui, sans-serif; }
@@ -4441,6 +5046,9 @@
       .zapia-manager-toast-error { background: #9f1d1d; }
       .zapia-manager-toast-warning { background: #7b5600; }
       .zapia-manager-chat-info-copy-feedback { position: fixed; z-index: 2147483647 !important; transform: translateX(-50%); border: 1px solid #44c29d; border-radius: 999px; background: #164f42; color: #e9fffa; box-shadow: 0 4px 14px #0009; padding: 6px 10px; font: 600 12px system-ui, sans-serif; pointer-events: none !important; }
+      .zapia-manager-chat-info-copy-button { position: fixed; z-index: 2147483647 !important; border: 1px solid #373b3b; border-radius: 6px; background: #181919; color: #f2f3f3; font: 600 12px/1.2 Inter, system-ui, sans-serif; padding: 4px 8px; min-block-size: 26px; box-shadow: 0 2px 10px #0006; pointer-events: auto !important; }
+      .zapia-manager-chat-info-copy-button:hover:not(:disabled) { background: #2a2e2e; }
+      .zapia-manager-chat-info-copy-button:focus-visible { outline: 2px solid #32bfa6; outline-offset: 2px; }
       flt-semantics[role="group"], flt-semantics[role="group"] * {
         -webkit-user-select: text !important; user-select: text !important;
       }
