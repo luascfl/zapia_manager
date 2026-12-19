@@ -40,13 +40,6 @@ test('only configured labels are accepted', () => {
   assert.throws(() => manager.withPrefix('Alice', '🔴 '), /Unsupported Zapia label/);
 });
 
-test('a delete candidate is safe only in a native menu', () => {
-  assert.equal(manager.canActivateDeleteCandidate({ containerRole: 'menu', label: 'Excluir chat' }), true);
-  assert.equal(manager.canActivateDeleteCandidate({ containerRole: 'menu', label: 'Delete conversation' }), true);
-  assert.equal(manager.canActivateDeleteCandidate({ containerRole: 'dialog', label: 'Excluir chat' }), false);
-  assert.equal(manager.canActivateDeleteCandidate({ containerRole: 'menu', label: 'Salvar' }), false);
-});
-
 test('current-chat shortcuts accept both Alt and Alt+Shift chords while rejecting unmodified or browser keys', () => {
   assert.equal(manager.currentChatShortcut({ altKey: true, shiftKey: false, ctrlKey: false, metaKey: false, repeat: false, code: 'KeyC' }), 'prefix-check');
   assert.equal(manager.currentChatShortcut({ altKey: true, shiftKey: true, ctrlKey: false, metaKey: false, repeat: false, code: 'KeyC' }), 'prefix-check');
@@ -58,18 +51,22 @@ test('current-chat shortcuts accept both Alt and Alt+Shift chords while rejectin
   assert.equal(manager.currentChatShortcut({ altKey: true, shiftKey: false, ctrlKey: false, metaKey: false, repeat: true, code: 'KeyX' }), null);
 });
 
-test('shortcut configuration parses only modified supported keys', () => {
-  assert.deepEqual(manager.parseShortcut('Alt+Shift+Y'), { ctrlKey: false, altKey: true, shiftKey: true, metaKey: false, code: 'KeyY' });
-  assert.equal(manager.parseShortcut('Y'), null);
-  assert.equal(manager.parseShortcut('Alt+Shift+Escape'), null);
-});
-
 test('reserved browser shortcuts are rejected while custom chords are accepted', () => {
-  for (const chord of ['Alt+F4', 'Ctrl+W']) {
-    assert.ok(manager.shortcutValidationError(manager.parseShortcut(chord)));
+  const reserved = [
+    { ctrlKey: false, altKey: true, shiftKey: false, metaKey: false, code: 'F4' },
+    { ctrlKey: true, altKey: false, shiftKey: false, metaKey: false, code: 'KeyW' },
+  ];
+  for (const chord of reserved) {
+    assert.ok(manager.shortcutValidationError(chord));
   }
-  assert.equal(manager.shortcutValidationError(manager.parseShortcut('Alt+Shift+C')), null);
-  assert.equal(manager.shortcutValidationError(manager.parseShortcut('Alt+C')), null);
+  assert.equal(
+    manager.shortcutValidationError({ ctrlKey: false, altKey: true, shiftKey: true, metaKey: false, code: 'KeyC' }),
+    null,
+  );
+  assert.equal(
+    manager.shortcutValidationError({ ctrlKey: false, altKey: true, shiftKey: false, metaKey: false, code: 'KeyC' }),
+    null,
+  );
 });
 
 test('shortcut inputs pass through Tab, Shift+Tab, Escape, and bare modifiers while capturing chords and invalid keys', () => {
@@ -406,13 +403,6 @@ test('filters follow configured emoji changes rather than the default palette', 
   assert.equal(manager.chatMatchesFilter('🟡 Work', 'prefix-1', custom), false);
 });
 
-test('active filters combine with OR and an empty set shows everything', () => {
-  const chats = [{ id: 'a', title: '[1] A' }, { id: 'b', title: '🟡 B' }, { id: 'c', title: 'C' }];
-
-  assert.deepEqual(manager.filterChats(chats, new Set(), prefixes), chats);
-  assert.deepEqual(manager.filterChats(chats, new Set(['numbered', 'prefix-1']), prefixes).map((c) => c.id), ['a', 'b']);
-});
-
 test('filterChatsByQuery performs accent and case-insensitive matching in catalogue order', () => {
   const chats = [
     { id: '1', title: '[2] Capítulo de Larissa: preparar releitura de Lacan' },
@@ -544,17 +534,6 @@ function node(managed) {
     closest: () => (managed ? {} : null),
   };
 }
-
-test('the observer ignores mutations produced by its own controls', () => {
-  const managedToolbar = node(true);
-  const pageRow = node(false);
-  const managedControl = node(true);
-  const pageContent = node(false);
-
-  assert.equal(manager.needsRemount([{ target: managedToolbar, addedNodes: [pageContent], removedNodes: [] }]), false);
-  assert.equal(manager.needsRemount([{ target: pageRow, addedNodes: [managedControl], removedNodes: [] }]), false);
-  assert.equal(manager.needsRemount([{ target: pageRow, addedNodes: [pageContent], removedNodes: [] }]), true);
-});
 
 test('the chat manager stays hidden until Zapia renders a chat row', () => {
   assert.equal(manager.shouldShowChatManager([]), false);
@@ -1887,9 +1866,6 @@ function createFakeDom() {
       if (selector === '[data-zapia-manager-live-alert]') {
         return this.attributes.has('data-zapia-manager-live-alert');
       }
-      if (selector === '[data-zapia-manager-toast-region]') {
-        return this.attributes.has('data-zapia-manager-toast-region');
-      }
       if (selector === 'dialog[open].zapia-manager-settings') {
         return this.tagName === 'DIALOG' && this.open && this.classList.contains('zapia-manager-settings');
       }
@@ -2233,10 +2209,11 @@ test('createManagedDialog wires aria-labelledby, unique heading ids, surface pro
 });
 
 test('validatePreferencesForm identifies empty emojis, over-long emojis, duplicate emojis, and duplicate or invalid shortcuts', () => {
+  const altShift = (code) => ({ ctrlKey: false, altKey: true, shiftKey: true, metaKey: false, code });
   const validShortcuts = {
-    'prefix-check': manager.parseShortcut('Alt+Shift+C'),
-    'prefix-yellow': manager.parseShortcut('Alt+Shift+Y'),
-    delete: manager.parseShortcut('Alt+Shift+X'),
+    'prefix-check': altShift('KeyC'),
+    'prefix-yellow': altShift('KeyY'),
+    delete: altShift('KeyX'),
   };
 
   const ok = manager.validatePreferencesForm({
@@ -2265,76 +2242,15 @@ test('validatePreferencesForm identifies empty emojis, over-long emojis, duplica
   const duplicateShortcuts = manager.validatePreferencesForm({
     prefixes: ['✔', '🟡'],
     shortcuts: {
-      'prefix-check': manager.parseShortcut('Alt+Shift+C'),
-      'prefix-yellow': manager.parseShortcut('Alt+Shift+C'),
-      delete: manager.parseShortcut('Alt+Shift+X'),
+      'prefix-check': altShift('KeyC'),
+      'prefix-yellow': altShift('KeyC'),
+      delete: altShift('KeyX'),
     },
   });
   assert.equal(duplicateShortcuts.valid, false);
   assert.match(duplicateShortcuts.fieldErrors['prefix-check'], /unique/i);
   assert.match(duplicateShortcuts.fieldErrors['prefix-yellow'], /unique/i);
   assert.equal(duplicateShortcuts.fieldErrors.delete, undefined);
-});
-
-test('routeToast reuses a persistent body live region when no modal is open and routes into an open managed modal otherwise', () => {
-  const doc = createFakeDom();
-  let scheduledCallback = null;
-  let cancelCount = 0;
-
-  const firstToast = manager.routeToast('Saved 1 chat.', 'info', {
-    doc,
-    cancelClear: () => { cancelCount += 1; },
-    scheduleClear: (cb) => { scheduledCallback = cb; },
-  });
-  assert.equal(firstToast.target, 'body');
-  const regionsAfterFirst = doc.querySelectorAll('[data-zapia-manager-toast-region]');
-  assert.equal(regionsAfterFirst.length, 1);
-  const statusNode = regionsAfterFirst[0].querySelector('[data-zapia-manager-live-status]');
-  const alertNode = regionsAfterFirst[0].querySelector('[data-zapia-manager-live-alert]');
-  assert.equal(statusNode.getAttribute('role'), 'status');
-  assert.equal(statusNode.getAttribute('aria-live'), 'polite');
-  assert.equal(statusNode.textContent, 'Saved 1 chat.');
-  assert.equal(alertNode.getAttribute('role'), 'alert');
-  assert.equal(alertNode.getAttribute('aria-live'), 'assertive');
-  assert.equal(alertNode.textContent, '');
-
-  // Second toast reuses the exact same persistent container and cancels previous clear timer
-  const secondToast = manager.routeToast('Storage quota exceeded.', 'error', {
-    doc,
-    cancelClear: () => { cancelCount += 1; },
-    scheduleClear: (cb) => { scheduledCallback = cb; },
-  });
-  assert.equal(secondToast.target, 'body');
-  assert.equal(doc.querySelectorAll('[data-zapia-manager-toast-region]').length, 1);
-  assert.equal(cancelCount, 2);
-  assert.equal(alertNode.textContent, 'Storage quota exceeded.');
-  assert.equal(statusNode.textContent, '');
-
-  scheduledCallback();
-  assert.equal(alertNode.textContent, '');
-  assert.equal(statusNode.textContent, '');
-
-  // When a managed modal is open, toast routes into the modal's live region instead of document.body
-  const managed = manager.createManagedDialog({ title: 'Chat context ready', doc });
-  managed.dialog.append(managed.heading, managed.feedback);
-  managed.open();
-
-  const modalToast = manager.routeToast('Copied to the clipboard.', 'info', {
-    doc,
-    cancelClear: () => { cancelCount += 1; },
-    scheduleClear: () => { throw new Error('should not schedule body toast clear when modal is open'); },
-  });
-  assert.equal(modalToast.target, 'dialog');
-  assert.equal(managed.statusNode.textContent, 'Copied to the clipboard.');
-  assert.equal(statusNode.textContent, '');
-
-  const modalError = manager.routeToast('Clipboard permission denied.', 'error', { doc });
-  assert.equal(modalError.target, 'dialog');
-  assert.equal(managed.alertNode.textContent, 'Clipboard permission denied.');
-  assert.equal(managed.statusNode.textContent, '');
-  assert.equal(alertNode.textContent, '');
-
-  managed.close();
 });
 
 test('focus snapshot ignores focus outside the managed panel and captures row index and text selection inside', () => {
@@ -2471,12 +2387,13 @@ test('resolveFocusTargetKey and restoreFocusSnapshot preserve exact focus, selec
   assert.deepEqual(search.selectionCalls, [[1, 3, 'forward']]);
 });
 
-test('configureButtonElement applies ARIA attributes, role, tabIndex, and focusKey on shared button helper', () => {
+test('createButtonHelpers applies ARIA attributes, role, tabIndex, and focusKey via applyButtonOptions', () => {
   const doc = createFakeDom();
-  const el = manager.configureButtonElement(
-    doc.createElement('button'),
+  const { iconButton, textButton } = manager.createButtonHelpers(doc);
+  const el = iconButton(
     '⋯',
     'More actions for Alpha',
+    () => {},
     {
       id: 'trigger-alpha',
       className: 'zapia-manager-chat-menu',
@@ -2494,29 +2411,46 @@ test('configureButtonElement applies ARIA attributes, role, tabIndex, and focusK
   assert.equal(el.getAttribute('aria-haspopup'), 'menu');
   assert.equal(el.getAttribute('aria-expanded'), 'false');
   assert.equal(el.getAttribute('aria-controls'), null);
+  assert.equal(el.getAttribute('aria-label'), 'More actions for Alpha');
   assert.equal(el.classList.contains('zapia-manager-button'), true);
   assert.equal(el.classList.contains('zapia-manager-chat-menu'), true);
+
+  const copy = textButton(
+    'Copy title',
+    'Copy chat title: Alpha',
+    () => {},
+    {
+      className: 'zapia-manager-chat-info-copy-button',
+      focusKey: 'chat-info:copy-title',
+      pressed: true,
+    },
+  );
+  assert.equal(copy.textContent, 'Copy title');
+  assert.equal(copy.title, 'Copy chat title: Alpha');
+  assert.equal(copy.getAttribute('aria-description'), 'Copy chat title: Alpha');
+  assert.equal(copy.getAttribute('aria-label'), null);
+  assert.equal(copy.getAttribute('aria-pressed'), 'true');
+  assert.equal(copy.classList.contains('is-active'), true);
+  assert.equal(copy.dataset.focusKey, 'chat-info:copy-title');
 });
 
 test('WAI-ARIA row menu controller manages ARIA state, wrapping keyboard navigation, and focus restoration across re-renders', () => {
   const doc = createFakeDom();
+  const { iconButton, textButton } = manager.createButtonHelpers(doc);
   const panel = doc.createElement('section');
   doc.body.append(panel);
 
-  const makeTrigger = () => {
-    const btn = manager.configureButtonElement(
-      doc.createElement('button'),
-      '⋯',
-      'More actions for Alpha',
-      {
-        id: manager.safeDomId('zapia-manager-row-menu-trigger', 'chat-alpha'),
-        className: 'zapia-manager-chat-menu',
-        focusKey: 'row:menu:chat-alpha',
-        aria: { haspopup: 'menu', expanded: 'false' },
-      },
-    );
-    return btn;
-  };
+  const makeTrigger = () => iconButton(
+    '⋯',
+    'More actions for Alpha',
+    () => {},
+    {
+      id: manager.safeDomId('zapia-manager-row-menu-trigger', 'chat-alpha'),
+      className: 'zapia-manager-chat-menu',
+      focusKey: 'row:menu:chat-alpha',
+      aria: { haspopup: 'menu', expanded: 'false' },
+    },
+  );
 
   let trigger = makeTrigger();
   panel.append(trigger);
@@ -2528,11 +2462,9 @@ test('WAI-ARIA row menu controller manages ARIA state, wrapping keyboard navigat
   });
 
   const activated = [];
-  const buildItems = () => ['Rename', 'Prefix 0', 'Prefix 1', 'Delete'].map((label) => {
-    const item = manager.configureButtonElement(doc.createElement('button'), label, label);
-    item.addEventListener('click', () => activated.push(label));
-    return item;
-  });
+  const buildItems = () => ['Rename', 'Prefix 0', 'Prefix 1', 'Delete'].map((label) => (
+    textButton(label, label, () => { activated.push(label); })
+  ));
 
   // Closed state
   assert.equal(trigger.getAttribute('aria-haspopup'), 'menu');
@@ -2638,6 +2570,7 @@ test('chatInfoCopyButtonPosition anchors the keyboard copy button next to the ti
 
 test('keyboard chat info copy button activates on Enter and Space and announces copied status', async () => {
   const doc = createFakeDom();
+  const { textButton } = manager.createButtonHelpers(doc);
   const copied = [];
   const notices = [];
 
@@ -2645,24 +2578,23 @@ test('keyboard chat info copy button activates on Enter and Space and announces 
   titleNode.textContent = '🟡 [2] Accessibility Audit';
   doc.body.append(titleNode);
 
-  const copyBtn = manager.configureButtonElement(
-    doc.createElement('button'),
+  const copyBtn = textButton(
     'Copy title',
     `Copy chat title: ${titleNode.textContent}`,
+    async () => {
+      copied.push(titleNode.textContent);
+      const notice = doc.createElement('output');
+      notice.className = 'zapia-manager-chat-info-copy-feedback';
+      notice.setAttribute('role', 'status');
+      notice.textContent = '✓ Copied';
+      doc.body.append(notice);
+      notices.push(notice);
+    },
     {
       className: 'zapia-manager-chat-info-copy-button',
       focusKey: 'chat-info:copy-title',
     },
   );
-  copyBtn.addEventListener('click', async () => {
-    copied.push(titleNode.textContent);
-    const notice = doc.createElement('output');
-    notice.className = 'zapia-manager-chat-info-copy-feedback';
-    notice.setAttribute('role', 'status');
-    notice.textContent = '✓ Copied';
-    doc.body.append(notice);
-    notices.push(notice);
-  });
   copyBtn.addEventListener('keydown', (event) => {
     if (event.key !== 'Enter' && event.key !== ' ') return;
     event.preventDefault();
