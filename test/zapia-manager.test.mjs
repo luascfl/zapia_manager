@@ -3542,17 +3542,22 @@ function bootUserscriptHarness(chats, { listScroll = 0, fetchImpl = null } = {})
     getClientRects() { return [this.getBoundingClientRect()]; }
   }
 
+  const docListeners = new Map();
   const doc = {
     documentElement: new MockElement('html'),
     head: new MockElement('head'),
     body: new MockElement('body'),
     activeElement: null,
     title: 'Zapia',
+    _listeners: docListeners,
     createElement(tag) { metrics.createdElements += 1; return new MockElement(tag); },
     createTextNode(text) { return new MockText(text); },
     querySelector(sel) { return this.documentElement.querySelector(sel); },
     querySelectorAll(sel) { return this.documentElement.querySelectorAll(sel); },
-    addEventListener() {},
+    addEventListener(type, fn) {
+      if (!docListeners.has(type)) docListeners.set(type, []);
+      docListeners.get(type).push(fn);
+    },
   };
   doc.documentElement.append(doc.head, doc.body);
 
@@ -3580,6 +3585,9 @@ function bootUserscriptHarness(chats, { listScroll = 0, fetchImpl = null } = {})
     document: doc,
     Element: MockElement,
     HTMLElement: MockElement,
+    HTMLInputElement: class {},
+    HTMLTextAreaElement: class {},
+    HTMLSelectElement: class {},
     Node: MockNode,
     location: new URL('https://app.zapia.com/chat'),
     localStorage: makeStorage(storageMap),
@@ -3676,6 +3684,10 @@ test('persistent panel shell reconciles keyed rows without replaceChildren or pe
     assert.ok(rowMenu);
     assert.equal(rowMenu.dataset.chatId, 'chat-0');
     rowMenu.remove();
+
+    // Clear selection before verifying zero-element-creation search reconciliation
+    // (dropping hidden selected chats on search intentionally creates an Undo warning toast).
+    panel.querySelector('[data-focus-key="batch:clear"]').dispatchEvent({ type: 'click', bubbles: true });
 
     // Open search, type in the middle of query: input stays mounted, focus/caret never reset, NFD runs <= 1 time
     panel.querySelector('.zapia-manager-search').dispatchEvent({ type: 'click', bubbles: true });
@@ -3814,6 +3826,289 @@ test('copySelectedChatsContext updates only the copy button label without rebuil
     assert.equal(copyBtn.textContent, 'Copy context');
     assert.equal(copyBtn.disabled, false);
     assert.equal(capturedPanel.querySelectorAll('.zapia-manager-chat-option')[0], rowBefore);
+  } finally {
+    env.sandbox.__zapiaManager.dispose();
+  }
+});
+
+test('hasManagedPrefix detects default and variation-selector prefixes and rejects unprefixed titles', () => {
+  assert.equal(manager.hasManagedPrefix('✔ Q3 Enterprise Renewal'), true);
+  assert.equal(manager.hasManagedPrefix('✔\uFE0F Q3 Enterprise Renewal'), true);
+  assert.equal(manager.hasManagedPrefix('🟡 Billing Discrepancy'), true);
+  assert.equal(manager.hasManagedPrefix('Workspace Seat Upgrade'), false);
+  assert.equal(manager.hasManagedPrefix(''), false);
+});
+
+test('createNotificationCenter renders optional toast action button, invokes callback, and dismisses notice', () => {
+  const doc = createFakeDom();
+  const center = manager.createNotificationCenter({ doc });
+  let undone = false;
+  try {
+    center.notify('2 hidden chats unselected after filter change.', 'warning', {
+      action: {
+        label: 'Undo',
+        title: 'Restore previous view and selection',
+        onClick: () => { undone = true; },
+      },
+    });
+    const toast = doc.querySelector('.zapia-manager-toast-warning');
+    assert.ok(toast);
+    const actionBtn = toast.querySelector('.zapia-manager-toast-action');
+    assert.ok(actionBtn);
+    assert.equal(actionBtn.textContent, 'Undo');
+    assert.equal(center.getState().activeCount, 1);
+
+    actionBtn.dispatchEvent({ type: 'click', bubbles: true });
+    assert.equal(undone, true);
+    assert.equal(center.getState().activeCount, 0);
+    assert.equal(doc.querySelector('.zapia-manager-toast-warning'), null);
+  } finally {
+    center.dispose();
+  }
+});
+
+test('batch bar omits single-chat shortcut suffixes and exposes Remove prefix alongside all 6 actions', () => {
+  const chats = [
+    { id: 'c1', threadId: 't1', title: '✔ Done chat', pinned: false },
+    { id: 'c2', threadId: 't2', title: '🟡 Agent chat', pinned: false },
+    { id: 'c3', threadId: 't3', title: 'Plain chat', pinned: false },
+  ];
+  const env = bootUserscriptHarness(chats);
+  try {
+    const panel = env.doc.querySelector('[data-zapia-manager-panel]');
+    const firstCb = panel.querySelector('.zapia-manager-chat-option input[type="checkbox"]');
+    firstCb.checked = true;
+    firstCb.dispatchEvent({ type: 'click', bubbles: true });
+
+    const actions = panel.querySelector('.zapia-manager-panel-actions');
+    assert.ok(actions);
+    const labels = [...actions.querySelectorAll('button')].map((btn) => btn.textContent);
+    assert.deepEqual(labels, [
+      'Copy context',
+      '✔ Prefix',
+      '🟡 Prefix',
+      'Remove prefix',
+      'Delete',
+      'Clear selection',
+    ]);
+    for (const label of labels) {
+      assert.ok(!label.includes('Alt+'), `Unexpected shortcut hint in batch label: ${label}`);
+    }
+  } finally {
+    env.sandbox.__zapiaManager.dispose();
+  }
+});
+
+test('Select all visible toolbar tracks unchecked, indeterminate, and checked states and toggles visible selection', () => {
+  const chats = [
+    { id: 'c1', threadId: 't1', title: '✔ First', pinned: false },
+    { id: 'c2', threadId: 't2', title: '🟡 Second', pinned: false },
+    { id: 'c3', threadId: 't3', title: 'Third', pinned: false },
+  ];
+  const env = bootUserscriptHarness(chats);
+  try {
+    const panel = env.doc.querySelector('[data-zapia-manager-panel]');
+    const selectAll = panel.querySelector('[data-focus-key="selection:select-all"]');
+    const countLabel = panel.querySelector('.zapia-manager-selection-count');
+    assert.ok(selectAll);
+    assert.equal(selectAll.checked, false);
+    assert.equal(selectAll.indeterminate, false);
+    assert.equal(countLabel.textContent, '0 selected');
+
+    // Row checkboxes expose Shift-click range selection tooltip
+    const rowCheckboxes = panel.querySelectorAll('.zapia-manager-chat-option input[type="checkbox"]');
+    assert.equal(rowCheckboxes[0].title, 'Shift+click to select a range');
+
+    // Selecting one row puts Select all visible into indeterminate state
+    rowCheckboxes[0].checked = true;
+    rowCheckboxes[0].dispatchEvent({ type: 'click', bubbles: true });
+    assert.equal(selectAll.checked, false);
+    assert.equal(selectAll.indeterminate, true);
+    assert.equal(countLabel.textContent, '1 selected');
+
+    // Clicking Select all visible selects all 3 visible chats
+    selectAll.dispatchEvent({ type: 'change', bubbles: true });
+    assert.equal(selectAll.checked, true);
+    assert.equal(selectAll.indeterminate, false);
+    assert.equal(countLabel.textContent, '3 selected');
+    for (const cb of panel.querySelectorAll('.zapia-manager-chat-option input[type="checkbox"]')) {
+      assert.equal(cb.checked, true);
+    }
+
+    // Clicking Select all visible again clears all visible selections
+    selectAll.dispatchEvent({ type: 'change', bubbles: true });
+    assert.equal(selectAll.checked, false);
+    assert.equal(selectAll.indeterminate, false);
+    assert.equal(countLabel.textContent, '0 selected');
+    assert.equal(panel.querySelector('.zapia-manager-panel-actions'), null);
+  } finally {
+    env.sandbox.__zapiaManager.dispose();
+  }
+});
+
+test('pruneHiddenSelection shows warning toast with working Undo across filter, view option, and search changes', () => {
+  const chats = [
+    { id: 'c1', threadId: 't1', title: '✔ Completed A', pinned: false },
+    { id: 'c2', threadId: 't2', title: '🟡 Agent B', pinned: false },
+    { id: 'c3', threadId: 't3', title: 'Plain C', pinned: false },
+  ];
+  const env = bootUserscriptHarness(chats);
+  try {
+    const panel = env.doc.querySelector('[data-zapia-manager-panel]');
+    const selectAll = panel.querySelector('[data-focus-key="selection:select-all"]');
+    selectAll.dispatchEvent({ type: 'change', bubbles: true });
+    assert.equal(panel.querySelector('.zapia-manager-selection-count').textContent, '3 selected');
+
+    // 1. Toggle ✔ filter: drops 2 hidden chats and shows warning toast with Undo
+    const prefix0Chip = panel.querySelector('[data-focus-key="filter:prefix-0"]');
+    prefix0Chip.dispatchEvent({ type: 'click', bubbles: true });
+    assert.equal(panel.querySelectorAll('.zapia-manager-chat-option').length, 1);
+    assert.equal(panel.querySelector('.zapia-manager-selection-count').textContent, '1 selected');
+    let toast = env.doc.querySelector('.zapia-manager-toast-warning');
+    assert.ok(toast);
+    assert.match(toast.querySelector('.zapia-manager-toast-message').textContent, /2 hidden chats unselected after filter change\./);
+    toast.querySelector('.zapia-manager-toast-action').dispatchEvent({ type: 'click', bubbles: true });
+    assert.equal(panel.querySelectorAll('.zapia-manager-chat-option').length, 3);
+    assert.equal(panel.querySelector('.zapia-manager-selection-count').textContent, '3 selected');
+
+    // 2. Toggle Hide completed view option: drops 1 hidden chat and Undo restores it
+    const hideCompleted = panel.querySelector('[data-focus-key="view:hideCompleted"]');
+    hideCompleted.checked = true;
+    hideCompleted.dispatchEvent({ type: 'change', bubbles: true });
+    assert.equal(panel.querySelectorAll('.zapia-manager-chat-option').length, 2);
+    assert.equal(panel.querySelector('.zapia-manager-selection-count').textContent, '2 selected');
+    toast = env.doc.querySelector('.zapia-manager-toast-warning');
+    assert.ok(toast);
+    assert.match(toast.querySelector('.zapia-manager-toast-message').textContent, /1 hidden chat unselected after view option change\./);
+    toast.querySelector('.zapia-manager-toast-action').dispatchEvent({ type: 'click', bubbles: true });
+    assert.equal(panel.querySelectorAll('.zapia-manager-chat-option').length, 3);
+    assert.equal(panel.querySelector('.zapia-manager-selection-count').textContent, '3 selected');
+
+    // 3. Search query drops 2 hidden chats and Undo restores query + selection
+    panel.querySelector('.zapia-manager-search').dispatchEvent({ type: 'click', bubbles: true });
+    const searchInput = panel.querySelector('.zapia-manager-search-input');
+    searchInput.value = 'Agent B';
+    searchInput.dispatchEvent({ type: 'input', bubbles: true });
+    assert.equal(panel.querySelectorAll('.zapia-manager-chat-option').length, 1);
+    assert.equal(panel.querySelector('.zapia-manager-selection-count').textContent, '1 selected');
+    toast = env.doc.querySelector('.zapia-manager-toast-warning');
+    assert.ok(toast);
+    assert.match(toast.querySelector('.zapia-manager-toast-message').textContent, /2 hidden chats unselected after search change\./);
+    toast.querySelector('.zapia-manager-toast-action').dispatchEvent({ type: 'click', bubbles: true });
+    assert.equal(panel.querySelectorAll('.zapia-manager-chat-option').length, 3);
+    assert.equal(panel.querySelector('.zapia-manager-selection-count').textContent, '3 selected');
+  } finally {
+    env.sandbox.__zapiaManager.dispose();
+  }
+});
+
+test('openRowMenu exposes Copy context, Remove prefix (disabled when unprefixed), and Hide chat with Settings toast', async () => {
+  const chats = [
+    { id: 'c1', threadId: 't1', title: '✔ API Webhook Timeout', pinned: false },
+    { id: 'c2', threadId: 't2', title: 'Workspace Seat Upgrade', pinned: false },
+  ];
+  let copiedText = '';
+  const env = bootUserscriptHarness(chats, {
+    fetchImpl: async (url) => {
+      if (String(url).includes('/messages')) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            messages: [{ role: 'user', message_type: 'TEXT', content: 'Webhook failed', sequence: 1 }],
+            has_more: false,
+          }),
+          clone() { return this; },
+        };
+      }
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({ threads: [], threads_pinned: [], has_more: false }),
+        clone() { return this; },
+      };
+    },
+  });
+  env.sandbox.navigator.clipboard.writeText = async (text) => { copiedText = text; };
+  try {
+    await env.sandbox.fetch('https://app.zapia.com/api/v1/threads?contact_number=1&device_id=2&user_email=a@b.c&auth_token=tok');
+    const panel = env.doc.querySelector('[data-zapia-manager-panel]');
+    const rows = panel.querySelectorAll('.zapia-manager-chat-option');
+
+    // Open menu on prefixed chat
+    rows[0].querySelector('.zapia-manager-chat-menu').dispatchEvent({ type: 'click', bubbles: true });
+    let menu = env.doc.querySelector('.zapia-manager-row-menu');
+    assert.ok(menu);
+    let items = [...menu.querySelectorAll('button')];
+    assert.deepEqual(
+      items.map((item) => item.textContent),
+      ['Rename', 'Copy context', '✔ Prefix', '🟡 Prefix', 'Remove prefix', 'Hide chat', 'Delete'],
+    );
+    assert.equal(items[4].disabled, false);
+
+    // Click Copy context for single chat without selecting any checkboxes
+    items[1].dispatchEvent({ type: 'click', bubbles: true });
+    await new Promise((resolve) => setTimeout(resolve, 25));
+    assert.match(copiedText, /API Webhook Timeout/);
+    assert.match(copiedText, /Webhook failed/);
+
+    // Open menu on unprefixed chat: Remove prefix must be disabled
+    rows[1].querySelector('.zapia-manager-chat-menu').dispatchEvent({ type: 'click', bubbles: true });
+    menu = env.doc.querySelector('.zapia-manager-row-menu');
+    items = [...menu.querySelectorAll('button')];
+    assert.equal(items[4].textContent, 'Remove prefix');
+    assert.equal(items[4].disabled, true);
+
+    // Click Hide chat: hides row and shows toast pointing to Settings -> Hidden chats
+    items[5].dispatchEvent({ type: 'click', bubbles: true });
+    assert.equal(panel.querySelectorAll('.zapia-manager-chat-option').length, 1);
+    const infoToasts = [...env.doc.querySelectorAll('.zapia-manager-toast-info .zapia-manager-toast-message')].map((el) => el.textContent);
+    assert.ok(infoToasts.some((msg) => msg.includes('Settings') && msg.includes('Hidden chats')));
+  } finally {
+    env.sandbox.__zapiaManager.dispose();
+  }
+});
+
+test('Alt+X delete shortcut requires confirmation when chats are selected and does not silently delete open chat', async () => {
+  const chats = [
+    { id: 'c1', threadId: 't1', title: '✔ First', pinned: false },
+    { id: 'c2', threadId: 't2', title: 'Second', pinned: false },
+  ];
+  const env = bootUserscriptHarness(chats);
+  const confirmPrompts = [];
+  env.sandbox.confirm = (msg) => {
+    confirmPrompts.push(msg);
+    return false;
+  };
+  try {
+    const panel = env.doc.querySelector('[data-zapia-manager-panel]');
+    const firstCb = panel.querySelector('.zapia-manager-chat-option input[type="checkbox"]');
+    firstCb.checked = true;
+    firstCb.dispatchEvent({ type: 'click', bubbles: true });
+
+    // Dispatch Alt+X keyboard shortcut on document
+    const keydownListeners = env.doc._listeners.get('keydown') ?? [];
+    assert.ok(keydownListeners.length > 0);
+    for (const fn of keydownListeners) {
+      fn({
+        altKey: true,
+        shiftKey: false,
+        ctrlKey: false,
+        metaKey: false,
+        code: 'KeyX',
+        key: 'x',
+        defaultPrevented: false,
+        target: env.doc.body,
+        preventDefault() {},
+        stopPropagation() {},
+      });
+    }
+    await Promise.resolve();
+    assert.equal(confirmPrompts.length, 1);
+    assert.match(confirmPrompts[0], /currently open chat/i);
+    assert.match(confirmPrompts[0], /1 selected chat/i);
+    const infoToasts = [...env.doc.querySelectorAll('.zapia-manager-toast-info .zapia-manager-toast-message')].map((el) => el.textContent);
+    assert.ok(infoToasts.some((msg) => msg.includes('targets the open chat')));
   } finally {
     env.sandbox.__zapiaManager.dispose();
   }
