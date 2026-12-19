@@ -3818,3 +3818,696 @@ test('copySelectedChatsContext updates only the copy button label without rebuil
     env.sandbox.__zapiaManager.dispose();
   }
 });
+
+test('hasIntactTail, isRecentUntitledThread, untitledPageCursors, and threadListSignature handle intact, gapped, and cyclic chains', () => {
+  const now = 1_700_000_000_000;
+  const recentIso = new Date(now - 30_000).toISOString();
+  const staleIso = new Date(now - 240_000).toISOString();
+
+  const pages = new Map([
+    [null, {
+      before: null,
+      nextCursor: 'c1',
+      hasMore: true,
+      threads: [
+        { id: 'ape@t0', label: '', pinned: false, createdAt: recentIso },
+        { id: 'ape@t1', label: 'Chat 1', pinned: false, createdAt: staleIso },
+      ],
+    }],
+    ['c1', {
+      before: 'c1',
+      nextCursor: 'c2',
+      hasMore: true,
+      threads: [
+        { id: 'ape@t2', label: '', pinned: false, createdAt: staleIso },
+        { id: 'ape@t3', label: 'Chat 3', pinned: true, createdAt: staleIso },
+      ],
+    }],
+    ['c2', {
+      before: 'c2',
+      nextCursor: null,
+      hasMore: false,
+      threads: [
+        { id: 'ape@t4', label: '', pinned: false, createdAt: recentIso },
+      ],
+    }],
+  ]);
+
+  assert.equal(manager.hasIntactTail(pages, 'c1'), true);
+  assert.equal(manager.hasIntactTail(pages, 'c2'), true);
+  assert.equal(manager.hasIntactTail(pages, 'missing'), false);
+  assert.equal(manager.hasIntactTail(pages, null), false);
+  assert.equal(manager.hasIntactTail(pages, 'c1', new Set(['c2'])), false);
+
+  const cyclic = new Map([
+    ['c1', { before: 'c1', nextCursor: 'c2', hasMore: true, threads: [] }],
+    ['c2', { before: 'c2', nextCursor: 'c1', hasMore: true, threads: [] }],
+  ]);
+  assert.equal(manager.hasIntactTail(cyclic, 'c1'), false);
+
+  assert.equal(manager.isRecentUntitledThread({ label: '', createdAt: recentIso }, now), true);
+  assert.equal(manager.isRecentUntitledThread({ label: '', createdAt: staleIso }, now), false);
+  assert.equal(manager.isRecentUntitledThread({ label: 'Named', createdAt: recentIso }, now), false);
+
+  assert.deepEqual(manager.untitledPageCursors(pages, now), [null, 'c2']);
+
+  const sig1 = manager.threadListSignature(pages);
+  assert.ok(typeof sig1 === 'string' && sig1.includes('ape@t3|Chat 3|1'));
+  pages.delete('c2');
+  assert.equal(manager.hasIntactTail(pages, 'c1'), false);
+  assert.equal(manager.threadListSignature(pages), null);
+});
+
+function createThreadSyncSimHarness({
+  pageCount = 20,
+  threadsPerPage = 50,
+  rttMs = 250,
+  startTime = 1_700_000_000_000,
+  untitledOnPage = null,
+  titleAppearsAtMs = null,
+  generatedTitle = 'Generated Title',
+  pendingIds = [],
+} = {}) {
+  const source = fs.readFileSync(new URL('../zapia-manager.user.js', import.meta.url), 'utf8');
+  const hookedSource = source.replace(
+    'installThreadListObserver();',
+    `window.__testThreadSync = {
+      fetchThreadChain,
+      requestThreadChain,
+      refreshAfterAction,
+      reconcileCatalogue,
+      scheduleStaleCheck,
+      refreshPendingReplies,
+      scanAllChats,
+      threadPages,
+      titleIndex,
+      getTitleIndexCache: () => titleIndexCache,
+      getThreadsVersion: () => threadsVersion,
+      getUnreadVersion: () => unreadVersion,
+      getStaleCheckScheduled: () => staleCheckScheduled,
+      getKnownChats: () => knownChats,
+      getUnreadByThreadId: () => unreadByThreadId,
+    };
+    installThreadListObserver();`,
+  );
+
+  // Virtual discrete-event clock
+  let now = startTime;
+  let nextTimerId = 1;
+  const timers = new Map();
+  const scheduledTimeouts = [];
+
+  const vSetTimeout = (fn, delay = 0) => {
+    const id = nextTimerId++;
+    const safeDelay = Math.max(0, Number(delay) || 0);
+    scheduledTimeouts.push({ id, delay: safeDelay, scheduledAt: now });
+    timers.set(id, { id, fn, time: now + safeDelay, interval: null });
+    return id;
+  };
+  const vClearTimeout = (id) => { timers.delete(id); };
+  const vSetInterval = (fn, delay = 0) => {
+    const id = nextTimerId++;
+    const safeDelay = Math.max(1, Number(delay) || 1);
+    timers.set(id, { id, fn, time: now + safeDelay, interval: safeDelay });
+    return id;
+  };
+  const vClearInterval = (id) => { timers.delete(id); };
+
+  const flushMicrotasks = async () => {
+    for (let i = 0; i < 8; i += 1) await Promise.resolve();
+  };
+
+  const advance = async (ms) => {
+    const target = now + ms;
+    await flushMicrotasks();
+    for (;;) {
+      let next = null;
+      for (const timer of timers.values()) {
+        if (timer.time <= target && (!next || timer.time < next.time || (timer.time === next.time && timer.id < next.id))) {
+          next = timer;
+        }
+      }
+      if (!next) break;
+      now = next.time;
+      if (next.interval !== null) {
+        next.time += next.interval;
+      } else {
+        timers.delete(next.id);
+      }
+      next.fn();
+      await flushMicrotasks();
+    }
+    now = target;
+    await flushMicrotasks();
+  };
+
+  // Build mutable server dataset (P pages x threadsPerPage)
+  const buildPages = (count, cursorPrefix = 'cur') => {
+    const map = new Map();
+    for (let p = 0; p < count; p += 1) {
+      const before = p === 0 ? null : `${cursorPrefix}_${p}`;
+      const nextCursor = p + 1 < count ? `${cursorPrefix}_${p + 1}` : null;
+      const threads = [];
+      for (let i = 0; i < threadsPerPage; i += 1) {
+        const idx = p * threadsPerPage + i;
+        const isUntitled = untitledOnPage === p && i === 0;
+        threads.push({
+          id: `ape@thread_${idx}`,
+          label: isUntitled ? '' : `Chat ${idx}`,
+          unread_count: 0,
+          created_at: new Date(startTime - (isUntitled ? 1000 : 86_400_000)).toISOString(),
+        });
+      }
+      map.set(before, {
+        before,
+        next_cursor: nextCursor,
+        has_more: nextCursor !== null,
+        threads,
+        threads_pinned: [],
+      });
+    }
+    return map;
+  };
+
+  let serverPages = buildPages(pageCount);
+
+  const stats = {
+    requests: [],
+    inFlight: 0,
+    maxConcurrent: 0,
+    overlaps: 0,
+    jsonParses: 0,
+    cloneCalls: 0,
+    abortedRequests: 0,
+  };
+  const resetStats = () => {
+    stats.requests.length = 0;
+    stats.inFlight = 0;
+    stats.maxConcurrent = 0;
+    stats.overlaps = 0;
+    stats.jsonParses = 0;
+    stats.cloneCalls = 0;
+    stats.abortedRequests = 0;
+  };
+
+  const makeResponse = (body) => {
+    const resp = {
+      ok: true,
+      status: 200,
+      async json() {
+        stats.jsonParses += 1;
+        return structuredClone(body);
+      },
+      clone() {
+        stats.cloneCalls += 1;
+        return makeResponse(body);
+      },
+    };
+    return resp;
+  };
+
+  const rawFetchImpl = (input, init = {}) => {
+    const url = new URL(String(input), 'https://app.zapia.com');
+    const before = url.searchParams.get('before');
+    const unreadOnly = url.searchParams.get('has_unread') === 'true';
+    const isThreads = /\/api\/v1\/threads$/u.test(url.pathname);
+
+    if (isThreads && !unreadOnly) {
+      if (stats.inFlight > 0) stats.overlaps += 1;
+      stats.inFlight += 1;
+      if (stats.inFlight > stats.maxConcurrent) stats.maxConcurrent = stats.inFlight;
+      stats.requests.push({ time: now - startTime, before });
+    }
+
+    return new Promise((resolve, reject) => {
+      const signal = init?.signal;
+      if (signal?.aborted) {
+        if (isThreads && !unreadOnly) stats.inFlight -= 1;
+        stats.abortedRequests += 1;
+        reject(new DOMException('Aborted', 'AbortError'));
+        return;
+      }
+      const onAbort = () => {
+        vClearTimeout(tid);
+        if (isThreads && !unreadOnly) stats.inFlight -= 1;
+        stats.abortedRequests += 1;
+        reject(new DOMException('Aborted', 'AbortError'));
+      };
+      signal?.addEventListener('abort', onAbort, { once: true });
+
+      const tid = vSetTimeout(() => {
+        signal?.removeEventListener('abort', onAbort);
+        if (isThreads && !unreadOnly) stats.inFlight -= 1;
+        const page = serverPages.get(before) ?? {
+          threads: [],
+          threads_pinned: [],
+          has_more: false,
+          next_cursor: null,
+        };
+        const body = structuredClone(page);
+        if (
+          titleAppearsAtMs !== null
+          && untitledOnPage !== null
+          && now - startTime >= titleAppearsAtMs
+        ) {
+          const targetId = `ape@thread_${untitledOnPage * threadsPerPage}`;
+          const t = body.threads.find((item) => item.id === targetId);
+          if (t && !t.label) t.label = generatedTitle;
+        }
+        resolve(makeResponse(body));
+      }, rttMs);
+    });
+  };
+
+  // Minimal DOM + storage + IDB stubs
+  class SimpleNode {
+    constructor(tag = 'div') {
+      this.nodeType = 1;
+      this.tagName = tag.toUpperCase();
+      this.childNodes = [];
+      this.parentNode = null;
+      this.style = { setProperty() {}, removeProperty() {} };
+      this.dataset = {};
+      this.attributes = new Map();
+      this.classList = {
+        _s: new Set(),
+        add(...a) { a.forEach((x) => x && this._s.add(x)); },
+        remove(...a) { a.forEach((x) => this._s.delete(x)); },
+        toggle(x, f) { if (f === undefined ? !this._s.has(x) : f) { this._s.add(x); return true; } this._s.delete(x); return false; },
+        contains(x) { return this._s.has(x); },
+      };
+      this.textContent = '';
+    }
+    get isConnected() { return true; }
+    get firstChild() { return this.childNodes[0] ?? null; }
+    get children() { return this.childNodes.filter((n) => n?.nodeType === 1); }
+    get nextSibling() {
+      if (!this.parentNode) return null;
+      const idx = this.parentNode.childNodes.indexOf(this);
+      return idx >= 0 ? (this.parentNode.childNodes[idx + 1] ?? null) : null;
+    }
+    setAttribute(k, v) { this.attributes.set(k, String(v)); }
+    getAttribute(k) { return this.attributes.get(k) ?? null; }
+    removeAttribute(k) { this.attributes.delete(k); }
+    append(...nodes) { for (const n of nodes) { if (n && typeof n === 'object') { n.parentNode = this; this.childNodes.push(n); } } }
+    appendChild(n) { this.append(n); return n; }
+    insertBefore(n, ref) {
+      if (!n || typeof n !== 'object') return n;
+      if (n.parentNode) n.remove?.();
+      n.parentNode = this;
+      const idx = ref ? this.childNodes.indexOf(ref) : -1;
+      if (idx >= 0) this.childNodes.splice(idx, 0, n);
+      else this.childNodes.push(n);
+      return n;
+    }
+    replaceChildren(...nodes) {
+      for (const c of this.childNodes) { if (c && typeof c === 'object') c.parentNode = null; }
+      this.childNodes = [];
+      this.append(...nodes);
+    }
+    contains(other) {
+      let cur = other;
+      while (cur) { if (cur === this) return true; cur = cur.parentNode; }
+      return false;
+    }
+    remove() {
+      if (!this.parentNode) return;
+      const idx = this.parentNode.childNodes.indexOf(this);
+      if (idx >= 0) this.parentNode.childNodes.splice(idx, 1);
+      this.parentNode = null;
+    }
+    addEventListener() {}
+    removeEventListener() {}
+    querySelector() { return null; }
+    querySelectorAll() { return []; }
+    getBoundingClientRect() { return { left: 0, top: 0, right: 0, bottom: 0, width: 0, height: 0 }; }
+    getClientRects() { return []; }
+  }
+
+  const doc = {
+    hidden: false,
+    readyState: 'complete',
+    documentElement: new SimpleNode('html'),
+    head: new SimpleNode('head'),
+    body: new SimpleNode('body'),
+    title: 'Zapia',
+    createElement: (tag) => new SimpleNode(tag),
+    createTextNode: (text) => ({ nodeType: 3, textContent: String(text) }),
+    querySelector: () => null,
+    querySelectorAll: () => [],
+    addEventListener() {},
+    removeEventListener() {},
+  };
+
+  const makeStorage = () => {
+    const m = new Map();
+    return {
+      getItem: (k) => (m.has(k) ? m.get(k) : null),
+      setItem: (k, v) => { m.set(k, String(v)); },
+      removeItem: (k) => { m.delete(k); },
+    };
+  };
+
+  const makeIdb = () => ({
+    open(name) {
+      const req = {
+        onsuccess: null,
+        onerror: null,
+        onupgradeneeded: null,
+        result: {
+          objectStoreNames: { contains: () => true },
+          close() {},
+          transaction() {
+            return {
+              objectStore() {
+                const isReply = name === 'threadreplystatusbox';
+                const keys = isReply ? [...pendingIds] : [];
+                const values = isReply ? pendingIds.map(() => JSON.stringify({ status: 'pending' })) : [];
+                return {
+                  getAllKeys() {
+                    const r = { onsuccess: null, onerror: null, result: keys };
+                    queueMicrotask(() => r.onsuccess?.());
+                    return r;
+                  },
+                  getAll() {
+                    const r = { onsuccess: null, onerror: null, result: values };
+                    queueMicrotask(() => r.onsuccess?.());
+                    return r;
+                  },
+                };
+              },
+            };
+          },
+        },
+      };
+      queueMicrotask(() => req.onsuccess?.());
+      return req;
+    },
+  });
+
+  class VirtualDate extends Date {
+    constructor(...args) {
+      if (args.length === 0) super(now);
+      else super(...args);
+    }
+    static now() { return now; }
+  }
+
+  const sandbox = {
+    window: null,
+    document: doc,
+    Element: SimpleNode,
+    HTMLElement: SimpleNode,
+    Node: SimpleNode,
+    Date: VirtualDate,
+    location: new URL('https://app.zapia.com/chat'),
+    localStorage: makeStorage(),
+    sessionStorage: makeStorage(),
+    innerWidth: 1366,
+    innerHeight: 768,
+    performance: { now: () => now - startTime },
+    structuredClone,
+    URL,
+    AbortController,
+    DOMException,
+    MutationObserver: class { observe() {} disconnect() {} },
+    WheelEvent: class { constructor(t, o) { this.type = t; Object.assign(this, o); } },
+    PopStateEvent: class { constructor(t, o) { this.type = t; Object.assign(this, o); } },
+    setTimeout: vSetTimeout,
+    clearTimeout: vClearTimeout,
+    setInterval: vSetInterval,
+    clearInterval: vClearInterval,
+    requestAnimationFrame: () => 1,
+    cancelAnimationFrame: () => {},
+    queueMicrotask,
+    getComputedStyle: () => ({ display: 'block', visibility: 'visible' }),
+    fetch: rawFetchImpl,
+    indexedDB: makeIdb(),
+    console: { info() {}, warn() {}, error() {}, log() {} },
+    navigator: { clipboard: { writeText: async () => {} } },
+    history: { pushState() {} },
+    addEventListener() {},
+    removeEventListener() {},
+    dispatchEvent() {},
+  };
+  sandbox.window = sandbox;
+  sandbox.globalThis = sandbox;
+
+  const ctx = vm.createContext(sandbox);
+  vm.runInContext(hookedSource, ctx);
+
+  const sessionUrl = 'https://app.zapia.com/api/v1/threads?contact_number=1&device_id=2&user_email=a@b.c&auth_token=tok&limit=50';
+
+  // Seed apiSession and populate all P cached pages cleanly.
+  const seedCompleteChain = async () => {
+    const p1 = sandbox.fetch(sessionUrl);
+    await advance(rttMs);
+    await p1;
+    // Complete remaining pages if pageCount > 1
+    if (pageCount > 1) {
+      const pChain = sandbox.__testThreadSync.fetchThreadChain();
+      await advance(pageCount * rttMs + 10);
+      await pChain;
+    }
+    // Let stale check / initial timers drain
+    await advance(1500);
+    resetStats();
+    scheduledTimeouts.length = 0;
+  };
+
+  return {
+    sandbox,
+    api: sandbox.__testThreadSync,
+    stats,
+    resetStats,
+    scheduledTimeouts,
+    advance,
+    seedCompleteChain,
+    getServerPages: () => serverPages,
+    setServerPages: (next) => { serverPages = next; },
+    buildPages,
+    sessionUrl,
+    dispose: () => sandbox.__zapiaManager.dispose(),
+  };
+}
+
+test('discrete-event simulation confirms zero overlapping crawls across P=1..20 pages at 250ms RTT', async () => {
+  for (const pageCount of [1, 5, 12, 20]) {
+    const sim = createThreadSyncSimHarness({
+      pageCount,
+      rttMs: 250,
+      untitledOnPage: 0,
+      titleAppearsAtMs: 12_000,
+    });
+    try {
+      await sim.seedCompleteChain();
+
+      // Trigger concurrent callers while an untitled chat is polling and an action refreshes.
+      const p1 = sim.api.fetchThreadChain();
+      const p2 = sim.api.requestThreadChain();
+      const p3 = sim.api.scanAllChats();
+      sim.api.refreshAfterAction();
+      sim.api.reconcileCatalogue();
+
+      await sim.advance(20_000);
+      await Promise.all([p1, p2, p3]);
+
+      assert.equal(sim.stats.overlaps, 0, `expected 0 overlapping crawls for P=${pageCount}, got ${sim.stats.overlaps}`);
+      assert.ok(sim.stats.maxConcurrent <= 1, `expected maxConcurrent <= 1 for P=${pageCount}, got ${sim.stats.maxConcurrent}`);
+    } finally {
+      sim.dispose();
+    }
+  }
+});
+
+test('16-second untitled-chat wait at P=20 sends 4 HTTP requests and 4 JSON parses and resolves title on the same poll cycle', async () => {
+  const sim = createThreadSyncSimHarness({
+    pageCount: 20,
+    rttMs: 250,
+    untitledOnPage: 0,
+    // Seed takes 20*250 + 250 + 1500 = 6750ms; title appears at 19_000ms (12.25s into the 16s wait, on poll #4).
+    titleAppearsAtMs: 19_000,
+    generatedTitle: 'Resumo de reuniões',
+  });
+  try {
+    // Capture session and seed all 20 pages, but pause untitled polling during seeding by setting
+    // titleAppearsAtMs after the seed window; let's inspect fresh 16s window directly.
+    const p1 = sim.sandbox.fetch(sim.sessionUrl);
+    await sim.advance(250);
+    await p1;
+    const pChain = sim.api.fetchThreadChain();
+    await sim.advance(20 * 250 + 10);
+    await pChain;
+    // Align to 7,000ms so the 16,000ms window spans 7,000ms..23,000ms cleanly.
+    await sim.advance(1740);
+
+    // Verify chain is complete and untitled thread is on page 0.
+    assert.equal(sim.sandbox.__zapiaManager.status().threadChainComplete, true);
+    sim.resetStats();
+
+    // Advance 16 seconds (polls at ~4s intervals: 4 polls total -> title appears on poll #4).
+    await sim.advance(16_000);
+
+    assert.equal(sim.stats.overlaps, 0);
+    assert.equal(sim.stats.requests.length, 4, `expected 4 targeted requests over 16s, got ${sim.stats.requests.length}`);
+    assert.equal(sim.stats.jsonParses, 4, `expected 4 JSON parses (1 per page, no observer clone), got ${sim.stats.jsonParses}`);
+    assert.equal(sim.stats.cloneCalls, 0);
+    assert.ok(sim.stats.requests.every((r) => r.before === null), 'untitled poll should only fetch page 1 (before=null)');
+
+    // Title should now be resolved in knownChats.
+    const resolved = sim.api.getKnownChats().find((c) => c.threadId === 'ape@thread_0');
+    assert.equal(resolved?.title, 'Resumo de reuniões');
+  } finally {
+    sim.dispose();
+  }
+});
+
+test('post-action refresh at P=20 stops early on matching cursor, skips confirmation when change already appeared, and walks full chain on cursor shift', async () => {
+  const sim = createThreadSyncSimHarness({ pageCount: 20, rttMs: 250 });
+  try {
+    await sim.seedCompleteChain();
+
+    // Case 1: Server already reflects rename on first refresh, next_cursor matches cached page 2.
+    const page0 = sim.getServerPages().get(null);
+    page0.threads[0].label = '✔ Chat 0';
+    sim.resetStats();
+
+    sim.api.refreshAfterAction();
+    await sim.advance(5_000);
+
+    assert.equal(sim.stats.overlaps, 0);
+    assert.equal(sim.stats.requests.length, 1, 'should stop after 1 page and skip 3000ms confirmation when change already appeared');
+    assert.equal(sim.stats.jsonParses, 1);
+
+    // Case 2: Server lags on first refresh (no change yet), reflects rename before 3000ms confirmation.
+    sim.resetStats();
+    sim.api.refreshAfterAction();
+    // Wait for initial 1-page refresh to settle (250ms)
+    await sim.advance(300);
+    assert.equal(sim.stats.requests.length, 1);
+
+    // Update server before 3000ms confirmation fires (at t=250+3000=3250ms)
+    page0.threads[0].label = '🟡 Chat 0';
+    await sim.advance(3_500);
+
+    assert.equal(sim.stats.overlaps, 0);
+    assert.equal(sim.stats.requests.length, 2, 'should run exactly 2 sequential 1-page requests when first refresh was stale');
+    assert.ok(sim.stats.requests[1].time - sim.stats.requests[0].time >= 3250, 'confirmation check must schedule only after initial refresh settles');
+    assert.equal(sim.stats.jsonParses, 2);
+
+    // Case 3: Bulk deletion shifts pagination cursors across all pages -> falls back to full chain walk.
+    sim.setServerPages(sim.buildPages(19, 'shifted'));
+    sim.resetStats();
+
+    sim.api.refreshAfterAction();
+    await sim.advance(10_000);
+
+    assert.equal(sim.stats.overlaps, 0);
+    assert.equal(sim.stats.requests.length, 19, 'cursor shift should walk all 19 pages until has_more=false and skip confirmation since list changed');
+    assert.equal(sim.stats.jsonParses, 19);
+    assert.equal(sim.sandbox.__zapiaManager.status().threadChainComplete, true);
+  } finally {
+    sim.dispose();
+  }
+});
+
+test('mutating refreshAfterAction while a crawl is in flight queues at most one trailing refresh with zero overlap', async () => {
+  const sim = createThreadSyncSimHarness({ pageCount: 6, rttMs: 250 });
+  try {
+    await sim.seedCompleteChain();
+
+    // Start a full (non-incremental) crawl so it takes 6 * 250ms = 1500ms
+    const active = sim.api.fetchThreadChain({ incremental: false });
+    await sim.advance(300);
+    assert.equal(sim.sandbox.__zapiaManager.status().threadSyncInFlight, true);
+
+    // Server updates while the crawl is mid-flight, and two mutating refreshes arrive
+    sim.getServerPages().get(null).threads[0].label = 'Edited While In Flight';
+    sim.api.refreshAfterAction();
+    sim.api.refreshAfterAction();
+
+    // Let active crawl + single coalesced trailing refresh complete (+ confirmation window)
+    await sim.advance(6_000);
+    await active;
+
+    assert.equal(sim.stats.overlaps, 0, 'trailing refresh must never overlap active crawl');
+    // 6 pages from active crawl + 1 incremental page from the single coalesced trailing refresh = 7
+    assert.equal(sim.stats.requests.length, 7, `expected 6 + 1 = 7 requests, got ${sim.stats.requests.length}`);
+    assert.equal(sim.api.threadPages.get(null).threads[0].label, 'Edited While In Flight');
+  } finally {
+    sim.dispose();
+  }
+});
+
+test('batched page ingestion updates versions, titleIndexCache, and scheduleStaleCheck once per multi-page crawl while native fetch stays observed', async () => {
+  const sim = createThreadSyncSimHarness({ pageCount: 5, rttMs: 250 });
+  try {
+    // Capture session via native window.fetch (must still be observed by installThreadListObserver!)
+    const nativePage0 = sim.getServerPages().get(null);
+    nativePage0.threads[0].unread_count = 3;
+
+    const nativePromise = sim.sandbox.fetch(sim.sessionUrl);
+    await sim.advance(250);
+    await nativePromise;
+
+    // Native fetch went through observer: cloned once, updated threadPages & unread counts
+    assert.equal(sim.stats.cloneCalls, 1, 'native window.fetch must still be observed via clone()');
+    assert.equal(sim.api.getUnreadByThreadId().get('ape@thread_0'), 3);
+
+    // Drain the initial stale-check crawl and warm titleIndexCache before measuring
+    // a fresh 5-page self-initiated crawl.
+    await sim.advance(3000);
+    sim.api.titleIndex();
+    assert.notEqual(sim.api.getTitleIndexCache(), null);
+
+    const threadsBefore = sim.api.getThreadsVersion();
+    const unreadBefore = sim.api.getUnreadVersion();
+    sim.resetStats();
+    sim.scheduledTimeouts.length = 0;
+
+    // Run 5-page self-initiated crawl
+    const crawl = sim.api.fetchThreadChain({ incremental: false });
+    // Halfway through (after 2 pages = 500ms), batch has NOT flushed yet:
+    await sim.advance(600);
+    assert.equal(sim.api.getThreadsVersion(), threadsBefore, 'threadsVersion must not increment mid-crawl');
+    assert.equal(sim.api.getUnreadVersion(), unreadBefore, 'unreadVersion must not increment mid-crawl');
+    assert.notEqual(sim.api.getTitleIndexCache(), null, 'titleIndexCache must not be invalidated mid-crawl');
+    const midStaleTimers = sim.scheduledTimeouts.filter((t) => t.delay === 1000);
+    assert.equal(midStaleTimers.length, 0, 'scheduleStaleCheck must not fire mid-crawl');
+
+    // Finish remaining 3 pages
+    await sim.advance(1000);
+    await crawl;
+
+    assert.equal(sim.stats.requests.length, 5);
+    assert.equal(sim.stats.jsonParses, 5, 'self-initiated crawl must bypass observer and parse each page once');
+    assert.equal(sim.stats.cloneCalls, 0, 'self-initiated crawl must not call response.clone()');
+    assert.equal(sim.api.getThreadsVersion(), threadsBefore + 1, 'threadsVersion must increment once at sync completion');
+    assert.equal(sim.api.getUnreadVersion(), unreadBefore + 1, 'unreadVersion must increment once at sync completion');
+    assert.equal(sim.api.getTitleIndexCache(), null, 'titleIndexCache must be invalidated once at sync completion');
+    const completionStaleTimers = sim.scheduledTimeouts.filter((t) => t.delay === 1000);
+    assert.equal(completionStaleTimers.length, 1, 'scheduleStaleCheck must be scheduled once at sync completion');
+  } finally {
+    sim.dispose();
+  }
+});
+
+test('disposeRuntime aborts in-flight thread sync and cancels queued trailing and confirmation refreshes', async () => {
+  const sim = createThreadSyncSimHarness({ pageCount: 10, rttMs: 250 });
+  try {
+    await sim.seedCompleteChain();
+
+    const active = sim.api.fetchThreadChain({ incremental: false }).catch(() => {});
+    sim.api.refreshAfterAction();
+    await sim.advance(100);
+
+    sim.dispose();
+    await sim.advance(10_000);
+    await active;
+
+    assert.equal(sim.stats.abortedRequests, 1);
+    assert.equal(sim.stats.requests.length, 1, 'no further requests should start after dispose');
+  } finally {
+    sim.dispose();
+  }
+});
