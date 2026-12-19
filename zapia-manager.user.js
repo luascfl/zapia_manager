@@ -1934,6 +1934,7 @@
     let toastStack = null;
     let drawerElement = null;
     let drawerOpen = false;
+    let drawerKeydownBound = false;
     let autoHideInfo = false;
     let history = [];
     let historyVersion = 0;
@@ -2206,9 +2207,30 @@
       drawer.style.top = `${top}px`;
     }
 
+    function handleDrawerDocumentKeydown(event) {
+      if (!drawerOpen || event.key !== 'Escape' || event.defaultPrevented) return;
+      if (doc.querySelector?.('dialog[open]')) return;
+      event.preventDefault?.();
+      event.stopPropagation?.();
+      closeDrawer({ restoreFocus: true });
+    }
+
+    function attachDrawerDocumentKeydown() {
+      if (drawerKeydownBound || typeof doc?.addEventListener !== 'function') return;
+      doc.addEventListener('keydown', handleDrawerDocumentKeydown);
+      drawerKeydownBound = true;
+    }
+
+    function detachDrawerDocumentKeydown() {
+      if (!drawerKeydownBound) return;
+      doc?.removeEventListener?.('keydown', handleDrawerDocumentKeydown);
+      drawerKeydownBound = false;
+    }
+
     function closeDrawer({ restoreFocus = false } = {}) {
       if (!drawerOpen) return;
       drawerOpen = false;
+      detachDrawerDocumentKeydown();
       drawerElement?.remove();
       drawerElement = null;
       emitStateChange();
@@ -2217,17 +2239,19 @@
       }
     }
 
-    function renderDrawer() {
+    function renderDrawer({ focusOnOpen = false } = {}) {
       if (isDisposed() || !doc?.body || !drawerOpen) return;
       if (!drawerElement || !drawerElement.isConnected) {
         drawerElement = doc.createElement('section');
         drawerElement.id = DRAWER_ID;
         drawerElement.className = 'zapia-manager-notification-drawer';
+        drawerElement.tabIndex = -1;
         drawerElement.dataset.zapiaManagerControl = 'true';
         drawerElement.setAttribute('aria-label', 'Notification History');
         protectSurface(drawerElement);
         drawerElement.addEventListener('keydown', (event) => {
-          if (event.key !== 'Escape') return;
+          if (event.key !== 'Escape' || event.defaultPrevented) return;
+          if (doc.querySelector?.('dialog[open]')) return;
           event.preventDefault();
           event.stopPropagation();
           closeDrawer({ restoreFocus: true });
@@ -2236,7 +2260,15 @@
       }
 
       positionDrawer(drawerElement);
-      const wasFocusedOnSwitch = doc.activeElement?.classList?.contains('zapia-manager-auto-hide-switch');
+      const activeElement = doc.activeElement;
+      const focusWasInDrawer = Boolean(
+        activeElement && (activeElement === drawerElement || drawerElement.contains?.(activeElement)),
+      );
+      const focusedControl = !focusWasInDrawer ? null
+        : activeElement.classList?.contains('zapia-manager-drawer-clear') ? 'clear'
+          : activeElement.classList?.contains('zapia-manager-auto-hide-switch') ? 'switch'
+            : activeElement === drawerElement ? 'drawer'
+              : 'other';
       drawerElement.replaceChildren();
 
       const header = doc.createElement('div');
@@ -2303,17 +2335,32 @@
       }
 
       drawerElement.append(header, controls, list);
-      if (wasFocusedOnSwitch) {
-        toggleSwitch.focus?.();
+      const firstEnabledControl = (!clearButton.disabled ? clearButton : null)
+        ?? (!toggleSwitch.disabled ? toggleSwitch : null)
+        ?? drawerElement;
+      if (focusOnOpen) {
+        firstEnabledControl.focus?.();
+      } else if (focusWasInDrawer) {
+        if (focusedControl === 'clear') {
+          (!clearButton.disabled ? clearButton : !toggleSwitch.disabled ? toggleSwitch : drawerElement).focus?.();
+        } else if (focusedControl === 'switch') {
+          (!toggleSwitch.disabled ? toggleSwitch : drawerElement).focus?.();
+        } else if (focusedControl === 'drawer') {
+          drawerElement.focus?.();
+        } else {
+          firstEnabledControl.focus?.();
+        }
       }
     }
 
     function toggleDrawer() {
       if (drawerOpen) {
-        closeDrawer();
+        closeDrawer({ restoreFocus: true });
       } else {
+        if (isDisposed() || !doc?.body) return;
         drawerOpen = true;
-        renderDrawer();
+        attachDrawerDocumentKeydown();
+        renderDrawer({ focusOnOpen: true });
         emitStateChange();
       }
     }
@@ -2327,6 +2374,7 @@
       }
       activeNotices.clear();
       activeCopyNoticeId = null;
+      detachDrawerDocumentKeydown();
       drawerOpen = false;
       drawerElement?.remove();
       drawerElement = null;
