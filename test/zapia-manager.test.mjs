@@ -1463,6 +1463,15 @@ test('textButton exposes visible text as accessible name and never sets aria-lab
 
   await open.click();
   assert.deepEqual(errors, ['boom']);
+
+  const copyTitle = textButton(
+    'Copy title',
+    'Copy chat title: Exemplo',
+    () => {},
+    { className: 'zapia-manager-chat-info-copy-button', lang: 'en' },
+  );
+  assert.equal(copyTitle.getAttribute('lang'), 'en');
+  assert.equal(copyTitle.dataset.zapiaManagerControl, 'true');
 });
 
 test('iconButton requires a non-empty aria-label and hides the decorative glyph', async () => {
@@ -2023,8 +2032,10 @@ test('createPausableTimer pauses, preserves remaining duration, resumes, and can
 test('notification center mounts persistent empty polite and assertive live regions and routes notices without timers for errors/warnings', () => {
   const doc = createFakeDom();
   const clock = createFakeClock();
+  const protectedSurfaces = [];
   const center = manager.createNotificationCenter({
     doc,
+    protectSurface: (el) => protectedSurfaces.push(el),
     setTimeoutFn: clock.setTimeout,
     clearTimeoutFn: clock.clearTimeout,
     now: clock.now,
@@ -2034,13 +2045,21 @@ test('notification center mounts persistent empty polite and assertive live regi
   const { politeRegion, assertiveRegion, toastStack } = center.getRegions();
   assert.equal(politeRegion.getAttribute('role'), 'status');
   assert.equal(politeRegion.getAttribute('aria-live'), 'polite');
+  assert.equal(politeRegion.getAttribute('lang'), 'en');
   assert.equal(politeRegion.dataset.zapiaManagerControl, 'true');
   assert.equal(politeRegion.textContent, '');
 
   assert.equal(assertiveRegion.getAttribute('role'), 'alert');
   assert.equal(assertiveRegion.getAttribute('aria-live'), 'assertive');
+  assert.equal(assertiveRegion.getAttribute('lang'), 'en');
   assert.equal(assertiveRegion.dataset.zapiaManagerControl, 'true');
   assert.equal(assertiveRegion.textContent, '');
+
+  assert.equal(toastStack.getAttribute('role'), 'region');
+  assert.equal(toastStack.getAttribute('aria-label'), 'Notifications');
+  assert.equal(toastStack.getAttribute('lang'), 'en');
+  assert.equal(toastStack.dataset.zapiaManagerControl, 'true');
+  assert.deepEqual(protectedSurfaces, [toastStack]);
 
   // Enable auto-hide; errors and warnings must STILL stay open indefinitely
   center.setAutoHideInfo(true);
@@ -2090,6 +2109,8 @@ test('info and copy notices default to no auto-hide, respond immediately to Auto
   const copyFeedback = doc.body.findAll((el) => el.classList.contains('zapia-manager-chat-info-copy-feedback'))[0];
   assert.ok(copyFeedback);
   assert.equal(copyFeedback.tagName, 'DIV');
+  assert.equal(copyFeedback.dataset.zapiaManagerControl, 'true');
+  assert.equal(copyFeedback.getAttribute('lang'), 'en');
 
   // Default OFF: neither info toast nor copy feedback auto-dismisses
   clock.advance(20_000);
@@ -2143,6 +2164,8 @@ test('notification history drawer caps at 50 entries, displays severity labels, 
   const { drawerElement } = center.getRegions();
   assert.ok(drawerElement);
   assert.equal(drawerElement.isConnected, true);
+  assert.equal(drawerElement.dataset.zapiaManagerControl, 'true');
+  assert.equal(drawerElement.getAttribute('lang'), 'en');
   const severities = drawerElement.findAll((el) => el.classList.contains('zapia-manager-drawer-severity')).map((el) => el.textContent);
   assert.equal(severities.length, 50);
   assert.ok(severities.includes('Error'));
@@ -3265,7 +3288,7 @@ test('60Hz streaming mutations through the tab-title observer trigger at most 4 
   }
 });
 
-function bootUserscriptHarness(chats, { listScroll = 0, fetchImpl = null } = {}) {
+function bootUserscriptHarness(chats, { listScroll = 0, fetchImpl = null, pathname = '/chat', setupDom = null } = {}) {
   const source = fs.readFileSync(new URL('../zapia-manager.user.js', import.meta.url), 'utf8');
   const metrics = {
     createdElements: 0,
@@ -3555,6 +3578,7 @@ function bootUserscriptHarness(chats, { listScroll = 0, fetchImpl = null } = {})
     addEventListener() {},
   };
   doc.documentElement.append(doc.head, doc.body);
+  if (typeof setupDom === 'function') setupDom(doc);
 
   const storageMap = new Map();
   const sessionMap = new Map([
@@ -3581,7 +3605,7 @@ function bootUserscriptHarness(chats, { listScroll = 0, fetchImpl = null } = {})
     Element: MockElement,
     HTMLElement: MockElement,
     Node: MockNode,
-    location: new URL('https://app.zapia.com/chat'),
+    location: new URL(`https://app.zapia.com${pathname}`),
     localStorage: makeStorage(storageMap),
     sessionStorage: makeStorage(sessionMap),
     innerWidth: 1366,
@@ -3814,6 +3838,29 @@ test('copySelectedChatsContext updates only the copy button label without rebuil
     assert.equal(copyBtn.textContent, 'Copy context');
     assert.equal(copyBtn.disabled, false);
     assert.equal(capturedPanel.querySelectorAll('.zapia-manager-chat-option')[0], rowBefore);
+  } finally {
+    env.sandbox.__zapiaManager.dispose();
+  }
+});
+
+test('syncChatInfoTitleCopyButton sets lang="en" on the floating Copy title button', () => {
+  const env = bootUserscriptHarness([], {
+    pathname: '/chat-info',
+    setupDom(doc) {
+      doc.documentElement.setAttribute('lang', 'pt-BR');
+      const heading = doc.createElement('h1');
+      heading.textContent = 'Relatório Mensal';
+      heading.getBoundingClientRect = () => ({ left: 320, top: 16, right: 540, bottom: 44, width: 220, height: 28 });
+      doc.body.append(heading);
+    },
+  });
+  try {
+    const copyButton = env.doc.querySelector('.zapia-manager-chat-info-copy-button');
+    assert.ok(copyButton);
+    assert.equal(copyButton.tagName, 'BUTTON');
+    assert.equal(copyButton.textContent, 'Copy title');
+    assert.equal(copyButton.dataset.zapiaManagerControl, 'true');
+    assert.equal(copyButton.getAttribute('lang'), 'en');
   } finally {
     env.sandbox.__zapiaManager.dispose();
   }
