@@ -7205,15 +7205,20 @@
     return threadIdsForTitle(title).reduce((sum, id) => sum + (unreadByThreadId.get(id) ?? 0), 0);
   }
 
-  async function fetchThreadMessages(threadId) {
+  const COPY_CONTEXT_CONCURRENCY = 4;
+
+  async function fetchThreadMessages(threadId, signal = lifetime.signal) {
     const pages = [];
     const seen = new Set();
     let before = null;
 
     for (;;) {
+      if (signal?.aborted) {
+        throw signal.reason ?? new DOMException('The operation was aborted.', 'AbortError');
+      }
       const url = threadMessagesUrl(threadId, apiSession, { limit: '100', before });
 
-      const response = await fetch(url, { signal: lifetime.signal });
+      const response = await fetch(url, { signal });
       if (response.status === 401 || response.status === 403) {
         apiSession = null;
         throw new Error('Zapia rejected the saved session. Open any chat once and try again.');
@@ -7276,32 +7281,91 @@
     if (copyProgress || !chats.length) return;
     if (!apiSession) throw new Error('Zapia has not made a request yet. Open any chat and try again.');
 
-    const sections = [];
+    const jobs = [];
     const missing = [];
+    const remainingThreadsByChat = new Array(chats.length).fill(0);
+    let completedChats = 0;
+
+    for (const [chatIndex, chat] of chats.entries()) {
+      const threadIds = chat.threadId ? [chat.threadId] : threadIdsForTitle(chat.title);
+      if (!threadIds.length) {
+        missing.push(chat.title);
+        completedChats += 1;
+        continue;
+      }
+      remainingThreadsByChat[chatIndex] = threadIds.length;
+      for (const threadId of threadIds) {
+        jobs.push({
+          outputIndex: jobs.length,
+          chatIndex,
+          title: chat.title,
+          threadId,
+        });
+      }
+    }
+
+    const sections = [];
     let messageCount = 0;
 
-    try {
-      for (const [index, chat] of chats.entries()) {
-        copyProgress = `${index + 1}/${chats.length}`;
-        updateCopyProgress();
-        const threadIds = chat.threadId ? [chat.threadId] : threadIdsForTitle(chat.title);
-        if (!threadIds.length) {
-          missing.push(chat.title);
-          continue;
-        }
-        for (const threadId of threadIds) {
-          const context = formatChatContext(
-            chat.title,
-            await fetchThreadMessages(threadId),
-            preferences.copy.includeActivity,
-          );
-          sections.push(context.text);
-          messageCount += context.count;
+    if (jobs.length) {
+      const includeActivity = preferences.copy.includeActivity;
+      const results = new Array(jobs.length);
+      const batchController = new AbortController();
+      const abortBatch = () => {
+        if (!batchController.signal.aborted) batchController.abort(lifetime.signal.reason);
+      };
+      if (lifetime.signal.aborted) {
+        abortBatch();
+      } else {
+        lifetime.signal.addEventListener('abort', abortBatch, { once: true });
+      }
+
+      let nextJobIndex = 0;
+      let firstError = null;
+
+      async function worker() {
+        while (!batchController.signal.aborted) {
+          const jobIndex = nextJobIndex;
+          if (jobIndex >= jobs.length) return;
+          nextJobIndex += 1;
+          const job = jobs[jobIndex];
+          try {
+            const messages = await fetchThreadMessages(job.threadId, batchController.signal);
+            if (batchController.signal.aborted) return;
+            results[job.outputIndex] = formatChatContext(job.title, messages, includeActivity);
+            remainingThreadsByChat[job.chatIndex] -= 1;
+            if (remainingThreadsByChat[job.chatIndex] === 0) {
+              completedChats += 1;
+              copyProgress = `${completedChats}/${chats.length}`;
+              updateCopyProgress();
+            }
+          } catch (error) {
+            if (!firstError) firstError = error;
+            if (!batchController.signal.aborted) batchController.abort(error);
+            return;
+          }
         }
       }
-    } finally {
-      copyProgress = '';
-      updateCopyProgress();
+
+      try {
+        copyProgress = `${completedChats}/${chats.length}`;
+        updateCopyProgress();
+        const workerCount = Math.min(COPY_CONTEXT_CONCURRENCY, jobs.length);
+        await Promise.all(Array.from({ length: workerCount }, () => worker()));
+        if (firstError) throw firstError;
+        if (batchController.signal.aborted) {
+          throw batchController.signal.reason ?? new DOMException('The operation was aborted.', 'AbortError');
+        }
+      } finally {
+        lifetime.signal.removeEventListener('abort', abortBatch);
+        copyProgress = '';
+        updateCopyProgress();
+      }
+
+      for (const context of results) {
+        sections.push(context.text);
+        messageCount += context.count;
+      }
     }
 
     if (!sections.length) throw new Error('None of the selected chats were found in the Zapia chat list.');
