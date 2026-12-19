@@ -27,8 +27,10 @@ jobs:
       - name: Syntax check
         run: |
           node --check zapia-manager.user.js
+          node --check scripts/cdp-client.mjs
           node --check scripts/reload-userscript.mjs
           node --check scripts/smoke-zapia.mjs
+          node --check test/cdp-client.test.mjs
           node --check test/zapia-manager.test.mjs
 
       - name: Verify userscript version consistency
@@ -50,4 +52,4 @@ jobs:
           '
 
       - name: Run unit tests
-        run: node --test test/zapia-manager.test.mjs
+        run: node --test test/zapia-manager.test.mjs test/cdp-client.test.mjs
