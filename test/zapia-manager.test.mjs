@@ -1972,6 +1972,7 @@ function createFakeDom() {
     }
   }
 
+  const docListeners = new Map();
   const doc = {
     body: null,
     activeElement: null,
@@ -1983,6 +1984,33 @@ function createFakeDom() {
     },
     querySelectorAll(selector) {
       return doc.body.querySelectorAll(selector);
+    },
+    addEventListener(type, listener, options = false) {
+      const capture = typeof options === 'boolean' ? options : Boolean(options?.capture);
+      if (!docListeners.has(type)) docListeners.set(type, []);
+      docListeners.get(type).push({ listener, capture });
+    },
+    removeEventListener(type, listener, options = false) {
+      const capture = typeof options === 'boolean' ? options : Boolean(options?.capture);
+      const list = docListeners.get(type);
+      if (!list) return;
+      const idx = list.findIndex((entry) => entry.listener === listener && entry.capture === capture);
+      if (idx >= 0) list.splice(idx, 1);
+    },
+    dispatch(type, event = {}) {
+      const ev = {
+        type,
+        preventDefault() { this.defaultPrevented = true; },
+        stopPropagation() { this.propagationStopped = true; },
+        ...event,
+      };
+      for (const entry of [...(docListeners.get(type) ?? [])]) {
+        entry.listener(ev);
+      }
+      return !ev.defaultPrevented;
+    },
+    listenerCount(type) {
+      return (docListeners.get(type) ?? []).length;
     },
   };
   doc.body = new FakeElement('body', doc);
@@ -2163,6 +2191,250 @@ test('notification history drawer caps at 50 entries, displays severity labels, 
   assert.equal(clock.pendingCount(), 0);
   assert.equal(doc.body.children.length, 0);
   assert.equal(center.getState().mounted, false);
+});
+
+test('loadPreferences defaults notifications.autoHideInfo to false and persists true across reloads', () => {
+  const defaults = manager.loadPreferences({ getItem: () => null });
+  assert.equal(defaults.notifications.autoHideInfo, false);
+
+  const stored = {
+    ...defaults,
+    notifications: { autoHideInfo: true },
+  };
+  const restored = manager.loadPreferences({ getItem: () => JSON.stringify(stored) });
+  assert.equal(restored.notifications.autoHideInfo, true);
+
+  const nonBoolean = manager.loadPreferences({
+    getItem: () => JSON.stringify({ ...defaults, notifications: { autoHideInfo: 'yes' } }),
+  });
+  assert.equal(nonBoolean.notifications.autoHideInfo, false);
+});
+
+test('notification center persists autoHideInfo preference via callback and restores it on reload for info and copy pills', () => {
+  const storageData = new Map();
+  const storage = {
+    getItem: (key) => storageData.get(key) ?? null,
+    setItem: (key, value) => storageData.set(key, value),
+  };
+
+  let prefs = manager.loadPreferences(storage);
+  assert.equal(prefs.notifications.autoHideInfo, false);
+
+  const doc1 = createFakeDom();
+  const clock1 = createFakeClock();
+  const center1 = manager.createNotificationCenter({
+    doc: doc1,
+    initialAutoHideInfo: prefs.notifications.autoHideInfo,
+    onAutoHideInfoChange: (enabled) => {
+      prefs = { ...prefs, notifications: { autoHideInfo: Boolean(enabled) } };
+      storage.setItem('zapia_manager_preferences_v1', JSON.stringify(prefs));
+    },
+    setTimeoutFn: clock1.setTimeout,
+    clearTimeoutFn: clock1.clearTimeout,
+    now: clock1.now,
+  });
+
+  center1.mount();
+  center1.toggleDrawer();
+  const switchEl = center1.getRegions().drawerElement.findAll(
+    (el) => el.classList.contains('zapia-manager-auto-hide-switch'),
+  )[0];
+  assert.equal(switchEl.getAttribute('aria-checked'), 'false');
+  switchEl.click();
+  assert.equal(center1.getState().autoHideInfo, true);
+
+  // Simulate reload from localStorage
+  const reloadedPrefs = manager.loadPreferences(storage);
+  assert.equal(reloadedPrefs.notifications.autoHideInfo, true);
+
+  const doc2 = createFakeDom();
+  const clock2 = createFakeClock();
+  const center2 = manager.createNotificationCenter({
+    doc: doc2,
+    initialAutoHideInfo: reloadedPrefs.notifications.autoHideInfo,
+    setTimeoutFn: clock2.setTimeout,
+    clearTimeoutFn: clock2.clearTimeout,
+    now: clock2.now,
+  });
+
+  center2.mount();
+  assert.equal(center2.getState().autoHideInfo, true);
+  center2.notify('Routine update.', 'info');
+  center2.notify('Copied chat title.', 'info', {
+    variant: 'copy-feedback',
+    displayText: '✓ Copied',
+    durationMs: 1800,
+  });
+  center2.notify('Critical failure.', 'error');
+
+  const copyPill = doc2.body.findAll((el) => el.classList.contains('zapia-manager-chat-info-copy-feedback'))[0];
+  assert.ok(copyPill);
+  assert.equal(center2.getRegions().toastStack.children.length, 2);
+
+  clock2.advance(1800);
+  assert.equal(copyPill.isConnected, false);
+  clock2.advance(2700);
+  assert.equal(center2.getRegions().toastStack.children.length, 1);
+  assert.equal(center2.getRegions().toastStack.children[0].dataset.notificationKind, 'error');
+});
+
+test('toast stack caps at 3 cards prioritizing error/warning over info, renders overflow bar, and Dismiss all preserves history', () => {
+  const doc = createFakeDom();
+  const clock = createFakeClock();
+  const center = manager.createNotificationCenter({
+    doc,
+    setTimeoutFn: clock.setTimeout,
+    clearTimeoutFn: clock.clearTimeout,
+    now: clock.now,
+  });
+
+  center.mount();
+  center.notify('Info 1', 'info');
+  assert.equal(center.getRegions().toastControls, null);
+
+  center.notify('Info 2', 'info');
+  assert.ok(center.getRegions().toastControls);
+  assert.equal(center.getRegions().toastControls.isConnected, true);
+
+  center.notify('Info 3', 'info');
+  center.notify('Warning 4', 'warning');
+  center.notify('Error 5', 'error');
+
+  const { toastStack, toastControls } = center.getRegions();
+  assert.equal(toastStack.children.length, 3);
+  assert.deepEqual(
+    toastStack.children.map((el) => el.dataset.notificationKind),
+    ['error', 'warning', 'info'],
+  );
+  assert.equal(
+    toastStack.children[2].findAll((el) => el.classList.contains('zapia-manager-toast-message'))[0].textContent,
+    'Info 3',
+  );
+
+  const overflowBtn = toastControls.findAll((el) => el.classList.contains('zapia-manager-toast-overflow'))[0];
+  const dismissAllBtn = toastControls.findAll((el) => el.classList.contains('zapia-manager-toast-dismiss-all'))[0];
+  assert.ok(overflowBtn.textContent.includes('+2 more'));
+  assert.equal(dismissAllBtn.textContent, 'Dismiss all');
+
+  // Clicking overflow button opens the notification drawer
+  overflowBtn.click();
+  assert.equal(center.getState().drawerOpen, true);
+  center.closeDrawer();
+
+  // Dismissing one visible card promotes the next queued info notice and updates overflow count
+  const firstDismiss = toastStack.children[0].findAll((el) => el.classList.contains('zapia-manager-toast-dismiss'))[0];
+  firstDismiss.click();
+  assert.equal(toastStack.children.length, 3);
+  assert.deepEqual(
+    toastStack.children.map((el) => el.dataset.notificationKind),
+    ['warning', 'info', 'info'],
+  );
+  const updatedOverflowBtn = center.getRegions().toastControls.findAll(
+    (el) => el.classList.contains('zapia-manager-toast-overflow'),
+  )[0];
+  assert.ok(updatedOverflowBtn.textContent.includes('+1 more'));
+
+  // Add a copy-feedback pill, then click Dismiss all
+  center.notify('Copied chat title.', 'info', {
+    variant: 'copy-feedback',
+    displayText: '✓ Copied',
+    durationMs: 1800,
+  });
+  const copyPill = doc.body.findAll((el) => el.classList.contains('zapia-manager-chat-info-copy-feedback'))[0];
+  assert.equal(copyPill.isConnected, true);
+
+  const dismissAllNow = center.getRegions().toastControls.findAll(
+    (el) => el.classList.contains('zapia-manager-toast-dismiss-all'),
+  )[0];
+  dismissAllNow.click();
+
+  assert.equal(toastStack.children.length, 0);
+  assert.equal(center.getRegions().toastControls, null);
+  assert.equal(copyPill.isConnected, false);
+  assert.equal(center.getState().activeCount, 0);
+  assert.equal(center.getHistory().length, 6);
+});
+
+test('notification drawer supports Close button, outside-click and Escape dismissal with listener cleanup, and Clear dismisses active notices', () => {
+  const doc = createFakeDom();
+  const clock = createFakeClock();
+  const trigger = doc.createElement('button');
+  trigger.className = 'zapia-manager-notifications-trigger';
+  doc.body.append(trigger);
+  const outside = doc.createElement('div');
+  outside.className = 'zapia-host-chat-pane';
+  doc.body.append(outside);
+
+  const center = manager.createNotificationCenter({
+    doc,
+    setTimeoutFn: clock.setTimeout,
+    clearTimeoutFn: clock.clearTimeout,
+    now: clock.now,
+  });
+
+  center.mount();
+  center.notify('Batch failed on 2 chats.', 'error');
+  center.notify('Copied chat title.', 'info', {
+    variant: 'copy-feedback',
+    displayText: '✓ Copied',
+    durationMs: 1800,
+  });
+
+  // 1. Open drawer -> listeners registered
+  center.toggleDrawer();
+  assert.equal(center.getState().drawerOpen, true);
+  assert.equal(doc.listenerCount('pointerdown'), 1);
+  assert.equal(doc.listenerCount('keydown'), 1);
+
+  // Clicking inside drawer or on bell trigger does NOT close via outside-click listener
+  const { drawerElement } = center.getRegions();
+  doc.dispatch('pointerdown', { target: drawerElement });
+  assert.equal(center.getState().drawerOpen, true);
+  doc.dispatch('pointerdown', { target: trigger });
+  assert.equal(center.getState().drawerOpen, true);
+
+  // Clicking header Close button closes drawer, restores focus, and cleans up listeners
+  const closeBtn = drawerElement.findAll((el) => el.classList.contains('zapia-manager-drawer-close'))[0];
+  assert.ok(closeBtn);
+  assert.equal(closeBtn.textContent, 'Close');
+  closeBtn.click();
+  assert.equal(center.getState().drawerOpen, false);
+  assert.equal(doc.activeElement, trigger);
+  assert.equal(doc.listenerCount('pointerdown'), 0);
+  assert.equal(doc.listenerCount('keydown'), 0);
+
+  // 2. Re-open and close via outside pointerdown
+  center.toggleDrawer();
+  assert.equal(center.getState().drawerOpen, true);
+  doc.dispatch('pointerdown', { target: outside });
+  assert.equal(center.getState().drawerOpen, false);
+  assert.equal(doc.listenerCount('pointerdown'), 0);
+  assert.equal(doc.listenerCount('keydown'), 0);
+
+  // 3. Re-open and close via document-level Escape key
+  center.toggleDrawer();
+  assert.equal(center.getState().drawerOpen, true);
+  doc.dispatch('keydown', { key: 'Escape' });
+  assert.equal(center.getState().drawerOpen, false);
+  assert.equal(doc.activeElement, trigger);
+  assert.equal(doc.listenerCount('pointerdown'), 0);
+  assert.equal(doc.listenerCount('keydown'), 0);
+
+  // 4. Re-open and click Clear -> empties history AND dismisses active toast cards and copy pills
+  center.toggleDrawer();
+  const clearBtn = center.getRegions().drawerElement.findAll(
+    (el) => el.classList.contains('zapia-manager-drawer-clear'),
+  )[0];
+  clearBtn.click();
+  assert.equal(center.getHistory().length, 0);
+  assert.equal(center.getRegions().toastStack.children.length, 0);
+  assert.equal(doc.body.findAll((el) => el.classList.contains('zapia-manager-chat-info-copy-feedback')).length, 0);
+  assert.equal(center.getState().activeCount, 0);
+
+  // 5. dispose() cleans up document listeners when drawer is open
+  center.dispose();
+  assert.equal(doc.listenerCount('pointerdown'), 0);
+  assert.equal(doc.listenerCount('keydown'), 0);
 });
 
 test('createManagedDialog wires aria-labelledby, unique heading ids, surface protection, live regions, and focus restoration', () => {
