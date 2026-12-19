@@ -409,6 +409,68 @@
     }
   }
 
+  // Returns true when following nextCursor links from startCursor in pages reaches a page
+  // with hasMore=false without gaps, cycles, or revisiting any cursor in blockedCursors.
+  function hasIntactTail(pages, startCursor, blockedCursors = null) {
+    if (!startCursor) return false;
+    const byCursor = pages instanceof Map
+      ? pages
+      : new Map(pages.map((page) => [page.before, page]));
+    const visited = new Set();
+    let cursor = startCursor;
+
+    for (;;) {
+      if (blockedCursors?.has(cursor) || visited.has(cursor)) return false;
+      visited.add(cursor);
+      const page = byCursor.get(cursor);
+      if (!page) return false;
+      if (!page.hasMore) return true;
+      if (!page.nextCursor) return false;
+      cursor = page.nextCursor;
+    }
+  }
+
+  // Only a chat created within the last 180s counts as "about to get a title".
+  function isRecentUntitledThread(thread, now = Date.now()) {
+    return Boolean(thread) && !thread.label && now - Date.parse(thread.createdAt) < 180000;
+  }
+
+  // Walks the active null -> nextCursor chain and returns the page cursors holding
+  // at least one recent untitled thread.
+  function untitledPageCursors(pages, now = Date.now()) {
+    const byCursor = pages instanceof Map
+      ? pages
+      : new Map(pages.map((page) => [page.before, page]));
+    const visited = new Set();
+    const cursors = [];
+    let cursor = null;
+
+    for (;;) {
+      if (visited.has(cursor)) return [];
+      visited.add(cursor);
+      const page = byCursor.get(cursor);
+      if (!page) return [];
+      if (page.threads.some((thread) => isRecentUntitledThread(thread, now))) {
+        cursors.push(page.before);
+      }
+      if (!page.hasMore) return cursors;
+      if (!page.nextCursor) return [];
+      cursor = page.nextCursor;
+    }
+  }
+
+  // Deterministic summary of the complete server thread list, or null when incomplete.
+  function threadListSignature(pages) {
+    const list = pages instanceof Map ? [...pages.values()] : pages;
+    const server = threadListFromPages(list);
+    if (!server) return null;
+    const parts = [];
+    for (const thread of server.values()) {
+      parts.push(`${thread.id}|${thread.label}|${thread.pinned ? 1 : 0}`);
+    }
+    return parts.join('\n');
+  }
+
   // Cached thread keys that the server no longer lists. The special home and
   // notifications threads are not part of the regular list and are never stale.
   function findStaleThreadIds(cacheKeys, serverIds) {
@@ -2718,6 +2780,10 @@
     mergeMessagePages,
     formatChatContext,
     matchKey,
+    hasIntactTail,
+    isRecentUntitledThread,
+    untitledPageCursors,
+    threadListSignature,
     titleFromCacheText,
     reconcileChatList,
     chatRangeIds,
@@ -2832,6 +2898,8 @@
     }
     lifetime.abort();
     syncLoopTimer = null;
+    actionRefreshTimer = null;
+    queuedThreadSync = null;
     browserTabTitleTimer = null;
     browserTabTitleScheduled = false;
     notificationCenter.dispose();
@@ -2883,9 +2951,12 @@
       staleThreads: staleThreadIds.length,
       threadChainComplete: Boolean(threadListFromPages([...threadPages.values()])),
       threadChainAttempts: chainAttempts,
+      threadSyncInFlight: Boolean(activeThreadSync),
       hasApiSession: Boolean(apiSession),
       pendingReplies: pendingThreadIds.size,
       threadPageCount: threadPages.size,
+      threadsVersion,
+      unreadVersion,
       timeouts: ownedTimeouts.size,
       intervals: ownedIntervals.size,
       frames: ownedFrames.size,
@@ -5102,8 +5173,10 @@
     try {
       if (!getChatViewport()?.nav) {
         if (apiSession) {
-          chainAttempts = 0;
-          lastThreadListRefresh = 0;
+          if (!activeThreadSync) {
+            chainAttempts = 0;
+            lastThreadListRefresh = 0;
+          }
           await fetchThreadChain();
           reconcileCatalogue({ allowDuringScan: true });
         }
@@ -6425,19 +6498,35 @@
 
   // After an action the server list is the quick way to see new titles and removals; a full
   // sidebar scroll is only the fallback when no session has been captured yet.
-  function refreshAfterAction() {
+  function refreshAfterAction({ isChangeVisible = null } = {}) {
     if (!apiSession) {
       scheduleChatRescan();
       return;
     }
-    const refresh = () => {
-      chainAttempts = 0;
-      lastThreadListRefresh = 0;
-      void requestThreadChain();
+    if (actionRefreshTimer !== null) {
+      window.clearTimeout(actionRefreshTimer);
+      ownedTimeouts.delete(actionRefreshTimer);
+      actionRefreshTimer = null;
+    }
+    const generation = ++actionRefreshGeneration;
+    const baselineSignature = threadListSignature(threadPages);
+    const hasObservedChange = () => {
+      if (typeof isChangeVisible === 'function') return Boolean(isChangeVisible());
+      const currentSignature = threadListSignature(threadPages);
+      return currentSignature !== null && currentSignature !== baselineSignature;
     };
-    refresh();
-    // The server can still list a chat that was just deleted or renamed; ask again.
-    later(refresh, 3000);
+
+    void requestThreadChain({ force: true, incremental: true, trailing: true })
+      .finally(() => {
+        if (lifetime.signal.aborted || generation !== actionRefreshGeneration) return;
+        if (hasObservedChange()) return;
+        // The server can still list a chat that was just deleted or renamed; confirm once after settling.
+        actionRefreshTimer = later(() => {
+          actionRefreshTimer = null;
+          if (generation !== actionRefreshGeneration || hasObservedChange()) return;
+          void requestThreadChain({ force: true, incremental: true, trailing: true });
+        }, 3000);
+      });
   }
 
   async function rediscoverAndApply(id, prefix) {
@@ -6671,6 +6760,11 @@
   let untitledRefreshes = 0;
   let lastUntitledRefresh = 0;
   let replyStatusWarned = false;
+  let rawFetch = null;
+  let activeThreadSync = null;
+  let queuedThreadSync = null;
+  let actionRefreshTimer = null;
+  let actionRefreshGeneration = 0;
 
   // received: [{ id, unread }]. A complete has_unread=true list names every unread
   // thread, so anything absent from it is read. The chat that is open counts as read.
@@ -6735,8 +6829,10 @@
     return { before: url.searchParams.get('before'), unreadOnly: unreadFlag === 'true' };
   }
 
-  function recordThreadsPage(request, body) {
-    if (!body || !Array.isArray(body.threads)) return;
+  function applyThreadsPageEntry(request, body, openId) {
+    if (!body || !Array.isArray(body.threads)) {
+      return { recorded: false, updatedPages: false };
+    }
     const received = [...(body.threads_pinned ?? []), ...body.threads]
       .filter((thread) => typeof thread?.id === 'string');
     unreadByThreadId = mergeUnreadCounts(
@@ -6747,10 +6843,9 @@
       })),
       {
         complete: request.unreadOnly && body.has_more !== true,
-        openId: new URL(location.href).searchParams.get('pulsusNumber'),
+        openId,
       },
     );
-    unreadVersion += 1;
     if (!request.unreadOnly) {
       threadPages.set(request.before, {
         before: request.before,
@@ -6763,10 +6858,33 @@
           createdAt: typeof thread.created_at === 'string' ? thread.created_at : '',
         })),
       });
+      return { recorded: true, updatedPages: true };
+    }
+    return { recorded: true, updatedPages: false };
+  }
+
+  function recordThreadsPages(entries) {
+    if (!entries?.length) return false;
+    const openId = new URL(location.href).searchParams.get('pulsusNumber');
+    let recordedAny = false;
+    let updatedPages = false;
+    for (const { request, body } of entries) {
+      const result = applyThreadsPageEntry(request, body, openId);
+      if (result.recorded) recordedAny = true;
+      if (result.updatedPages) updatedPages = true;
+    }
+    if (!recordedAny) return false;
+    unreadVersion += 1;
+    if (updatedPages) {
       titleIndexCache = null;
       threadsVersion += 1;
     }
     scheduleStaleCheck();
+    return true;
+  }
+
+  function recordThreadsPage(request, body) {
+    recordThreadsPages([{ request, body }]);
   }
 
   function unreadSignature() {
@@ -6810,32 +6928,128 @@
     return false;
   }
 
-  // Follows the paginated thread list from the first page to its end. Our own requests go
-  // through the observer like Zapia's, so the observed page chain becomes complete.
-  async function fetchThreadChain() {
-    let before = null;
-    for (let page = 0; page < 20; page += 1) {
-      const url = new URL('/api/v1/threads', apiSession.origin);
-      for (const [name, value] of Object.entries(apiSession.params)) url.searchParams.set(name, value);
-      url.searchParams.set('limit', '50');
-      if (before) url.searchParams.set('before', before);
-      const response = await fetch(url, { signal: lifetime.signal });
-      if (!response.ok) return;
-      const body = await response.json();
-      if (!body.has_more || !body.next_cursor) return;
-      before = body.next_cursor;
+  // Follows the paginated thread list with single-flight deduplication, optional targeted
+  // page cursors, and incremental stopping once next_cursor reconnects to an intact cached tail.
+  // Self-initiated fetches bypass the window.fetch observer so each page is parsed once and
+  // recorded in a single batch at sync completion.
+  function runThreadChain({ targetCursors = null, incremental = false, resetAttempts = false } = {}) {
+    if (lifetime.signal.aborted || !apiSession) return Promise.resolve();
+    const fetchFn = rawFetch ?? window.fetch;
+    if (typeof fetchFn !== 'function') return Promise.resolve();
+
+    if (resetAttempts) chainAttempts = 0;
+    lastThreadListRefresh = Date.now();
+
+    const startCursors = targetCursors?.length ? [...targetCursors] : [null];
+    const fetchedEntries = [];
+    const visited = new Set();
+
+    const promise = (async () => {
+      let pagesFetched = 0;
+      try {
+        for (const startCursor of startCursors) {
+          let before = startCursor;
+          while (pagesFetched < 20) {
+            if (lifetime.signal.aborted) return;
+            if (visited.has(before)) break;
+            visited.add(before);
+
+            const url = new URL('/api/v1/threads', apiSession.origin);
+            for (const [name, value] of Object.entries(apiSession.params)) {
+              url.searchParams.set(name, value);
+            }
+            url.searchParams.set('limit', '50');
+            if (before) url.searchParams.set('before', before);
+
+            const response = await fetchFn.call(window, url, { signal: lifetime.signal });
+            pagesFetched += 1;
+            if (!response.ok) break;
+            const body = await response.json();
+            fetchedEntries.push({ request: { before, unreadOnly: false }, body });
+            if (!body.has_more || !body.next_cursor) break;
+            if (incremental && hasIntactTail(threadPages, body.next_cursor, visited)) break;
+            before = body.next_cursor;
+          }
+        }
+      } finally {
+        if (!lifetime.signal.aborted && fetchedEntries.length) {
+          recordThreadsPages(fetchedEntries);
+        }
+        if (activeThreadSync === promise) activeThreadSync = null;
+        if (queuedThreadSync) {
+          const next = queuedThreadSync;
+          queuedThreadSync = null;
+          if (lifetime.signal.aborted || !apiSession) {
+            next.resolve();
+          } else {
+            runThreadChain(next.options).then(next.resolve, next.reject);
+          }
+        }
+      }
+    })();
+
+    activeThreadSync = promise;
+    return promise;
+  }
+
+  function fetchThreadChain({
+    targetCursors = null,
+    incremental = false,
+    trailing = false,
+    resetAttempts = false,
+  } = {}) {
+    if (lifetime.signal.aborted || !apiSession) return Promise.resolve();
+    if (activeThreadSync) {
+      if (!trailing) return activeThreadSync;
+      if (queuedThreadSync) {
+        if (!targetCursors?.length) queuedThreadSync.options.targetCursors = null;
+        else if (queuedThreadSync.options.targetCursors) {
+          for (const cursor of targetCursors) {
+            if (!queuedThreadSync.options.targetCursors.includes(cursor)) {
+              queuedThreadSync.options.targetCursors.push(cursor);
+            }
+          }
+        }
+        if (!incremental) queuedThreadSync.options.incremental = false;
+        if (resetAttempts) queuedThreadSync.options.resetAttempts = true;
+        return queuedThreadSync.promise;
+      }
+      let resolveQueued;
+      let rejectQueued;
+      const queuedPromise = new Promise((resolve, reject) => {
+        resolveQueued = resolve;
+        rejectQueued = reject;
+      });
+      queuedThreadSync = {
+        promise: queuedPromise,
+        resolve: resolveQueued,
+        reject: rejectQueued,
+        options: {
+          targetCursors: targetCursors?.length ? [...targetCursors] : null,
+          incremental,
+          resetAttempts,
+        },
+      };
+      return queuedPromise;
     }
+    return runThreadChain({ targetCursors, incremental, resetAttempts });
   }
 
   let chainAttempts = 0;
 
   // At most three tries in a row, so a list that never completes cannot cause endless polling.
-  function requestThreadChain() {
-    if (lifetime.signal.aborted || !apiSession || chainAttempts >= 3
-      || Date.now() - lastThreadListRefresh <= 5000) return Promise.resolve();
-    chainAttempts += 1;
-    lastThreadListRefresh = Date.now();
-    return fetchThreadChain().catch(() => {});
+  function requestThreadChain({ force = false, incremental = true, trailing = false } = {}) {
+    if (lifetime.signal.aborted || !apiSession) return Promise.resolve();
+    if (activeThreadSync && !trailing) return activeThreadSync;
+    if (!force && (chainAttempts >= 3 || Date.now() - lastThreadListRefresh <= 5000)) {
+      return Promise.resolve();
+    }
+    if (!force) chainAttempts += 1;
+    return fetchThreadChain({
+      incremental,
+      trailing,
+      resetAttempts: force,
+    }).catch(() => {});
   }
 
   const retainedTitles = new Set();
@@ -6884,7 +7098,7 @@
     const server = threadListFromPages([...threadPages.values()]);
     const threads = server ? [...server.values()] : [];
     // Only a chat created within the last minutes counts as "about to get a title".
-    const waiting = threads.some((thread) => !thread.label && Date.now() - Date.parse(thread.createdAt) < 180000);
+    const waiting = threads.some((thread) => isRecentUntitledThread(thread));
     const keys = server && threads.length && !waiting
       ? new Set(threads.filter((thread) => thread.label).map((thread) => matchKey(thread.label)))
       : null;
@@ -6908,14 +7122,18 @@
     if (key === reconciledKey && !untitledRefreshPending) return;
     const server = threadListFromPages([...threadPages.values()]);
     const keys = server ? serverLabelKeys() : null;
-    // Zapia delivers the generated title without refetching the list, so ask for it ourselves
-    // while a new chat is untitled (every 4 s, at most 40 times).
+    // Zapia delivers the generated title without refetching the list, so ask for only the
+    // page(s) holding untitled recent threads (every 4 s, at most 40 times).
     if (server && !keys) {
       untitledRefreshPending = true;
-      if (apiSession && untitledRefreshes < 40 && Date.now() - lastUntitledRefresh >= 4000) {
+      if (apiSession && !activeThreadSync && untitledRefreshes < 40 && Date.now() - lastUntitledRefresh >= 4000) {
         untitledRefreshes += 1;
         lastUntitledRefresh = Date.now();
-        void fetchThreadChain().catch(() => {});
+        const targetCursors = untitledPageCursors(threadPages);
+        void fetchThreadChain({
+          targetCursors: targetCursors.length ? targetCursors : null,
+          incremental: true,
+        }).catch(() => {});
       }
       if (key === reconciledKey) return;
       chainAttempts = 0;
@@ -6997,6 +7215,7 @@
   function installThreadListObserver() {
     const originalFetch = window.fetch;
     if (typeof originalFetch !== 'function') return;
+    rawFetch = originalFetch;
     const observedFetch = function fetch(...args) {
       const promise = originalFetch.apply(this, args);
       captureApiSession(args[0]);
@@ -7012,6 +7231,7 @@
     window.fetch = observedFetch;
     lifetime.signal.addEventListener('abort', () => {
       if (window.fetch === observedFetch) window.fetch = originalFetch;
+      if (rawFetch === originalFetch) rawFetch = null;
     }, { once: true });
   }
 
