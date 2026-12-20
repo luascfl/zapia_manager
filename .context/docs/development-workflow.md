@@ -14,13 +14,17 @@ Full local verification (also executed by `.githooks/pre-commit`):
 
 ```sh
 node --check zapia-manager.user.js
+node --check scripts/cdp-client.mjs
+node --check scripts/check-version.mjs
 node --check scripts/reload-userscript.mjs
 node --check scripts/smoke-zapia.mjs
+node --check test/cdp-client.test.mjs
 node --check test/zapia-manager.test.mjs
-node --test test/zapia-manager.test.mjs
+node scripts/check-version.mjs
+node --test test/zapia-manager.test.mjs test/cdp-client.test.mjs
 ```
 
-GitHub Actions (`.github/workflows/ci.yml`) runs these same syntax checks and unit tests on every pull request and push to `main`, along with a check that `@version` matches `SCRIPT_VERSION` in `zapia-manager.user.js`.
+GitHub Actions (`.github/workflows/ci.yml`) runs these same syntax checks, the shared version consistency check (`node scripts/check-version.mjs` verifying `@version` matches `SCRIPT_VERSION` in `zapia-manager.user.js`), and unit tests on every pull request and push to `main`.
 
 ## Replace only the userscript
 
