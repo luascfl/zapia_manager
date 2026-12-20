@@ -739,14 +739,44 @@ test('isUnavailableChatError recognizes header timeout and render failures but r
   assert.equal(manager.isUnavailableChatError(null), false);
 });
 
-test('safeProfileTop preserves observed profile top but reserves a safe bottom gutter', () => {
+test('safeProfileTop preserves observed profile top and falls back to bottom gutter when missing', () => {
   // Profile discovered near bottom (e.g., 720px in an 820px window)
   assert.equal(manager.safeProfileTop(720, 820), 720);
-  // Profile missing or returned full window height: clamped by safe gutter (820 - 80 = 740)
-  assert.equal(manager.safeProfileTop(820, 820), 740);
-  assert.equal(manager.safeProfileTop(undefined, 820), 740);
+  // Observed profile bar top closer to bottom than the old 80px gutter stays flush
+  assert.equal(manager.safeProfileTop(825, 881), 825);
+  // Profile missing or returned full window height: clamped by fallback gutter (820 - 56 = 764)
+  assert.equal(manager.safeProfileTop(820, 820), 764);
+  assert.equal(manager.safeProfileTop(undefined, 820), 764);
   // Degenerate zero or negative height
   assert.equal(manager.safeProfileTop(500, 0), 0);
+});
+
+test('isFooterProfileButtonRect matches only footer-positioned profile buttons inside nav', () => {
+  const navRect = { left: 0, top: 0, right: 280, bottom: 881, height: 881 };
+  assert.equal(
+    manager.isFooterProfileButtonRect({ left: 8, top: 833, bottom: 873, height: 40 }, navRect),
+    true,
+  );
+  // Rejects top navigation button
+  assert.equal(
+    manager.isFooterProfileButtonRect({ left: 8, top: 56, bottom: 92, height: 36 }, navRect),
+    false,
+  );
+  // Rejects flush-left row
+  assert.equal(
+    manager.isFooterProfileButtonRect({ left: 0, top: 833, bottom: 873, height: 40 }, navRect),
+    false,
+  );
+  // Rejects oversized container
+  assert.equal(
+    manager.isFooterProfileButtonRect({ left: 8, top: 700, bottom: 873, height: 173 }, navRect),
+    false,
+  );
+  // Rejects button extending beyond nav bottom
+  assert.equal(
+    manager.isFooterProfileButtonRect({ left: 8, top: 860, bottom: 900, height: 40 }, navRect),
+    false,
+  );
 });
 
 test('pointInChatViewport safely handles missing viewport or points outside', () => {
@@ -1783,6 +1813,7 @@ function createGeometryRuntimeHarness({
       return selector.split(',').some((part) => {
         const s = part.trim();
         if (s === 'flt-semantics') return this.tagName === 'FLT-SEMANTICS';
+        if (s === 'flt-semantics-scroll-overflow') return this.tagName === 'FLT-SEMANTICS-SCROLL-OVERFLOW';
         if (s === 'flt-semantics[role="button"]') {
           return this.tagName === 'FLT-SEMANTICS' && this.getAttribute('role') === 'button';
         }
@@ -2189,6 +2220,56 @@ test('getChatViewport short-circuits button layout reads for non-primary, non-em
   }
 });
 
+test('getChatViewport detects non-email footer profile button and scroll host bottom within layout budget', () => {
+  const env = createGeometryRuntimeHarness({ pathname: '/chat', sidebarButtons: 150 });
+  try {
+    // Replace email-labeled profile button with a display-name profile button and add scroll host.
+    const oldProfile = env.nav.children[env.nav.children.length - 1];
+    oldProfile.remove();
+
+    const scrollWrapper = new env.MockElement('flt-semantics', {
+      rect: { left: 0, top: 92, right: 280, bottom: 825, width: 280, height: 733 },
+    });
+    const scrollHost = new env.MockElement('flt-semantics', {
+      attrs: { role: 'group' },
+      rect: { left: 0, top: 92, right: 280, bottom: 825, width: 280, height: 733 },
+    });
+    scrollHost.append(new env.MockElement('flt-semantics-scroll-overflow', {
+      rect: { left: 0, top: -100, right: 1, bottom: 1000, width: 1, height: 1100 },
+    }));
+    scrollWrapper.append(scrollHost);
+    env.nav.append(scrollWrapper);
+
+    env.nav.append(new env.MockElement('flt-semantics', {
+      attrs: { role: 'button' },
+      textContent: 'Lucas Camilo Carvalho',
+      rect: { left: 8, top: 833, right: 272, bottom: 873, width: 264, height: 40 },
+    }));
+
+    env.winTarget.dispatch('resize', env.makeEvent());
+    env.resetCounters();
+    // Point at y=820 (between old 80px gutter bottom 820 and detected footer top 825) inside sidebar.
+    const wheelInside = env.makeEvent({ clientX: 100, clientY: 820 });
+    env.docTarget.dispatch('pointermove', env.makeEvent({ clientX: 100, clientY: 820 }));
+    // 1 nav + 5 primary + 1 scroll host + 1 footer profile button = 8 layout reads (not 156)
+    assert.ok(
+      env.counters.getBoundingClientRect <= 10,
+      `expected <= 10 getBoundingClientRect calls, got ${env.counters.getBoundingClientRect}`,
+    );
+    // Point at y=820 must be treated as inside the chat viewport (guarded wheel event).
+    env.docTarget.dispatch('wheel', wheelInside);
+    assert.equal(wheelInside.defaultPrevented, true);
+
+    // Point at y=830 (inside the native profile bar) must NOT be swallowed.
+    const wheelOnProfile = env.makeEvent({ clientX: 100, clientY: 830 });
+    env.docTarget.dispatch('pointermove', env.makeEvent({ clientX: 100, clientY: 830 }));
+    env.docTarget.dispatch('wheel', wheelOnProfile);
+    assert.equal(wheelOnProfile.defaultPrevented, false);
+  } finally {
+    env.dispose();
+  }
+});
+
 test('message click guard and selected chat text copy use fast preconditions and cached geometry', () => {
   const env = createGeometryRuntimeHarness({ pathname: '/chat' });
   try {
@@ -2520,8 +2601,9 @@ test('sidebar styles include wrapping filter toolbar, non-color active cues, lis
 
   assert.match(source, /\.zapia-manager-panel-heading-copy h2\s*\{[^}]*margin:\s*0;/);
   assert.match(source, /\.zapia-manager-filter-chips\s*\{[^}]*flex-wrap:\s*wrap;[^}]*align-items:\s*center;/);
-  assert.match(source, /\.zapia-manager-filter\.is-active\s*\{[^}]*font-weight:\s*700;[^}]*box-shadow:\s*inset 0 -2px 0 0/);
-  assert.match(source, /\.zapia-manager-filter\.is-active::before\s*\{[^}]*content:\s*'\\\\2713';/);
+  assert.match(source, /\.zapia-manager-filter\.is-active\s*\{[^}]*font-weight:\s*700;[^}]*box-shadow:\s*inset 0 0 0 1px[^;]*,\s*inset 0 -2px 0 0/);
+  assert.match(source, /\.zapia-manager-filter\.is-active:hover:not\(:disabled\)\s*\{[^}]*background:/);
+  assert.doesNotMatch(source, /\.zapia-manager-filter\.is-active::before\s*\{[^}]*2713/);
   assert.match(source, /\.zapia-manager-chat-list\s*\{[^}]*margin:\s*0;[^}]*list-style:\s*none;/);
   assert.match(source, /\.zapia-manager-chat-option\.is-current\s*\{[^}]*box-shadow:\s*inset 3px 0 0 0/);
   assert.match(source, /\.zapia-manager-chat-option\.is-current \.zapia-manager-chat-title\s*\{[^}]*font-weight:\s*700;/);
@@ -2968,10 +3050,13 @@ test('installStyles scopes WCAG color tokens to root containers and meets AA con
   const pillFocusRatio = contrastRatio(tokens['--zm-focus-ring-on-accent'], '#1f554e');
   assert.ok(pillFocusRatio >= 3, `Chat ID pill focus ring contrast ${pillFocusRatio.toFixed(2)}:1 is below 3:1`);
 
-  // Notification control borders must use shared border token or opaque >= 3:1 palette colors.
+  // Redundant notification bell trigger CSS must remain removed.
   const openTriggerRule = rules.find((entry) => entry.selector === '.zapia-manager-notifications-trigger.is-open');
-  assert.ok(openTriggerRule, 'Missing CSS rule for .zapia-manager-notifications-trigger.is-open');
-  assert.match(openTriggerRule.body, /border-color\s*:\s*var\(--zm-border-control\)/);
+  assert.equal(openTriggerRule, undefined, 'Removed .zapia-manager-notifications-trigger.is-open CSS rule should not exist');
+  const triggerRule = rules.find((entry) => entry.selector === '.zapia-manager-notifications-trigger');
+  assert.equal(triggerRule, undefined, 'Removed .zapia-manager-notifications-trigger CSS rule should not exist');
+  const badgeRule = rules.find((entry) => entry.selector === '.zapia-manager-notifications-badge');
+  assert.equal(badgeRule, undefined, 'Removed .zapia-manager-notifications-badge CSS rule should not exist');
 
   const toastDismissRule = rules.find((entry) => entry.selector === '.zapia-manager-toast-dismiss');
   assert.ok(toastDismissRule, 'Missing CSS rule for .zapia-manager-toast-dismiss');
@@ -5570,6 +5655,9 @@ test('persistent panel shell reconciles keyed rows without replaceChildren or pe
     assert.equal(env.metrics.listenersAttached, 0);
     assert.equal(env.metrics.nfdCalls, 0);
     assert.equal(panel.querySelector('.zapia-manager-panel-heading-copy span').textContent, '1 selecionada');
+    assert.equal(panel.querySelector('.zapia-manager-notifications-trigger'), null);
+    assert.ok(panel.querySelector('.zapia-manager-settings-trigger'));
+    assert.ok(panel.querySelector('.zapia-manager-minimize-trigger'));
     assert.ok(panel.querySelector('.zapia-manager-panel-actions'));
     assert.equal(panel.querySelectorAll('.zapia-manager-chat-option')[0], firstRow);
 
@@ -7266,3 +7354,183 @@ for (const statusCode of [401, 403]) {
     }
   });
 }
+
+test('selectNativeRenameInput skips Flutter disabled dummy input and prefers active or populated enabled input', () => {
+  const disabledOverlay = { disabled: true, value: '', hasAttribute: (name) => name === 'disabled' };
+  const activeRealInput = { disabled: false, value: 'LMD Cidadania Espanhola', hasAttribute: () => false };
+  const emptyEnabled = { disabled: false, value: '', hasAttribute: () => false };
+  const otherEnabled = { disabled: false, value: 'Other title', hasAttribute: () => false };
+
+  assert.equal(
+    manager.selectNativeRenameInput([disabledOverlay, activeRealInput], activeRealInput),
+    activeRealInput,
+  );
+  assert.equal(
+    manager.selectNativeRenameInput([disabledOverlay, activeRealInput], null),
+    activeRealInput,
+  );
+  assert.equal(
+    manager.selectNativeRenameInput([emptyEnabled, otherEnabled], emptyEnabled),
+    emptyEnabled,
+  );
+  assert.equal(
+    manager.selectNativeRenameInput([emptyEnabled, otherEnabled], null),
+    otherEnabled,
+  );
+  assert.equal(
+    manager.selectNativeRenameInput([disabledOverlay], disabledOverlay),
+    null,
+  );
+});
+
+test('rename helpers scope native menus/dialogs outside managed controls and accept enabled OK buttons', () => {
+  const source = fs.readFileSync(new URL('../zapia-manager.user.js', import.meta.url), 'utf8');
+  assert.match(source, /function visibleMenus\(\)[\s\S]*?!menu\.closest\?\.\('\[data-zapia-manager-control\]'\)/);
+  assert.match(source, /function nativeRenameInput\(\)[\s\S]*?!candidate\.closest\?\.\('\[data-zapia-manager-control\]'\)/);
+  assert.match(source, /function nativeRenameInput\(\)[\s\S]*?selectNativeRenameInput\(inputs,\s*document\.activeElement\)/);
+  assert.match(source, /function visibleSaveAction\(\)[\s\S]*?!dialog\.closest\?\.\('\[data-zapia-manager-control\]'\)/);
+  assert.match(source, /function visibleSaveAction\(\)[\s\S]*?salvar\|save\|confirmar\|confirm\|ok/);
+  assert.match(source, /function visibleSaveAction\(\)[\s\S]*?aria-disabled'\)\s*!==\s*'true'/);
+});
+
+test('threadLabelRequest, extractThreadLabelFromPayload, pageCursorsForThreadIds, and updateCachedThreadLabel handle off-page renames', () => {
+  // extractThreadLabelFromPayload handles JSON strings, nested objects, whitespace, and invalid input
+  assert.equal(
+    manager.extractThreadLabelFromPayload(JSON.stringify({ label: '  ✔  Renamed chat  ' })),
+    '✔ Renamed chat',
+  );
+  assert.equal(
+    manager.extractThreadLabelFromPayload({ thread: { label: 'Nested title' } }),
+    'Nested title',
+  );
+  assert.equal(manager.extractThreadLabelFromPayload('not-json'), null);
+  assert.equal(manager.extractThreadLabelFromPayload({ label: '   ' }), null);
+
+  // threadLabelRequest decodes URL-encoded thread IDs and ignores non-label endpoints
+  assert.deepEqual(
+    manager.threadLabelRequest(
+      'https://app.zapia.com/api/v1/threads/ape%4019769971-4444-532b-871c-7d80c6e25ba4/label?auth_token=x',
+      { method: 'PATCH', body: JSON.stringify({ label: '✔ Localizar documento' }) },
+    ),
+    {
+      threadId: 'ape@19769971-4444-532b-871c-7d80c6e25ba4',
+      label: '✔ Localizar documento',
+    },
+  );
+  assert.equal(manager.threadLabelRequest('https://app.zapia.com/api/v1/threads?limit=50'), null);
+  assert.equal(
+    manager.threadLabelRequest('https://app.zapia.com/api/v1/threads/ape@abc/messages'),
+    null,
+  );
+
+  // pageCursorsForThreadIds returns deduplicated cursors in map order
+  const makePages = () => new Map([
+    [null, { before: null, nextCursor: 'cur_1', hasMore: true, threads: [{ id: 'ape@1', label: 'One' }, { id: 'ape@dup', label: 'Same' }] }],
+    ['cur_1', { before: 'cur_1', nextCursor: 'cur_2', hasMore: true, threads: [{ id: 'ape@2', label: 'Two' }, { id: 'ape@dup2', label: 'Same' }] }],
+    ['cur_2', { before: 'cur_2', nextCursor: null, hasMore: false, threads: [{ id: 'ape@3', label: 'Three' }] }],
+  ]);
+
+  const pages = makePages();
+  assert.deepEqual(manager.pageCursorsForThreadIds(pages, ['ape@3', 'ape@1', 'ape@3']), [null, 'cur_2']);
+  assert.deepEqual(manager.pageCursorsForThreadIds(pages, ['missing']), []);
+
+  // updateCachedThreadLabel updates immutably by threadId
+  const prevPage2Threads = pages.get('cur_2').threads;
+  const byId = manager.updateCachedThreadLabel(pages, {
+    threadId: 'ape@3',
+    nextTitle: '✔ Three',
+  });
+  assert.deepEqual(byId, { updated: true, cursors: ['cur_2'] });
+  assert.equal(pages.get('cur_2').threads[0].label, '✔ Three');
+  assert.notEqual(pages.get('cur_2').threads, prevPage2Threads);
+  assert.equal(prevPage2Threads[0].label, 'Three');
+
+  // updateCachedThreadLabel falls back to unique previousTitle match and rejects ambiguous titles
+  const byUniqueTitle = manager.updateCachedThreadLabel(pages, {
+    previousTitle: 'Two',
+    nextTitle: '🟡 Two',
+  });
+  assert.deepEqual(byUniqueTitle, { updated: true, cursors: ['cur_1'] });
+  assert.equal(pages.get('cur_1').threads[0].label, '🟡 Two');
+
+  const ambiguous = manager.updateCachedThreadLabel(pages, {
+    previousTitle: 'Same',
+    nextTitle: '✔ Same',
+  });
+  assert.deepEqual(ambiguous, { updated: false, cursors: [] });
+});
+
+test('off-page rename refreshes target cursor only, native /label updates immediately, and scanAllChats refreshes server pages with nav present', async () => {
+  const sim = createThreadSyncSimHarness({ pageCount: 7, rttMs: 100 });
+  try {
+    await sim.seedCompleteChain();
+
+    // 1. Targeted refreshAfterAction fetches ONLY page 4 (cur_3) and updates the catalogue title.
+    const page4Cursor = 'cur_3';
+    const page4Thread = sim.getServerPages().get(page4Cursor).threads[0];
+    page4Thread.label = '✔ Chat 150';
+    sim.resetStats();
+
+    sim.api.refreshAfterAction({ targetCursors: [page4Cursor] });
+    await sim.advance(5_000);
+
+    assert.equal(sim.stats.overlaps, 0);
+    assert.deepEqual(
+      sim.stats.requests.map((r) => r.before),
+      [page4Cursor],
+      'targeted off-page rename refresh should fetch only the affected page cursor',
+    );
+    assert.equal(sim.api.threadPages.get(page4Cursor).threads[0].label, '✔ Chat 150');
+    sim.api.reconcileCatalogue();
+    assert.ok(sim.api.getKnownChats().some((chat) => chat.title === '✔ Chat 150'));
+
+    // 2. Observing native PATCH /api/v1/threads/<id>/label updates cache immediately and refreshes page 4.
+    const encodedId = encodeURIComponent(page4Thread.id);
+    page4Thread.label = '🟡 Renamed On Page 4';
+    sim.resetStats();
+
+    const labelPromise = sim.sandbox.fetch(
+      `https://app.zapia.com/api/v1/threads/${encodedId}/label?contact_number=1&device_id=2&user_email=a%40b.com&auth_token=tok`,
+      {
+        method: 'PATCH',
+        body: JSON.stringify({ label: '🟡 Renamed On Page 4' }),
+      },
+    );
+    await sim.advance(150);
+    await labelPromise;
+    assert.equal(sim.api.threadPages.get(page4Cursor).threads[0].label, '🟡 Renamed On Page 4');
+    assert.ok(sim.api.getKnownChats().some((chat) => chat.title === '🟡 Renamed On Page 4'));
+    await sim.advance(4_000);
+    assert.ok(
+      sim.stats.requests.length >= 1 && sim.stats.requests.every((r) => r.before === page4Cursor),
+      `expected native /label observer to refresh only ${page4Cursor}, got ${JSON.stringify(sim.stats.requests)}`,
+    );
+
+    // 3. scanAllChats() refreshes all 7 server pages when apiSession exists even if native nav is present.
+    const originalQuerySelector = sim.sandbox.document.querySelector;
+    sim.sandbox.document.querySelector = (selector) => {
+      if (selector === 'flt-semantics[aria-label="Menu de navegação"]') {
+        return {
+          getBoundingClientRect: () => ({ left: 0, top: 0, right: 280, bottom: 900, width: 280, height: 900 }),
+          querySelectorAll: () => [],
+          querySelector: () => null,
+          children: [],
+        };
+      }
+      return originalQuerySelector.call(sim.sandbox.document, selector);
+    };
+    sim.getServerPages().get('cur_5').threads[0].label = 'Updated Page 6';
+    sim.resetStats();
+
+    const scanPromise = sim.api.scanAllChats();
+    await sim.advance(2_000);
+    await scanPromise;
+    sim.sandbox.document.querySelector = originalQuerySelector;
+
+    assert.equal(sim.stats.requests.length, 7, 'scanAllChats must walk all 7 server pages when apiSession is present');
+    assert.equal(sim.api.threadPages.get('cur_5').threads[0].label, 'Updated Page 6');
+    assert.ok(sim.api.getKnownChats().some((chat) => chat.title === 'Updated Page 6'));
+  } finally {
+    sim.dispose();
+  }
+});
