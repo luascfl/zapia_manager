@@ -40,13 +40,13 @@ test('only configured labels are accepted', () => {
   assert.throws(() => manager.withPrefix('Alice', '🔴 '), /Unsupported Zapia label/);
 });
 
-test('current-chat shortcuts accept both Alt and Alt+Shift chords while rejecting unmodified or browser keys', () => {
+test('current-chat shortcuts require exact shiftKey matching for delete while accepting Alt and Alt+Shift for prefixes', () => {
   assert.equal(manager.currentChatShortcut({ altKey: true, shiftKey: false, ctrlKey: false, metaKey: false, repeat: false, code: 'KeyC' }), 'prefix-check');
   assert.equal(manager.currentChatShortcut({ altKey: true, shiftKey: true, ctrlKey: false, metaKey: false, repeat: false, code: 'KeyC' }), 'prefix-check');
   assert.equal(manager.currentChatShortcut({ altKey: true, shiftKey: false, ctrlKey: false, metaKey: false, repeat: false, code: 'KeyY' }), 'prefix-yellow');
   assert.equal(manager.currentChatShortcut({ altKey: true, shiftKey: true, ctrlKey: false, metaKey: false, repeat: false, code: 'KeyY' }), 'prefix-yellow');
   assert.equal(manager.currentChatShortcut({ altKey: true, shiftKey: false, ctrlKey: false, metaKey: false, repeat: false, code: 'KeyX' }), 'delete');
-  assert.equal(manager.currentChatShortcut({ altKey: true, shiftKey: true, ctrlKey: false, metaKey: false, repeat: false, code: 'KeyX' }), 'delete');
+  assert.equal(manager.currentChatShortcut({ altKey: true, shiftKey: true, ctrlKey: false, metaKey: false, repeat: false, code: 'KeyX' }), null);
   assert.equal(manager.currentChatShortcut({ altKey: false, shiftKey: false, ctrlKey: true, metaKey: false, repeat: false, code: 'KeyC' }), null);
   assert.equal(manager.currentChatShortcut({ altKey: true, shiftKey: false, ctrlKey: false, metaKey: false, repeat: true, code: 'KeyX' }), null);
 });
@@ -3954,6 +3954,16 @@ function bootUserscriptHarness(chats, { listScroll = 0, fetchImpl = null, pathna
     removeAttribute(name) {
       this.attributes.delete(name);
       if (name === 'title') this.title = '';
+      if (name === 'open') this.open = false;
+    }
+    showModal() {
+      this.open = true;
+      this.attributes.set('open', '');
+    }
+    close() {
+      this.open = false;
+      this.attributes.delete('open');
+      this.dispatchEvent({ type: 'close' });
     }
     append(...nodes) {
       for (const node of nodes) {
@@ -4375,6 +4385,198 @@ test('copySelectedChatsContext updates only the copy button label without rebuil
   } finally {
     env.sandbox.__zapiaManager.dispose();
   }
+});
+
+test('showConfirmDialog focuses Cancel by default, lists affected chats, protects surface, and resolves cleanly on Cancel/Escape/Delete', async () => {
+  const doc = createFakeDom();
+  const trigger = doc.createElement('button');
+  doc.body.append(trigger);
+  trigger.focus();
+
+  let protectedSurface = null;
+  const firstPromise = manager.showConfirmDialog({
+    title: 'Delete 3 selected chats?',
+    description: 'This permanently removes these chats from Zapia and cannot be undone.',
+    items: ['Weekly sync', 'Project roadmap', 'Draft notes'],
+    itemsMoreCount: 2,
+    actions: [
+      { id: 'cancel', label: 'Cancel', title: 'Cancel deletion', isCancel: true },
+      { id: 'delete', label: 'Delete', title: 'Permanently delete', variant: 'danger' },
+    ],
+    doc,
+    onProtect: (el) => {
+      protectedSurface = el;
+    },
+  });
+
+  const dialog = doc.body.findAll((el) => el.tagName === 'DIALOG')[0];
+  assert.ok(dialog);
+  assert.equal(dialog.open, true);
+  assert.equal(dialog.dataset.zapiaManagerControl, 'true');
+  assert.equal(protectedSurface, dialog);
+  assert.equal(dialog.classList.contains('zapia-manager-settings'), true);
+  assert.equal(dialog.classList.contains('zapia-manager-confirm-dialog'), true);
+
+  const items = dialog.findAll((el) => el.classList.contains('zapia-manager-confirm-item-text')).map((el) => el.textContent);
+  assert.deepEqual(items, ['Weekly sync', 'Project roadmap', 'Draft notes']);
+  const more = dialog.findAll((el) => el.classList.contains('zapia-manager-confirm-more'))[0];
+  assert.equal(more.textContent, '… and 2 more');
+
+  const cancelBtn = dialog.findAll((el) => el.dataset.confirmAction === 'cancel')[0];
+  const deleteBtn = dialog.findAll((el) => el.dataset.confirmAction === 'delete')[0];
+  assert.equal(doc.activeElement, cancelBtn);
+  assert.equal(deleteBtn.classList.contains('zapia-manager-button-danger'), true);
+
+  cancelBtn.click();
+  assert.equal(await firstPromise, null);
+  assert.equal(dialog.isConnected, false);
+  assert.equal(doc.activeElement, trigger);
+
+  // Confirm path
+  const secondPromise = manager.showConfirmDialog({
+    title: 'Delete chat?',
+    items: ['Weekly sync'],
+    actions: [
+      { id: 'cancel', label: 'Cancel', isCancel: true },
+      { id: 'delete', label: 'Delete', variant: 'danger' },
+    ],
+    doc,
+    onProtect: () => {},
+  });
+  const dialog2 = doc.body.findAll((el) => el.tagName === 'DIALOG')[0];
+  const deleteBtn2 = dialog2.findAll((el) => el.dataset.confirmAction === 'delete')[0];
+  deleteBtn2.click();
+  assert.equal(await secondPromise, 'delete');
+
+  // Escape / cancel event path
+  const thirdPromise = manager.showConfirmDialog({
+    title: 'Chat could not be opened',
+    items: ['Broken chat'],
+    actions: [
+      { id: 'cancel', label: 'Cancel', isCancel: true },
+      { id: 'hide', label: 'Hide' },
+      { id: 'delete', label: 'Delete', variant: 'danger' },
+    ],
+    doc,
+    onProtect: () => {},
+  });
+  const dialog3 = doc.body.findAll((el) => el.tagName === 'DIALOG')[0];
+  dialog3.dispatch('cancel');
+  dialog3.close();
+  assert.equal(await thirdPromise, null);
+});
+
+test('writeClipboardText falls back to hidden textarea and document.execCommand when Clipboard API rejects', async () => {
+  const doc = createFakeDom();
+  let selectedText = '';
+  let execCommandCalled = 0;
+  let execCommandResult = true;
+
+  const origCreateElement = doc.createElement.bind(doc);
+  doc.createElement = (tag) => {
+    const el = origCreateElement(tag);
+    el.select = () => {
+      selectedText = el.value;
+    };
+    return el;
+  };
+  doc.execCommand = (cmd) => {
+    assert.equal(cmd, 'copy');
+    execCommandCalled += 1;
+    return execCommandResult;
+  };
+
+  const failingNav = {
+    clipboard: {
+      writeText: async () => {
+        throw new Error('Clipboard blocked');
+      },
+    },
+  };
+
+  await manager.writeClipboardText('Transcript payload', { doc, nav: failingNav });
+  assert.equal(execCommandCalled, 1);
+  assert.equal(selectedText, 'Transcript payload');
+  assert.equal(doc.body.findAll((el) => el.tagName === 'TEXTAREA').length, 0);
+
+  execCommandResult = false;
+  await assert.rejects(
+    () => manager.writeClipboardText('Should fail', { doc, nav: failingNav }),
+    /Clipboard unavailable/,
+  );
+  assert.equal(doc.body.findAll((el) => el.tagName === 'TEXTAREA').length, 0);
+});
+
+test('notification center caps visible toasts at 3 items with overflow and renders working action buttons', () => {
+  const doc = createFakeDom();
+  const clock = createFakeClock();
+  const center = manager.createNotificationCenter({
+    doc,
+    setTimeoutFn: clock.setTimeout,
+    clearTimeoutFn: clock.clearTimeout,
+    now: clock.now,
+  });
+
+  center.mount();
+  const { toastStack } = center.getRegions();
+
+  for (let i = 1; i <= 6; i += 1) {
+    center.notify(`Toast #${i}`, 'info');
+  }
+  assert.equal(manager.MAX_VISIBLE_TOASTS, 3);
+  assert.equal(toastStack.children.length, 3);
+  const visibleMessages = toastStack.children.map(
+    (card) => card.findAll((el) => el.classList.contains('zapia-manager-toast-message'))[0].textContent,
+  );
+  assert.deepEqual(visibleMessages, ['Toast #6', 'Toast #5', 'Toast #4']);
+  assert.equal(center.getHistory().length, 6);
+
+  let retried = 0;
+  let copied = 0;
+  center.notify('Zapia could not delete "Weekly sync".', 'warning', {
+    actions: [
+      {
+        label: 'Retry',
+        variant: 'warning',
+        onClick: ({ dismiss }) => {
+          retried += 1;
+          dismiss();
+        },
+      },
+      {
+        label: 'Copy diagnostic',
+        onClick: () => {
+          copied += 1;
+        },
+      },
+    ],
+  });
+
+  assert.equal(toastStack.children.length, 3);
+  const actionCard = toastStack.children[0];
+  const buttons = actionCard.findAll((el) => el.classList.contains('zapia-manager-toast-action'));
+  assert.deepEqual(buttons.map((b) => b.textContent), ['Retry', 'Copy diagnostic']);
+  assert.equal(buttons[0].classList.contains('zapia-manager-toast-action-warning'), true);
+
+  buttons[1].click();
+  assert.equal(copied, 1);
+  assert.equal(actionCard.isConnected, true);
+
+  buttons[0].click();
+  assert.equal(retried, 1);
+  assert.equal(actionCard.isConnected, false);
+});
+
+test('zapia-manager.user.js contains zero window.confirm calls and gates delete/recovery flows with custom dialogs', () => {
+  const source = readFileSync(new URL('../zapia-manager.user.js', import.meta.url), 'utf8');
+  assert.equal(/\bwindow\.confirm\s*\(/.test(source), false, 'window.confirm must not be used');
+  assert.match(source, /async function deleteSelectedChats\(\)[\s\S]*?confirmChatDeletion/);
+  assert.match(source, /async function runCurrentChatShortcut\(action\)[\s\S]*?confirmChatDeletion/);
+  assert.match(source, /const deleteItem = textButton\('Delete'[\s\S]*?confirmChatDeletion/);
+  assert.match(source, /async function promptUnavailableChatRecovery\(chatId\)[\s\S]*?showConfirmDialog/);
+  assert.match(source, /async function purgeStaleThreads\(\)[\s\S]*?showConfirmDialog/);
+  assert.match(source, /function recordUnavailableChatFailure\(error, chat\)[\s\S]*?Copy diagnostic[\s\S]*?writeClipboardText/);
+  assert.match(source, /function showContextDialog\(text\)[\s\S]*?writeClipboardText/);
 });
 
 test('hasManagedPrefix detects default and variation-selector prefixes and rejects unprefixed titles', () => {
@@ -5337,11 +5539,6 @@ test('Alt+X delete shortcut requires confirmation when chats are selected and do
     { id: 'c2', threadId: 't2', title: 'Second', pinned: false },
   ];
   const env = bootUserscriptHarness(chats);
-  const confirmPrompts = [];
-  env.sandbox.confirm = (msg) => {
-    confirmPrompts.push(msg);
-    return false;
-  };
   try {
     const panel = env.doc.querySelector('[data-zapia-manager-panel]');
     const firstCb = panel.querySelector('.zapia-manager-chat-option input[type="checkbox"]');
@@ -5366,9 +5563,15 @@ test('Alt+X delete shortcut requires confirmation when chats are selected and do
       });
     }
     await Promise.resolve();
-    assert.equal(confirmPrompts.length, 1);
-    assert.match(confirmPrompts[0], /currently open chat/i);
-    assert.match(confirmPrompts[0], /1 selected chat/i);
+    const dialog = env.doc.querySelector('dialog[open]');
+    assert.ok(dialog);
+    const dialogText = dialog.textContent;
+    assert.match(dialogText, /currently open chat/i);
+    assert.match(dialogText, /1 selected chat/i);
+    const cancelBtn = [...dialog.querySelectorAll('button')].find((btn) => btn.textContent === 'Cancel');
+    assert.ok(cancelBtn);
+    cancelBtn.dispatchEvent({ type: 'click', bubbles: true });
+    await new Promise((resolve) => setTimeout(resolve, 0));
     const infoToasts = [...env.doc.querySelectorAll('.zapia-manager-toast-info .zapia-manager-toast-message')].map((el) => el.textContent);
     assert.ok(infoToasts.some((msg) => msg.includes('targets the open chat')));
   } finally {
