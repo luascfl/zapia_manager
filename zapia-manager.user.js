@@ -538,6 +538,111 @@
     return parts.join('\n');
   }
 
+  function extractThreadLabelFromPayload(payload) {
+    if (!payload) return null;
+    let obj = payload;
+    if (typeof obj === 'string') {
+      try {
+        obj = JSON.parse(obj);
+      } catch {
+        return null;
+      }
+    }
+    if (!obj || typeof obj !== 'object') return null;
+    for (const candidate of [obj.label, obj.thread?.label, obj.title, obj.name]) {
+      if (typeof candidate === 'string') {
+        const normalized = normalizeSpace(candidate);
+        if (normalized) return normalized;
+      }
+    }
+    return null;
+  }
+
+  function threadLabelRequest(input, init = null) {
+    try {
+      const raw = typeof input === 'string' || input instanceof URL ? String(input) : input?.url;
+      if (!raw) return null;
+      const base = typeof location !== 'undefined' && location?.href ? location.href : 'https://app.zapia.com';
+      const url = new URL(raw, base);
+      const match = url.pathname.match(/\/api\/v1\/threads\/([^/]+)\/label$/u);
+      if (!match) return null;
+      const threadId = decodeURIComponent(match[1]);
+      if (!threadId) return null;
+      return {
+        threadId,
+        label: extractThreadLabelFromPayload(init?.body),
+      };
+    } catch {
+      return null;
+    }
+  }
+
+  function pageCursorsForThreadIds(pages, threadIds) {
+    const wanted = new Set([...(threadIds ?? [])].filter(Boolean));
+    if (!wanted.size || !(pages instanceof Map)) return [];
+    const seen = new Set();
+    const cursors = [];
+    for (const page of pages.values()) {
+      if (!Array.isArray(page?.threads)) continue;
+      if (!page.threads.some((thread) => wanted.has(thread?.id))) continue;
+      if (seen.has(page.before)) continue;
+      seen.add(page.before);
+      cursors.push(page.before);
+    }
+    return cursors;
+  }
+
+  function updateCachedThreadLabel(pages, { threadId = null, previousTitle = null, nextTitle }) {
+    const label = normalizeSpace(nextTitle);
+    if (!label || !(pages instanceof Map)) return { updated: false, cursors: [] };
+    const cursors = [];
+    const seenCursors = new Set();
+    const addCursor = (cursor) => {
+      if (seenCursors.has(cursor)) return;
+      seenCursors.add(cursor);
+      cursors.push(cursor);
+    };
+
+    if (threadId) {
+      let updated = false;
+      for (const page of pages.values()) {
+        if (!Array.isArray(page?.threads)) continue;
+        let pageChanged = false;
+        const nextThreads = page.threads.map((thread) => {
+          if (thread?.id !== threadId) return thread;
+          addCursor(page.before);
+          if (thread.label === label) return thread;
+          pageChanged = true;
+          updated = true;
+          return { ...thread, label };
+        });
+        if (pageChanged) page.threads = nextThreads;
+      }
+      return { updated, cursors };
+    }
+
+    if (!previousTitle) return { updated: false, cursors: [] };
+    const prevKey = matchKey(previousTitle);
+    if (!prevKey) return { updated: false, cursors: [] };
+    const matches = [];
+    for (const page of pages.values()) {
+      if (!Array.isArray(page?.threads)) continue;
+      for (let index = 0; index < page.threads.length; index += 1) {
+        if (matchKey(page.threads[index]?.label) === prevKey) {
+          matches.push({ page, index });
+        }
+      }
+    }
+    if (matches.length !== 1) return { updated: false, cursors: [] };
+    const { page, index } = matches[0];
+    addCursor(page.before);
+    if (page.threads[index].label === label) return { updated: false, cursors };
+    const nextThreads = page.threads.slice();
+    nextThreads[index] = { ...nextThreads[index], label };
+    page.threads = nextThreads;
+    return { updated: true, cursors };
+  }
+
   // Cached thread keys that the server no longer lists. The special home and
   // notifications threads are not part of the regular list and are never stale.
   function findStaleThreadIds(cacheKeys, serverIds) {
@@ -3235,6 +3340,10 @@
     pinnedBetweenSections,
     excludeHiddenChats,
     threadListFromPages,
+    extractThreadLabelFromPayload,
+    threadLabelRequest,
+    pageCursorsForThreadIds,
+    updateCachedThreadLabel,
     findStaleThreadIds,
     mergeUnreadCounts,
     parseReplyStatus,
@@ -3559,6 +3668,8 @@
     syncLoopTimer = null;
     actionRefreshTimer = null;
     queuedThreadSync = null;
+    pendingRenames.clear();
+    activeActionCursors = null;
     browserTabTitleTimer = null;
     browserTabTitleScheduled = false;
     notificationCenter.dispose();
@@ -4730,7 +4841,7 @@
   }
 
   // Opens the chat's native rename dialog and saves whatever `transform` makes of its title.
-  async function applyRename(row, transform) {
+  async function applyRename(row, transform, { threadId = null } = {}) {
     if (row) {
       await openNativeActions(row);
     } else {
@@ -4749,7 +4860,9 @@
       'the native rename dialog',
     );
 
-    setInputValue(input, transform(input.value));
+    const previousTitle = input.value;
+    const nextTitle = transform(previousTitle);
+    setInputValue(input, nextTitle);
     await nextFrame();
     const saveAction = await waitFor(
       visibleSaveAction,
@@ -4761,14 +4874,31 @@
       () => !input.isConnected || !isVisible(input),
       'the native rename dialog to close',
     );
+
+    const resolvedThreadId = threadId
+      ?? (!row ? new URL(location.href).searchParams.get('pulsusNumber') : null);
+    const cursors = applyOptimisticThreadRename({
+      threadId: resolvedThreadId,
+      previousTitle,
+      nextTitle,
+    });
+    if (activeActionCursors) {
+      for (const cursor of cursors) activeActionCursors.add(cursor);
+    }
+    return {
+      threadId: resolvedThreadId,
+      previousTitle,
+      nextTitle,
+      cursors,
+    };
   }
 
-  function applyPrefix(row, prefix) {
-    return applyRename(row, (title) => withPrefix(title, prefix));
+  function applyPrefix(row, prefix, options = {}) {
+    return applyRename(row, (title) => withPrefix(title, prefix), options);
   }
 
-  function removeManagedPrefix(row) {
-    return applyRename(row, (title) => stripManagedPrefix(title).trimStart());
+  function removeManagedPrefix(row, options = {}) {
+    return applyRename(row, (title) => stripManagedPrefix(title).trimStart(), options);
   }
 
   // A control over the open chat that applies the latest suggested title or id.
@@ -5949,18 +6079,17 @@
     chatListVersion += 1;
 
     try {
-      if (!getChatViewport()?.nav) {
-        if (apiSession) {
-          if (!activeThreadSync) {
-            chainAttempts = 0;
-            lastThreadListRefresh = 0;
-          }
-          await fetchThreadChain();
-          reconcileCatalogue({ allowDuringScan: true });
+      if (apiSession) {
+        if (!activeThreadSync) {
+          chainAttempts = 0;
+          lastThreadListRefresh = 0;
         }
+        await fetchThreadChain({ incremental: false, resetAttempts: true });
+        reconcileCatalogue({ allowDuringScan: true });
         return;
       }
 
+      if (!getChatViewport()?.nav) return;
 
       await scrollSidebarToTop();
 
@@ -6017,13 +6146,23 @@
     }
 
     chatActionDepth += 1;
+    const actionCursors = new Set();
+    const previousActionCursors = activeActionCursors;
+    activeActionCursors = actionCursors;
     renderManagerPanel();
 
     try {
       await task();
     } finally {
+      activeActionCursors = previousActionCursors;
       chatActionDepth -= 1;
-      if (refresh) refreshAfterAction();
+      reconcileCatalogue();
+      const collectedCursors = [...actionCursors];
+      if (refresh) {
+        refreshAfterAction({
+          targetCursors: collectedCursors.length ? collectedCursors : null,
+        });
+      }
       renderManagerPanel();
     }
   }
@@ -6052,6 +6191,12 @@
     queueFromSelection();
     if (!deletionQueue.length) throw new Error('Select at least one chat.');
     const ids = [...deletionQueue];
+    const affectedThreadIds = ids
+      .map((id) => {
+        const chat = knownChats.find((candidate) => candidate.id === id);
+        return chat?.threadId ?? (chat ? threadIdsForTitle(chat.title)[0] : null);
+      })
+      .filter(Boolean);
     const failed = [];
     let done = 0;
 
@@ -6081,7 +6226,8 @@
       deletionQueue = [];
     }
 
-    refreshAfterAction();
+    const cursors = pageCursorsForThreadIds(threadPages, affectedThreadIds);
+    refreshAfterAction({ targetCursors: cursors.length ? cursors : null });
     const result = summarizeBatch(pastTense, ids.length, done, failed);
     toast(result.text, result.kind);
     mountControls();
@@ -7448,7 +7594,7 @@
 
   // After an action the server list is the quick way to see new titles and removals; a full
   // sidebar scroll is only the fallback when no session has been captured yet.
-  function refreshAfterAction({ isChangeVisible = null } = {}) {
+  function refreshAfterAction({ isChangeVisible = null, targetCursors = null } = {}) {
     if (!apiSession) {
       scheduleChatRescan();
       return;
@@ -7462,11 +7608,16 @@
     const baselineSignature = threadListSignature(threadPages);
     const hasObservedChange = () => {
       if (typeof isChangeVisible === 'function') return Boolean(isChangeVisible());
+      const now = Date.now();
+      for (const [id, pending] of pendingRenames.entries()) {
+        if (now >= pending.until) pendingRenames.delete(id);
+      }
+      if (pendingRenames.size > 0) return false;
       const currentSignature = threadListSignature(threadPages);
       return currentSignature !== null && currentSignature !== baselineSignature;
     };
 
-    void requestThreadChain({ force: true, incremental: true, trailing: true })
+    void requestThreadChain({ force: true, incremental: true, trailing: true, targetCursors })
       .finally(() => {
         if (lifetime.signal.aborted || generation !== actionRefreshGeneration) return;
         if (hasObservedChange()) return;
@@ -7474,19 +7625,22 @@
         actionRefreshTimer = later(() => {
           actionRefreshTimer = null;
           if (generation !== actionRefreshGeneration || hasObservedChange()) return;
-          void requestThreadChain({ force: true, incremental: true, trailing: true });
+          void requestThreadChain({ force: true, incremental: true, trailing: true, targetCursors });
         }, 3000);
       });
   }
 
   async function rediscoverAndApply(id, prefix) {
-    await applyPrefix(await openChatForAction(id), prefix);
+    const chat = knownChats.find((candidate) => candidate.id === id);
+    const threadId = chat?.threadId ?? (chat ? threadIdsForTitle(chat.title)[0] : null);
+    await applyPrefix(await openChatForAction(id), prefix, { threadId });
   }
 
   async function rediscoverAndRemovePrefix(id) {
     const chat = knownChats.find((candidate) => candidate.id === id);
     if (chat && !hasManagedPrefix(chat.title)) return;
-    await removeManagedPrefix(await openChatForAction(id));
+    const threadId = chat?.threadId ?? (chat ? threadIdsForTitle(chat.title)[0] : null);
+    await removeManagedPrefix(await openChatForAction(id), { threadId });
   }
 
   async function rediscoverAndDelete(id) {
@@ -7759,6 +7913,8 @@
   }
 
   const threadPages = new Map();
+  const pendingRenames = new Map();
+  let activeActionCursors = null;
   let unreadByThreadId = new Map();
   let unreadVersion = 0;
   let titleIndexCache = null;
@@ -7862,20 +8018,74 @@
       },
     );
     if (!request.unreadOnly) {
+      const now = Date.now();
       threadPages.set(request.before, {
         before: request.before,
         nextCursor: body.next_cursor ?? null,
         hasMore: body.has_more === true,
-        threads: received.map((thread) => ({
-          id: thread.id,
-          label: typeof thread.label === 'string' ? thread.label : '',
-          pinned: (body.threads_pinned ?? []).some((pinned) => pinned?.id === thread.id),
-          createdAt: typeof thread.created_at === 'string' ? thread.created_at : '',
-        })),
+        threads: received.map((thread) => {
+          let label = typeof thread.label === 'string' ? thread.label : '';
+          const pending = pendingRenames.get(thread.id);
+          if (pending) {
+            if (now < pending.until) {
+              if (matchKey(label) === matchKey(pending.label)) {
+                pendingRenames.delete(thread.id);
+              } else {
+                label = pending.label;
+              }
+            } else {
+              pendingRenames.delete(thread.id);
+            }
+          }
+          return {
+            id: thread.id,
+            label,
+            pinned: (body.threads_pinned ?? []).some((pinned) => pinned?.id === thread.id),
+            createdAt: typeof thread.created_at === 'string' ? thread.created_at : '',
+          };
+        }),
       });
       return { recorded: true, updatedPages: true };
     }
     return { recorded: true, updatedPages: false };
+  }
+
+  function applyOptimisticThreadRename({ threadId = null, previousTitle = null, nextTitle }) {
+    const label = normalizeSpace(nextTitle);
+    if (!label) return [];
+    if (threadId) {
+      pendingRenames.set(threadId, { label, until: Date.now() + 5000 });
+    }
+    const { updated, cursors } = updateCachedThreadLabel(threadPages, {
+      threadId,
+      previousTitle,
+      nextTitle: label,
+    });
+    if (updated) {
+      titleIndexCache = null;
+      threadsVersion += 1;
+    } else if (knownChats.length) {
+      let targetIndex = -1;
+      if (threadId) {
+        targetIndex = knownChats.findIndex((chat) => chat.threadId === threadId);
+      } else if (previousTitle) {
+        const prevKey = matchKey(previousTitle);
+        const matches = [];
+        for (let i = 0; i < knownChats.length; i += 1) {
+          if (matchKey(knownChats[i].title) === prevKey) matches.push(i);
+        }
+        if (matches.length === 1) targetIndex = matches[0];
+      }
+      if (targetIndex >= 0) {
+        const target = knownChats[targetIndex];
+        const nextId = `text:${label}`;
+        const nextList = knownChats.slice();
+        nextList[targetIndex] = { ...target, id: nextId, title: label };
+        setKnownChats(nextList);
+        if (activeCatalogueId === target.id) activeCatalogueId = nextId;
+      }
+    }
+    return cursors;
   }
 
   function recordThreadsPages(entries) {
@@ -8049,7 +8259,7 @@
   let chainAttempts = 0;
 
   // At most three tries in a row, so a list that never completes cannot cause endless polling.
-  function requestThreadChain({ force = false, incremental = true, trailing = false } = {}) {
+  function requestThreadChain({ force = false, incremental = true, trailing = false, targetCursors = null } = {}) {
     if (lifetime.signal.aborted || !apiSession) return Promise.resolve();
     if (activeThreadSync && !trailing) return activeThreadSync;
     if (!force && (chainAttempts >= 3 || Date.now() - lastThreadListRefresh <= 5000)) {
@@ -8057,6 +8267,7 @@
     }
     if (!force) chainAttempts += 1;
     return fetchThreadChain({
+      targetCursors,
       incremental,
       trailing,
       resetAttempts: force,
@@ -8167,7 +8378,13 @@
     setKnownChats(next);
     reconciledKey = `${chatListVersion}:${threadsVersion}`;
     pruneSelection();
-    if (activeCatalogueId && !next.some((chat) => chat.id === activeCatalogueId)) activeCatalogueId = null;
+    if (activeCatalogueId && !next.some((chat) => chat.id === activeCatalogueId)) {
+      const previousActive = knownChats.find((chat) => chat.id === activeCatalogueId);
+      const renamedActive = previousActive?.threadId
+        ? next.find((chat) => chat.threadId === previousActive.threadId)
+        : null;
+      activeCatalogueId = renamedActive ? renamedActive.id : null;
+    }
     renderManagerPanel();
   }
 
@@ -8323,6 +8540,27 @@
         promise
           .then((response) => (response.ok ? response.clone().json() : null))
           .then((body) => recordThreadsPage(request, body))
+          .catch(() => {});
+      }
+      const labelReq = threadLabelRequest(args[0], args[1]);
+      if (labelReq) {
+        promise
+          .then(async (response) => {
+            if (!response.ok || lifetime.signal.aborted) return;
+            const responseBody = await response.clone().json().catch(() => null);
+            const nextLabel = labelReq.label || extractThreadLabelFromPayload(responseBody);
+            const cursors = nextLabel
+              ? applyOptimisticThreadRename({ threadId: labelReq.threadId, nextTitle: nextLabel })
+              : pageCursorsForThreadIds(threadPages, [labelReq.threadId]);
+            if (nextLabel) {
+              reconcileCatalogue();
+              if (panelShell) renderManagerPanel();
+            }
+            const targetCursors = cursors.length
+              ? cursors
+              : pageCursorsForThreadIds(threadPages, [labelReq.threadId]);
+            refreshAfterAction({ targetCursors: targetCursors.length ? targetCursors : null });
+          })
           .catch(() => {});
       }
       return promise;

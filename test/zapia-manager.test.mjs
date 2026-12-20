@@ -7235,3 +7235,145 @@ test('rename helpers scope native menus/dialogs outside managed controls and acc
   assert.match(source, /function visibleSaveAction\(\)[\s\S]*?salvar\|save\|confirmar\|confirm\|ok/);
   assert.match(source, /function visibleSaveAction\(\)[\s\S]*?aria-disabled'\)\s*!==\s*'true'/);
 });
+
+test('threadLabelRequest, extractThreadLabelFromPayload, pageCursorsForThreadIds, and updateCachedThreadLabel handle off-page renames', () => {
+  // extractThreadLabelFromPayload handles JSON strings, nested objects, whitespace, and invalid input
+  assert.equal(
+    manager.extractThreadLabelFromPayload(JSON.stringify({ label: '  ✔  Renamed chat  ' })),
+    '✔ Renamed chat',
+  );
+  assert.equal(
+    manager.extractThreadLabelFromPayload({ thread: { label: 'Nested title' } }),
+    'Nested title',
+  );
+  assert.equal(manager.extractThreadLabelFromPayload('not-json'), null);
+  assert.equal(manager.extractThreadLabelFromPayload({ label: '   ' }), null);
+
+  // threadLabelRequest decodes URL-encoded thread IDs and ignores non-label endpoints
+  assert.deepEqual(
+    manager.threadLabelRequest(
+      'https://app.zapia.com/api/v1/threads/ape%4019769971-4444-532b-871c-7d80c6e25ba4/label?auth_token=x',
+      { method: 'PATCH', body: JSON.stringify({ label: '✔ Localizar documento' }) },
+    ),
+    {
+      threadId: 'ape@19769971-4444-532b-871c-7d80c6e25ba4',
+      label: '✔ Localizar documento',
+    },
+  );
+  assert.equal(manager.threadLabelRequest('https://app.zapia.com/api/v1/threads?limit=50'), null);
+  assert.equal(
+    manager.threadLabelRequest('https://app.zapia.com/api/v1/threads/ape@abc/messages'),
+    null,
+  );
+
+  // pageCursorsForThreadIds returns deduplicated cursors in map order
+  const makePages = () => new Map([
+    [null, { before: null, nextCursor: 'cur_1', hasMore: true, threads: [{ id: 'ape@1', label: 'One' }, { id: 'ape@dup', label: 'Same' }] }],
+    ['cur_1', { before: 'cur_1', nextCursor: 'cur_2', hasMore: true, threads: [{ id: 'ape@2', label: 'Two' }, { id: 'ape@dup2', label: 'Same' }] }],
+    ['cur_2', { before: 'cur_2', nextCursor: null, hasMore: false, threads: [{ id: 'ape@3', label: 'Three' }] }],
+  ]);
+
+  const pages = makePages();
+  assert.deepEqual(manager.pageCursorsForThreadIds(pages, ['ape@3', 'ape@1', 'ape@3']), [null, 'cur_2']);
+  assert.deepEqual(manager.pageCursorsForThreadIds(pages, ['missing']), []);
+
+  // updateCachedThreadLabel updates immutably by threadId
+  const prevPage2Threads = pages.get('cur_2').threads;
+  const byId = manager.updateCachedThreadLabel(pages, {
+    threadId: 'ape@3',
+    nextTitle: '✔ Three',
+  });
+  assert.deepEqual(byId, { updated: true, cursors: ['cur_2'] });
+  assert.equal(pages.get('cur_2').threads[0].label, '✔ Three');
+  assert.notEqual(pages.get('cur_2').threads, prevPage2Threads);
+  assert.equal(prevPage2Threads[0].label, 'Three');
+
+  // updateCachedThreadLabel falls back to unique previousTitle match and rejects ambiguous titles
+  const byUniqueTitle = manager.updateCachedThreadLabel(pages, {
+    previousTitle: 'Two',
+    nextTitle: '🟡 Two',
+  });
+  assert.deepEqual(byUniqueTitle, { updated: true, cursors: ['cur_1'] });
+  assert.equal(pages.get('cur_1').threads[0].label, '🟡 Two');
+
+  const ambiguous = manager.updateCachedThreadLabel(pages, {
+    previousTitle: 'Same',
+    nextTitle: '✔ Same',
+  });
+  assert.deepEqual(ambiguous, { updated: false, cursors: [] });
+});
+
+test('off-page rename refreshes target cursor only, native /label updates immediately, and scanAllChats refreshes server pages with nav present', async () => {
+  const sim = createThreadSyncSimHarness({ pageCount: 7, rttMs: 100 });
+  try {
+    await sim.seedCompleteChain();
+
+    // 1. Targeted refreshAfterAction fetches ONLY page 4 (cur_3) and updates the catalogue title.
+    const page4Cursor = 'cur_3';
+    const page4Thread = sim.getServerPages().get(page4Cursor).threads[0];
+    page4Thread.label = '✔ Chat 150';
+    sim.resetStats();
+
+    sim.api.refreshAfterAction({ targetCursors: [page4Cursor] });
+    await sim.advance(5_000);
+
+    assert.equal(sim.stats.overlaps, 0);
+    assert.deepEqual(
+      sim.stats.requests.map((r) => r.before),
+      [page4Cursor],
+      'targeted off-page rename refresh should fetch only the affected page cursor',
+    );
+    assert.equal(sim.api.threadPages.get(page4Cursor).threads[0].label, '✔ Chat 150');
+    sim.api.reconcileCatalogue();
+    assert.ok(sim.api.getKnownChats().some((chat) => chat.title === '✔ Chat 150'));
+
+    // 2. Observing native PATCH /api/v1/threads/<id>/label updates cache immediately and refreshes page 4.
+    const encodedId = encodeURIComponent(page4Thread.id);
+    page4Thread.label = '🟡 Renamed On Page 4';
+    sim.resetStats();
+
+    const labelPromise = sim.sandbox.fetch(
+      `https://app.zapia.com/api/v1/threads/${encodedId}/label?contact_number=1&device_id=2&user_email=a%40b.com&auth_token=tok`,
+      {
+        method: 'PATCH',
+        body: JSON.stringify({ label: '🟡 Renamed On Page 4' }),
+      },
+    );
+    await sim.advance(150);
+    await labelPromise;
+    assert.equal(sim.api.threadPages.get(page4Cursor).threads[0].label, '🟡 Renamed On Page 4');
+    assert.ok(sim.api.getKnownChats().some((chat) => chat.title === '🟡 Renamed On Page 4'));
+    await sim.advance(4_000);
+    assert.ok(
+      sim.stats.requests.length >= 1 && sim.stats.requests.every((r) => r.before === page4Cursor),
+      `expected native /label observer to refresh only ${page4Cursor}, got ${JSON.stringify(sim.stats.requests)}`,
+    );
+
+    // 3. scanAllChats() refreshes all 7 server pages when apiSession exists even if native nav is present.
+    const originalQuerySelector = sim.sandbox.document.querySelector;
+    sim.sandbox.document.querySelector = (selector) => {
+      if (selector === 'flt-semantics[aria-label="Menu de navegação"]') {
+        return {
+          getBoundingClientRect: () => ({ left: 0, top: 0, right: 280, bottom: 900, width: 280, height: 900 }),
+          querySelectorAll: () => [],
+          querySelector: () => null,
+          children: [],
+        };
+      }
+      return originalQuerySelector.call(sim.sandbox.document, selector);
+    };
+    sim.getServerPages().get('cur_5').threads[0].label = 'Updated Page 6';
+    sim.resetStats();
+
+    const scanPromise = sim.api.scanAllChats();
+    await sim.advance(2_000);
+    await scanPromise;
+    sim.sandbox.document.querySelector = originalQuerySelector;
+
+    assert.equal(sim.stats.requests.length, 7, 'scanAllChats must walk all 7 server pages when apiSession is present');
+    assert.equal(sim.api.threadPages.get('cur_5').threads[0].label, 'Updated Page 6');
+    assert.ok(sim.api.getKnownChats().some((chat) => chat.title === 'Updated Page 6'));
+  } finally {
+    sim.dispose();
+  }
+});
