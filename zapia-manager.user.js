@@ -35,14 +35,6 @@
   const PREFERENCES_STORAGE_KEY = 'zapia_manager_preferences_v1';
   let preferences = structuredClone(DEFAULT_PREFERENCES);
 
-  const CHAT_ROW_SELECTORS = [
-    'a[href*="/chat/"]',
-    '[data-testid*="chat-item" i]',
-    '[data-testid*="conversation-item" i]',
-    '[role="listitem"][data-chat-id]',
-    'flt-semantics[role="button"]',
-  ];
-
   const NAVIGATION_ACTION_LABELS = new Set([
     'Novo Chat',
     'Novo chat',
@@ -3200,42 +3192,6 @@
     };
   }
 
-  function isFlutterChatRow(row, viewport, clip = true) {
-    if (
-      !viewport?.nav
-      || !row.matches('flt-semantics[role="button"]')
-    ) {
-      return false;
-    }
-
-    if (!viewport.nav.contains(row)) return false;
-
-    const label = normalizeSpace(
-      row.textContent
-      || row.getAttribute('aria-label')
-      || '',
-    );
-
-    if (
-      isNavigationActionLabel(label)
-      || isHoverActionLabel(label)
-    ) {
-      return false;
-    }
-
-    const rowRect = row.getBoundingClientRect();
-
-    if (rowRect.height < 20 || rowRect.height > 100) {
-      return false;
-    }
-
-    return !clip
-      || (
-        rowRect.top >= viewport.top
-        && rowRect.bottom <= viewport.bottom
-      );
-  }
-
   function hasChatHoverAction(viewport) {
     if (!viewport?.nav) return false;
 
@@ -4189,10 +4145,6 @@
     }
     chatIdButton.style.right = `${Math.max(8, window.innerWidth - Math.min(right, window.innerWidth - 8))}px`;
     chatIdButton.style.bottom = `${Math.max(8, window.innerHeight - composerTop + 10)}px`;
-  }
-
-  function syncChatIdButton() {
-    applyChatIdButtonPlan(readChatIdButtonPlan());
   }
 
   async function deleteChat(row, expectedOverride = '') {
@@ -6815,11 +6767,6 @@
       threadsVersion += 1;
     }
     scheduleStaleCheck();
-  }
-
-  function unreadSignature() {
-    return [...unreadByThreadId].filter(([, count]) => count > 0)
-      .map(([id, count]) => `${id}:${count}`).join(',');
   }
 
   function pendingSignature() {
