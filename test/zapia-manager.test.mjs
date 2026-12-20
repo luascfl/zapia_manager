@@ -1097,6 +1097,437 @@ test('deletion is offered only when the server answers 404 for the chat', () => 
   assert.equal(manager.shouldOfferChatDeletion(undefined), false);
 });
 
+function createMockIdbDatabase(initialEntries = new Map(), { storeName = 'box', hasStore = true } = {}) {
+  const data = new Map(initialEntries);
+  const transactions = [];
+  let closed = false;
+  let closeCount = 0;
+
+  const db = {
+    objectStoreNames: {
+      contains: (name) => hasStore && name === storeName,
+    },
+    onversionchange: null,
+    onclose: null,
+    onerror: null,
+    close() {
+      if (!closed) {
+        closed = true;
+        closeCount += 1;
+      }
+    },
+    transaction(name, mode) {
+      if (closed) {
+        const err = new Error('Database connection is closing.');
+        err.name = 'InvalidStateError';
+        throw err;
+      }
+      const txLog = { storeName: name, mode, gets: [], deletes: [], maxConcurrentGets: 0 };
+      transactions.push(txLog);
+      let pendingGets = 0;
+      const tx = {
+        oncomplete: null,
+        onerror: null,
+        onabort: null,
+        error: null,
+        objectStore(requestedStore) {
+          assert.equal(requestedStore, storeName);
+          return {
+            getAllKeys() {
+              const req = { result: null, error: null, onsuccess: null, onerror: null };
+              queueMicrotask(() => {
+                req.result = [...data.keys()];
+                req.onsuccess?.();
+              });
+              return req;
+            },
+            getAll() {
+              const req = { result: null, error: null, onsuccess: null, onerror: null };
+              queueMicrotask(() => {
+                req.result = [...data.values()];
+                req.onsuccess?.();
+              });
+              return req;
+            },
+            get(key) {
+              txLog.gets.push(key);
+              pendingGets += 1;
+              if (pendingGets > txLog.maxConcurrentGets) txLog.maxConcurrentGets = pendingGets;
+              const req = { result: undefined, error: null, onsuccess: null, onerror: null };
+              queueMicrotask(() => {
+                pendingGets -= 1;
+                req.result = data.get(key);
+                req.onsuccess?.();
+              });
+              return req;
+            },
+            delete(key) {
+              txLog.deletes.push(key);
+              data.delete(key);
+            },
+          };
+        },
+      };
+      if (mode === 'readwrite') {
+        queueMicrotask(() => {
+          tx.oncomplete?.();
+        });
+      }
+      return tx;
+    },
+    _data: data,
+    _transactions: transactions,
+    _isClosed: () => closed,
+    _closeCount: () => closeCount,
+  };
+  return db;
+}
+
+test('parseReplyStatus skips JSON.parse for non-pending string records while preserving exact parsing', () => {
+  const originalParse = JSON.parse;
+  let parseCalls = 0;
+  JSON.parse = (...args) => {
+    parseCalls += 1;
+    return originalParse(...args);
+  };
+  try {
+    assert.equal(manager.parseReplyStatus('{"status":"done","statusText":"Concluído"}'), false);
+    assert.equal(manager.parseReplyStatus(JSON.stringify(JSON.stringify({ status: 'done' }))), false);
+    assert.equal(manager.parseReplyStatus('not json at all'), false);
+    assert.equal(manager.parseReplyStatus(''), false);
+    assert.equal(manager.parseReplyStatus(null), false);
+    assert.equal(parseCalls, 0);
+
+    // Records containing "pending" still parse accurately (single, double, false-positive text, malformed)
+    assert.equal(manager.parseReplyStatus(JSON.stringify({ status: 'pending' })), true);
+    assert.equal(manager.parseReplyStatus(JSON.stringify(JSON.stringify({ status: 'pending' }))), true);
+    assert.equal(manager.parseReplyStatus(JSON.stringify({ status: 'done', statusText: 'pending review' })), false);
+    assert.equal(manager.parseReplyStatus('malformed pending {'), false);
+    assert.equal(manager.parseReplyStatus({ status: 'pending' }), true);
+    assert.equal(manager.parseReplyStatus({ status: 'done' }), false);
+    assert.ok(parseCalls > 0);
+  } finally {
+    JSON.parse = originalParse;
+  }
+});
+
+test('createVisibilityPoller pauses while hidden, runs once immediately on visibilitychange, and cleans up on abort', async () => {
+  const listeners = new Map();
+  const doc = {
+    hidden: true,
+    addEventListener(type, fn) {
+      listeners.set(type, fn);
+    },
+    removeEventListener(type, fn) {
+      if (listeners.get(type) === fn) listeners.delete(type);
+    },
+    emit(type) {
+      listeners.get(type)?.();
+    },
+  };
+
+  let nextTimerId = 1;
+  const activeTimers = new Map();
+  const setIntervalFn = (fn, ms) => {
+    const id = nextTimerId++;
+    activeTimers.set(id, { fn, ms });
+    return id;
+  };
+  const clearIntervalFn = (id) => {
+    activeTimers.delete(id);
+  };
+
+  let polls = 0;
+  const controller = new AbortController();
+  const poller = manager.createVisibilityPoller(async () => {
+    polls += 1;
+  }, 2000, {
+    doc,
+    signal: controller.signal,
+    setIntervalFn,
+    clearIntervalFn,
+  });
+
+  // Starts while hidden: zero polls and no active interval
+  poller.start();
+  await Promise.resolve();
+  assert.equal(polls, 0);
+  assert.equal(activeTimers.size, 0);
+  assert.equal(poller.isRunning(), false);
+  assert.equal(await poller.run(), false);
+  assert.equal(polls, 0);
+
+  // Tab becomes visible: one immediate refresh and interval started
+  doc.hidden = false;
+  doc.emit('visibilitychange');
+  await Promise.resolve();
+  assert.equal(polls, 1);
+  assert.equal(activeTimers.size, 1);
+  assert.equal(poller.isRunning(), true);
+
+  // Interval tick fires while visible
+  const [{ fn: tick }] = activeTimers.values();
+  tick();
+  await Promise.resolve();
+  assert.equal(polls, 2);
+
+  // Tab becomes hidden again: interval cleared, zero polls while hidden
+  doc.hidden = true;
+  doc.emit('visibilitychange');
+  assert.equal(activeTimers.size, 0);
+  assert.equal(poller.isRunning(), false);
+  assert.equal(await poller.run(), false);
+  assert.equal(polls, 2);
+
+  // Abort cleans up visibilitychange listener and prevents further runs
+  controller.abort();
+  assert.equal(listeners.size, 0);
+  doc.hidden = false;
+  assert.equal(await poller.run(), false);
+  assert.equal(polls, 2);
+});
+
+test('createVisibilityPoller prevents overlapping in-flight polls', async () => {
+  const doc = { hidden: false, addEventListener() {}, removeEventListener() {} };
+  const activeTimers = new Map();
+  let nextTimerId = 1;
+
+  let concurrent = 0;
+  let maxConcurrent = 0;
+  let totalRuns = 0;
+  let releaseFirst;
+  const firstDone = new Promise((resolve) => {
+    releaseFirst = resolve;
+  });
+
+  const poller = manager.createVisibilityPoller(async () => {
+    totalRuns += 1;
+    concurrent += 1;
+    maxConcurrent = Math.max(maxConcurrent, concurrent);
+    try {
+      if (totalRuns === 1) await firstDone;
+    } finally {
+      concurrent -= 1;
+    }
+  }, 2000, {
+    doc,
+    setIntervalFn: (fn) => {
+      const id = nextTimerId++;
+      activeTimers.set(id, fn);
+      return id;
+    },
+    clearIntervalFn: (id) => activeTimers.delete(id),
+  });
+
+  poller.start();
+  assert.equal(poller.isInFlight(), true);
+
+  // Fire overlapping interval ticks and direct runs while first poll is still in flight
+  const [tick] = activeTimers.values();
+  tick();
+  tick();
+  assert.equal(await poller.run(), false);
+  assert.equal(totalRuns, 1);
+  assert.equal(maxConcurrent, 1);
+
+  // Finish the first poll; subsequent tick runs normally
+  releaseFirst();
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  assert.equal(poller.isInFlight(), false);
+  assert.equal(await poller.run(), true);
+  assert.equal(totalRuns, 2);
+  assert.equal(maxConcurrent, 1);
+  poller.stop();
+});
+
+test('createThreadCachePool reuses handles, preserves never-create invariant, and closes on versionchange and abort', async () => {
+  const openCounts = new Map();
+  const createdDbs = new Map();
+  let upgradeAborted = false;
+
+  const mockIdb = {
+    open(name) {
+      openCounts.set(name, (openCounts.get(name) ?? 0) + 1);
+      const req = {
+        result: null,
+        error: null,
+        transaction: {
+          abort() {
+            upgradeAborted = true;
+            req.error = new Error('AbortError: database does not exist');
+            queueMicrotask(() => req.onerror?.());
+          },
+        },
+        onupgradeneeded: null,
+        onsuccess: null,
+        onerror: null,
+      };
+      queueMicrotask(() => {
+        if (name === 'missingdb') {
+          req.onupgradeneeded?.();
+          return;
+        }
+        const db = createMockIdbDatabase(new Map([['t1', JSON.stringify({ status: 'pending' })]]));
+        createdDbs.set(name, db);
+        req.result = db;
+        req.onsuccess?.();
+      });
+      return req;
+    },
+  };
+
+  const controller = new AbortController();
+  const pool = manager.createThreadCachePool({ idb: mockIdb, storeName: 'box', signal: controller.signal });
+
+  // Never creates a missing database
+  await assert.rejects(() => pool.open('missingdb'), /does not exist/);
+  assert.equal(upgradeAborted, true);
+  assert.equal(pool.size(), 0);
+
+  // Concurrent opens for the same DB deduplicate to 1 indexedDB.open call
+  const [db1, db2] = await Promise.all([pool.open('threadreplystatusbox'), pool.open('threadreplystatusbox')]);
+  assert.equal(db1, db2);
+  assert.equal(openCounts.get('threadreplystatusbox'), 1);
+
+  // Subsequent reads reuse the pooled handle
+  const pending1 = await manager.readPendingThreadIdsFromDb(await pool.open('threadreplystatusbox'));
+  const pending2 = await manager.readPendingThreadIdsFromDb(await pool.open('threadreplystatusbox'));
+  assert.deepEqual([...pending1], ['t1']);
+  assert.deepEqual([...pending2], ['t1']);
+  assert.equal(openCounts.get('threadreplystatusbox'), 1);
+  assert.equal(db1._isClosed(), false);
+
+  // Separate DB gets its own pooled handle
+  const cacheDb = await pool.open('basechatsbox');
+  assert.notEqual(cacheDb, db1);
+  assert.equal(pool.size(), 2);
+
+  // onversionchange closes and evicts immediately; next open creates a fresh handle
+  db1.onversionchange();
+  assert.equal(db1._isClosed(), true);
+  assert.equal(pool.has('threadreplystatusbox'), false);
+  const db3 = await pool.open('threadreplystatusbox');
+  assert.notEqual(db3, db1);
+  assert.equal(openCounts.get('threadreplystatusbox'), 2);
+
+  // Abort closes all pooled handles and rejects subsequent opens
+  controller.abort();
+  assert.equal(db3._isClosed(), true);
+  assert.equal(cacheDb._isClosed(), true);
+  assert.equal(pool.size(), 0);
+  await assert.rejects(() => pool.open('basechatsbox'), /AbortError|replaced/);
+});
+
+test('readStaleThreadTitles batches store.get calls into 1 readonly transaction and matches longest title', async () => {
+  const encoder = new TextEncoder();
+  const entries = new Map([
+    ['id-1', encoder.encode('\u0001..Teste de conversa..\u0000')],
+    ['id-2', encoder.encode('x Preparar apresentação de prospecção asd')],
+    ['id-3', encoder.encode('no known title here')],
+    ['id-4', encoder.encode('Alpha Beta').buffer],
+  ]);
+  const db = createMockIdbDatabase(entries);
+  const candidates = [
+    'asd',
+    'Teste de conversa',
+    'Teste de conversa',
+    'Preparar apresentação de prospecção',
+    'Alpha',
+    'Alpha Beta',
+    'x',
+    '',
+  ];
+
+  const prepared = manager.prepareCandidateTitles(candidates);
+  assert.deepEqual(prepared, [
+    'Preparar apresentação de prospecção',
+    'Teste de conversa',
+    'Alpha Beta',
+    'Alpha',
+    'asd',
+  ]);
+
+  const found = await manager.readStaleThreadTitles(db, ['id-1', 'id-2', 'id-3', 'id-4', 'missing'], candidates);
+  assert.deepEqual(found, [
+    { id: 'id-1', title: 'Teste de conversa' },
+    { id: 'id-2', title: 'Preparar apresentação de prospecção' },
+    { id: 'id-3', title: null },
+    { id: 'id-4', title: 'Alpha Beta' },
+    { id: 'missing', title: null },
+  ]);
+
+  // All 5 gets happened concurrently inside a single readonly transaction
+  assert.equal(db._transactions.length, 1);
+  assert.equal(db._transactions[0].mode, 'readonly');
+  assert.equal(db._transactions[0].gets.length, 5);
+  assert.equal(db._transactions[0].maxConcurrentGets, 5);
+
+  // Empty id list opens zero transactions
+  assert.deepEqual(await manager.readStaleThreadTitles(db, [], candidates), []);
+  assert.equal(db._transactions.length, 1);
+});
+
+test('removeStaleThreadsFromCacheWithDb uses at most 2 transactions and preserves backup-before-delete', async () => {
+  const encoder = new TextEncoder();
+  const ids = Array.from({ length: 100 }, (_, i) => `stale-${i}`);
+  const entries = new Map(ids.map((id) => [id, encoder.encode(`payload-${id}`)]));
+  const db = createMockIdbDatabase(entries);
+
+  const saved = new Map();
+  const storage = {
+    setItem(key, value) {
+      saved.set(key, value);
+    },
+  };
+
+  await manager.removeStaleThreadsFromCacheWithDb(db, ids, { storage });
+
+  assert.equal(db._transactions.length, 2);
+  assert.equal(db._transactions[0].mode, 'readonly');
+  assert.equal(db._transactions[0].gets.length, 100);
+  assert.equal(db._transactions[0].maxConcurrentGets, 100);
+  assert.equal(db._transactions[1].mode, 'readwrite');
+  assert.equal(db._transactions[1].deletes.length, 100);
+  assert.equal(db._data.size, 0);
+
+  const backup = JSON.parse(saved.get('zapia_manager_stale_thread_backup_v1'));
+  assert.equal(backup.entries.length, 100);
+  assert.equal(backup.entries[0].id, 'stale-0');
+
+  // If localStorage.setItem throws, nothing is deleted and no readwrite transaction is opened
+  const dbStorageFail = createMockIdbDatabase(new Map([['a', encoder.encode('alpha')], ['b', encoder.encode('beta')]]));
+  await assert.rejects(
+    () => manager.removeStaleThreadsFromCacheWithDb(dbStorageFail, ['a', 'b'], {
+      storage: {
+        setItem() {
+          throw new Error('QuotaExceededError');
+        },
+      },
+    }),
+    /QuotaExceededError/,
+  );
+  assert.equal(dbStorageFail._transactions.length, 1);
+  assert.equal(dbStorageFail._transactions[0].mode, 'readonly');
+  assert.equal(dbStorageFail._data.size, 2);
+
+  // If any record has an unexpected non-binary format, nothing is backed up or deleted
+  const dbBadFormat = createMockIdbDatabase(new Map([['a', encoder.encode('alpha')], ['bad', 'not-binary']]));
+  let backupCalled = false;
+  await assert.rejects(
+    () => manager.removeStaleThreadsFromCacheWithDb(dbBadFormat, ['a', 'bad'], {
+      storage: {
+        setItem() {
+          backupCalled = true;
+        },
+      },
+    }),
+    /Unexpected Zapia cache entry format for bad/,
+  );
+  assert.equal(backupCalled, false);
+  assert.equal(dbBadFormat._transactions.length, 1);
+  assert.equal(dbBadFormat._data.size, 2);
+});
+
 const USERSCRIPT_SOURCE = fs.readFileSync(
   new URL('../zapia-manager.user.js', import.meta.url),
   'utf8',
