@@ -24,6 +24,7 @@
     view: { prioritizeAgents: false, prioritizeIds: false, hideCompleted: false, onlyUnprefixed: false, pauseAnimations: false },
     panel: { minimized: false },
     copy: { includeActivity: false },
+    notifications: { autoHideInfo: false },
     hiddenChats: [],
     shortcuts: {
       'prefix-check': { altKey: true, shiftKey: false, ctrlKey: false, metaKey: false, code: 'KeyC' },
@@ -666,12 +667,13 @@
         .map((key) => [key, stored.view?.[key] === true]));
       const panel = { minimized: stored.panel?.minimized === true };
       const copy = { includeActivity: stored.copy?.includeActivity === true };
+      const notifications = { autoHideInfo: stored.notifications?.autoHideInfo === true };
       const hiddenChats = Array.isArray(stored.hiddenChats)
         ? stored.hiddenChats
             .map((item) => (typeof item === 'string' ? { id: item, title: item } : item))
             .filter((item) => item?.id && typeof item.id === 'string')
         : [];
-      return { prefixes, shortcuts, view, panel, copy, hiddenChats };
+      return { prefixes, shortcuts, view, panel, copy, notifications, hiddenChats };
     } catch {
       return structuredClone(DEFAULT_PREFERENCES);
     }
@@ -1636,6 +1638,7 @@
   }
 
   const NOTIFICATION_HISTORY_LIMIT = 50;
+  const MAX_VISIBLE_TOASTS = 3;
   const INFO_TOAST_DURATION_MS = 4500;
   const COPY_FEEDBACK_DURATION_MS = 1800;
 
@@ -1757,6 +1760,9 @@
     if (type === 'bell') {
       addPath('M15 8a5 5 0 0 0-10 0c0 4.5-2 6-2 6h14s-2-1.5-2-6');
       addPath('M8.5 17a1.8 1.8 0 0 0 3 0');
+    } else if (type === 'close') {
+      addPath('M5 5l10 10');
+      addPath('M15 5 5 15');
     } else if (type === 'pin') {
       addPath('M12 3l5 5-2 2-1.5-1.5-3.5 3.5.5 2.5-1.5 1.5-3-3-3 3 3-3-3-3L4.5 8.5 7 9l3.5-3.5L9 4z');
     } else if (type === 'error') {
@@ -1780,6 +1786,8 @@
     doc,
     win = null,
     createButton,
+    initialAutoHideInfo = false,
+    onAutoHideInfoChange = () => {},
     onStateChange = () => {},
     protectSurface = () => {},
     setTimeoutFn = (fn, ms) => setTimeout(fn, ms),
@@ -1788,14 +1796,17 @@
     isDisposed = () => false,
   }) {
     const DRAWER_ID = 'zapia-manager-notification-drawer';
+    const SEVERITY_PRIORITY = { error: 3, warning: 2, info: 1 };
     let mounted = false;
     let politeRegion = null;
     let assertiveRegion = null;
+    let toastContainer = null;
+    let toastControls = null;
     let toastStack = null;
     let drawerElement = null;
     let drawerOpen = false;
-    let drawerKeydownBound = false;
-    let autoHideInfo = false;
+    let drawerListenersAttached = false;
+    let autoHideInfo = Boolean(initialAutoHideInfo);
     let history = [];
     let historyVersion = 0;
     let nextId = 1;
@@ -1825,6 +1836,19 @@
       onStateChange();
     }
 
+    function getActiveToastRecords() {
+      const records = [];
+      for (const record of activeNotices.values()) {
+        if (record.variant !== 'copy-feedback') records.push(record);
+      }
+      records.sort((a, b) => {
+        const rankDiff = (SEVERITY_PRIORITY[b.meta.kind] ?? 0) - (SEVERITY_PRIORITY[a.meta.kind] ?? 0);
+        if (rankDiff !== 0) return rankDiff;
+        return b.id - a.id;
+      });
+      return records;
+    }
+
     function mount() {
       if (isDisposed() || !doc?.body) return;
       if (!politeRegion || !politeRegion.isConnected) {
@@ -1849,6 +1873,14 @@
         assertiveRegion.setAttribute('aria-atomic', 'true');
         doc.body.append(assertiveRegion);
       }
+      if (!toastContainer || !toastContainer.isConnected) {
+        toastContainer = createManagedSurface('div', {
+          className: 'zapia-manager-toast-container',
+          doc,
+        });
+        protectSurface(toastContainer);
+        doc.body.append(toastContainer);
+      }
       if (!toastStack || !toastStack.isConnected) {
         toastStack = createManagedSurface('div', {
           className: 'zapia-manager-toast-stack',
@@ -1856,10 +1888,59 @@
         });
         toastStack.setAttribute('role', 'region');
         toastStack.setAttribute('aria-label', 'Notifications');
-        protectSurface(toastStack);
-        doc.body.append(toastStack);
+        toastContainer.append(toastStack);
       }
       mounted = true;
+    }
+
+    function syncToastStack() {
+      if (!toastContainer || !toastStack) return;
+      const toastRecords = getActiveToastRecords();
+      const visibleRecords = toastRecords.slice(0, MAX_VISIBLE_TOASTS);
+      const visibleElements = visibleRecords.map((record) => record.element);
+      const overflowCount = Math.max(0, toastRecords.length - visibleRecords.length);
+
+      const currentChildren = toastStack.children;
+      const changed = currentChildren.length !== visibleElements.length
+        || visibleElements.some((el, idx) => currentChildren[idx] !== el);
+      if (changed) {
+        const previousActive = doc.activeElement;
+        toastStack.replaceChildren(...visibleElements);
+        if (
+          previousActive
+          && typeof toastStack.contains === 'function'
+          && toastStack.contains(previousActive)
+          && doc.activeElement !== previousActive
+        ) {
+          previousActive.focus?.();
+        }
+      }
+
+      const showControls = overflowCount > 0 || visibleRecords.length >= 2;
+      if (showControls) {
+        if (!toastControls) {
+          toastControls = doc.createElement('div');
+          toastControls.className = 'zapia-manager-toast-controls';
+          toastControls.dataset.zapiaManagerControl = 'true';
+        }
+        const overflowLabel = overflowCount > 0
+          ? `+${overflowCount} more in Notifications`
+          : 'Open history';
+        const overflowBtn = makeButton(overflowLabel, 'Open notification history', openDrawer);
+        overflowBtn.classList.add('zapia-manager-toast-overflow');
+        const dismissAllBtn = makeButton('Dismiss all', 'Dismiss all active notifications', dismissAll);
+        dismissAllBtn.classList.add('zapia-manager-toast-dismiss-all');
+        toastControls.replaceChildren(overflowBtn, dismissAllBtn);
+        if (toastContainer.children[0] !== toastControls || toastContainer.children[1] !== toastStack) {
+          toastContainer.replaceChildren(toastControls, toastStack);
+        }
+      } else {
+        if (toastControls?.isConnected) toastControls.remove();
+        toastControls = null;
+        if (toastContainer.children.length !== 1 || toastContainer.children[0] !== toastStack) {
+          toastContainer.replaceChildren(toastStack);
+        }
+      }
     }
 
     function announce(message, meta) {
@@ -1889,6 +1970,28 @@
       record.element.remove();
       activeNotices.delete(id);
       if (activeCopyNoticeId === id) activeCopyNoticeId = null;
+      syncToastStack();
+      if (drawerOpen) renderDrawer();
+      emitStateChange();
+    }
+
+    function clearAllActiveNotices() {
+      if (!activeNotices.size) return false;
+      for (const record of [...activeNotices.values()]) {
+        record.timer?.cancel();
+        record.timer = null;
+        record.element?.remove();
+      }
+      activeNotices.clear();
+      activeCopyNoticeId = null;
+      syncToastStack();
+      return true;
+    }
+
+    function dismissAll() {
+      if (!clearAllActiveNotices()) return;
+      if (drawerOpen) renderDrawer();
+      emitStateChange();
     }
 
     function startNoticeTimer(record) {
@@ -1953,7 +2056,6 @@
       dismiss.classList.add('zapia-manager-toast-dismiss');
 
       card.append(body, dismiss);
-      toastStack.append(card);
       return card;
     }
 
@@ -2026,6 +2128,9 @@
 
       activeNotices.set(id, record);
       attachNoticeInteractions(record);
+      if (entry.variant !== 'copy-feedback') {
+        syncToastStack();
+      }
       if (!meta.isAssertive && autoHideInfo) {
         startNoticeTimer(record);
       }
@@ -2039,6 +2144,7 @@
       const next = Boolean(enabled);
       if (autoHideInfo === next) return;
       autoHideInfo = next;
+      onAutoHideInfoChange(autoHideInfo);
       for (const record of activeNotices.values()) {
         if (record.meta.isAssertive) continue;
         if (autoHideInfo) {
@@ -2053,10 +2159,48 @@
     }
 
     function clearHistory() {
-      if (!history.length) return;
+      const hadHistory = history.length > 0;
+      const clearedActive = clearAllActiveNotices();
+      if (!hadHistory && !clearedActive) return;
       history = [];
       if (drawerOpen) renderDrawer();
       emitStateChange();
+    }
+
+    function handleDocumentPointerDown(event) {
+      if (!drawerOpen) return;
+      const target = event?.target;
+      if (target && drawerElement && typeof drawerElement.contains === 'function' && drawerElement.contains(target)) {
+        return;
+      }
+      if (target?.closest?.('.zapia-manager-notifications-trigger')) return;
+      if (target?.closest?.('.zapia-manager-toast-overflow')) return;
+      closeDrawer({ restoreFocus: false });
+    }
+
+    function handleDocumentKeyDown(event) {
+      if (!drawerOpen || event?.key !== 'Escape' || event.defaultPrevented) return;
+      if (doc.querySelector?.('dialog[open]')) return;
+      event.preventDefault?.();
+      event.stopPropagation?.();
+      closeDrawer({ restoreFocus: true });
+    }
+
+    function attachDrawerDocumentListeners() {
+      if (drawerListenersAttached) return;
+      if (typeof doc?.addEventListener !== 'function') return;
+      doc.addEventListener('pointerdown', handleDocumentPointerDown, true);
+      doc.addEventListener('keydown', handleDocumentKeyDown, true);
+      drawerListenersAttached = true;
+    }
+
+    function detachDrawerDocumentListeners() {
+      if (!drawerListenersAttached) return;
+      if (typeof doc?.removeEventListener === 'function') {
+        doc.removeEventListener('pointerdown', handleDocumentPointerDown, true);
+        doc.removeEventListener('keydown', handleDocumentKeyDown, true);
+      }
+      drawerListenersAttached = false;
     }
 
     function positionDrawer(drawer) {
@@ -2072,36 +2216,28 @@
       drawer.style.top = `${top}px`;
     }
 
-    function handleDrawerDocumentKeydown(event) {
-      if (!drawerOpen || event.key !== 'Escape' || event.defaultPrevented) return;
-      if (doc.querySelector?.('dialog[open]')) return;
-      event.preventDefault?.();
-      event.stopPropagation?.();
-      closeDrawer({ restoreFocus: true });
-    }
-
-    function attachDrawerDocumentKeydown() {
-      if (drawerKeydownBound || typeof doc?.addEventListener !== 'function') return;
-      doc.addEventListener('keydown', handleDrawerDocumentKeydown);
-      drawerKeydownBound = true;
-    }
-
-    function detachDrawerDocumentKeydown() {
-      if (!drawerKeydownBound) return;
-      doc?.removeEventListener?.('keydown', handleDrawerDocumentKeydown);
-      drawerKeydownBound = false;
-    }
-
     function closeDrawer({ restoreFocus = false } = {}) {
+      detachDrawerDocumentListeners();
       if (!drawerOpen) return;
       drawerOpen = false;
-      detachDrawerDocumentKeydown();
       drawerElement?.remove();
       drawerElement = null;
       emitStateChange();
       if (restoreFocus) {
         doc.querySelector('.zapia-manager-notifications-trigger')?.focus?.();
       }
+    }
+
+    function openDrawer({ focusOnOpen = true } = {}) {
+      if (isDisposed() || !doc?.body) return;
+      if (drawerOpen) {
+        renderDrawer();
+        return;
+      }
+      drawerOpen = true;
+      attachDrawerDocumentListeners();
+      renderDrawer({ focusOnOpen });
+      emitStateChange();
     }
 
     function renderDrawer({ focusOnOpen = false } = {}) {
@@ -2132,19 +2268,29 @@
       );
       const focusedControl = !focusWasInDrawer ? null
         : activeElement.classList?.contains('zapia-manager-drawer-clear') ? 'clear'
-          : activeElement.classList?.contains('zapia-manager-auto-hide-switch') ? 'switch'
-            : activeElement === drawerElement ? 'drawer'
-              : 'other';
+          : activeElement.classList?.contains('zapia-manager-drawer-close') ? 'close'
+            : activeElement.classList?.contains('zapia-manager-auto-hide-switch') ? 'switch'
+              : activeElement === drawerElement ? 'drawer'
+                : 'other';
       drawerElement.replaceChildren();
 
       const header = doc.createElement('div');
       header.className = 'zapia-manager-drawer-header';
       const title = doc.createElement('h2');
       title.textContent = 'Notifications';
+      const headerActions = doc.createElement('div');
+      headerActions.className = 'zapia-manager-drawer-header-actions';
       const clearButton = makeButton('Clear', 'Clear notification history', clearHistory);
       clearButton.classList.add('zapia-manager-drawer-clear');
-      clearButton.disabled = history.length === 0;
-      header.append(title, clearButton);
+      clearButton.disabled = history.length === 0 && activeNotices.size === 0;
+      const closeButton = makeButton('Close', 'Close notifications', () => closeDrawer({ restoreFocus: true }));
+      closeButton.classList.add('zapia-manager-drawer-close');
+      const closeIcon = createNotificationIcon(doc, 'close');
+      const closeLabel = doc.createElement('span');
+      closeLabel.textContent = 'Close';
+      closeButton.replaceChildren(closeIcon, closeLabel);
+      headerActions.append(clearButton, closeButton);
+      header.append(title, headerActions);
 
       const controls = doc.createElement('div');
       controls.className = 'zapia-manager-drawer-controls';
@@ -2209,6 +2355,8 @@
       } else if (focusWasInDrawer) {
         if (focusedControl === 'clear') {
           (!clearButton.disabled ? clearButton : !toggleSwitch.disabled ? toggleSwitch : drawerElement).focus?.();
+        } else if (focusedControl === 'close') {
+          (!closeButton.disabled ? closeButton : drawerElement).focus?.();
         } else if (focusedControl === 'switch') {
           (!toggleSwitch.disabled ? toggleSwitch : drawerElement).focus?.();
         } else if (focusedControl === 'drawer') {
@@ -2223,15 +2371,12 @@
       if (drawerOpen) {
         closeDrawer({ restoreFocus: true });
       } else {
-        if (isDisposed() || !doc?.body) return;
-        drawerOpen = true;
-        attachDrawerDocumentKeydown();
-        renderDrawer({ focusOnOpen: true });
-        emitStateChange();
+        openDrawer({ focusOnOpen: true });
       }
     }
 
     function dispose() {
+      detachDrawerDocumentListeners();
       for (const id of announcementTimers) clearTimeoutFn(id);
       announcementTimers.clear();
       for (const record of [...activeNotices.values()]) {
@@ -2240,10 +2385,13 @@
       }
       activeNotices.clear();
       activeCopyNoticeId = null;
-      detachDrawerDocumentKeydown();
       drawerOpen = false;
       drawerElement?.remove();
       drawerElement = null;
+      toastControls?.remove();
+      toastControls = null;
+      toastContainer?.remove();
+      toastContainer = null;
       toastStack?.remove();
       toastStack = null;
       politeRegion?.remove();
@@ -2258,21 +2406,29 @@
       mount,
       notify,
       dismissNotice,
+      dismissAll,
       setAutoHideInfo,
       clearHistory,
+      openDrawer,
       toggleDrawer,
       closeDrawer,
       dispose,
-      getState: () => ({
-        mounted,
-        drawerOpen,
-        autoHideInfo,
-        historyCount: history.length,
-        historyVersion,
-        activeCount: activeNotices.size,
-      }),
+      getState: () => {
+        const toastRecords = getActiveToastRecords();
+        const visibleToastCount = Math.min(toastRecords.length, MAX_VISIBLE_TOASTS);
+        return {
+          mounted,
+          drawerOpen,
+          autoHideInfo,
+          historyCount: history.length,
+          historyVersion,
+          activeCount: activeNotices.size,
+          visibleToastCount,
+          overflowCount: Math.max(0, toastRecords.length - visibleToastCount),
+        };
+      },
       getHistory: () => history.map((entry) => ({ ...entry })),
-      getRegions: () => ({ politeRegion, assertiveRegion, toastStack, drawerElement }),
+      getRegions: () => ({ politeRegion, assertiveRegion, toastContainer, toastControls, toastStack, drawerElement }),
     };
   }
 
@@ -2412,10 +2568,38 @@
       .zapia-manager-settings-hidden-list { display: grid; gap: 6px; max-block-size: 140px; overflow: auto; }
       .zapia-manager-settings-hidden-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; font-size: 12px; padding: 3px 0; border-bottom: 1px dashed #2a2e2e; }
       .zapia-manager-settings-hidden-row span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-inline-size: 200px; }
+      .zapia-manager-toast-region { position: fixed; z-index: 2147483647 !important; right: 16px; bottom: 16px; display: grid; gap: 6px; max-inline-size: min(420px, calc(100vw - 32px)); pointer-events: none; }
+      .zapia-manager-toast-container,
       .zapia-manager-toast-stack {
         position: fixed; z-index: 2147483647 !important; right: 16px; bottom: 16px;
         display: flex; flex-direction: column; gap: 10px;
         inline-size: min(420px, calc(100vw - 32px));
+        pointer-events: none;
+      }
+      .zapia-manager-toast-controls {
+        display: flex; align-items: center; justify-content: space-between; gap: 8px;
+        box-sizing: border-box; inline-size: 100%; padding: 8px 12px;
+        border-radius: 10px; border: 1px solid #3c4947;
+        background: #1b1b1f; color: #e3e2e6;
+        box-shadow: 0 4px 16px rgba(0, 0, 0, 0.28);
+        font: 12px/1.35 Inter, system-ui, sans-serif;
+        pointer-events: auto !important;
+      }
+      .zapia-manager-toast-overflow {
+        border: 0; background: transparent; padding: 2px 6px; min-block-size: 24px;
+        border-radius: 6px; color: #4fdbc8; font-size: 12px; font-weight: 500;
+      }
+      .zapia-manager-toast-overflow:hover:not(:disabled) { background: #292a2d; color: #71f8e4; }
+      .zapia-manager-toast-overflow:focus-visible { outline: 2px solid #4fdbc8; outline-offset: 2px; }
+      .zapia-manager-toast-dismiss-all {
+        border: 0; background: transparent; padding: 2px 6px; min-block-size: 24px;
+        border-radius: 6px; color: #c6c6cc; font-size: 12px; font-weight: 500;
+      }
+      .zapia-manager-toast-dismiss-all:hover:not(:disabled) { background: #292a2d; color: #e3e2e6; }
+      .zapia-manager-toast-dismiss-all:focus-visible { outline: 2px solid #4fdbc8; outline-offset: 2px; }
+      .zapia-manager-toast-stack {
+        display: flex; flex-direction: column; gap: 10px;
+        inline-size: 100%;
         pointer-events: none;
       }
       .zapia-manager-toast {
@@ -2481,11 +2665,21 @@
         padding: 12px 16px; border-bottom: 1px solid #46464c; background: #1b1b1f;
       }
       .zapia-manager-drawer-header h2 { margin: 0; font-size: 15px; font-weight: 600; color: #e3e2e6; }
+      .zapia-manager-drawer-header-actions { display: flex; align-items: center; gap: 6px; flex: 0 0 auto; }
       .zapia-manager-drawer-clear {
         border: 0; min-block-size: 26px; padding: 4px 8px; border-radius: 6px;
         color: #c6c6cc; font-size: 12px; font-weight: 500;
       }
       .zapia-manager-drawer-clear:hover:not(:disabled) { background: #292a2d; color: #e3e2e6; }
+      .zapia-manager-drawer-close {
+        display: inline-flex; align-items: center; gap: 4px;
+        min-block-size: 26px; padding: 4px 10px; border-radius: 6px;
+        border: 1px solid #3c4947; background: #292a2d; color: #e3e2e6;
+        font-size: 12px; font-weight: 500;
+      }
+      .zapia-manager-drawer-close .zapia-manager-notification-icon { margin-top: 0; inline-size: 14px; block-size: 14px; }
+      .zapia-manager-drawer-close:hover:not(:disabled) { background: #343538; color: #f2f3f3; }
+      .zapia-manager-drawer-close:focus-visible { outline: 2px solid #4fdbc8; outline-offset: 2px; }
       .zapia-manager-drawer-controls {
         display: flex; align-items: center; justify-content: space-between; gap: 12px;
         padding: 10px 16px; border-bottom: 1px solid #46464c; background: #1f1f23;
@@ -3535,6 +3729,16 @@
         ? textButton(label, title, handler)
         : iconButton('', title, handler)
     ),
+    initialAutoHideInfo: preferences.notifications?.autoHideInfo === true,
+    onAutoHideInfoChange: (enabled) => {
+      savePreferences(
+        {
+          ...preferences,
+          notifications: { ...preferences.notifications, autoHideInfo: Boolean(enabled) },
+        },
+        window.localStorage,
+      );
+    },
     onStateChange: () => {
       if (document.querySelector('[data-zapia-manager-panel]')) {
         renderManagerPanel();
