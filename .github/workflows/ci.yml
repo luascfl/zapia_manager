@@ -16,24 +16,28 @@ concurrency:
 jobs:
   test:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Set up Node.js 22
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: '22'
 
       - name: Syntax check
         run: |
+          bash -n .githooks/pre-commit
           node --check zapia-manager.user.js
+          node --check scripts/cdp-client.mjs
           node --check scripts/check-version.mjs
           node --check scripts/reload-userscript.mjs
           node --check scripts/smoke-zapia.mjs
+          node --check test/cdp-client.test.mjs
           node --check test/zapia-manager.test.mjs
 
       - name: Verify userscript version consistency
         run: node scripts/check-version.mjs
 
       - name: Run unit tests
-        run: node --test test/zapia-manager.test.mjs
+        run: node --test test/zapia-manager.test.mjs test/cdp-client.test.mjs

@@ -21,12 +21,14 @@ Run offline verification (executed by `.githooks/pre-commit`):
 
 ```sh
 node --check zapia-manager.user.js
+node --check scripts/cdp-client.mjs
 node --check scripts/check-version.mjs
 node --check scripts/reload-userscript.mjs
 node --check scripts/smoke-zapia.mjs
+node --check test/cdp-client.test.mjs
 node --check test/zapia-manager.test.mjs
 node scripts/check-version.mjs
-node --test test/zapia-manager.test.mjs
+node --test test/zapia-manager.test.mjs test/cdp-client.test.mjs
 ```
 
 For live authenticated browser validation against an open CDP tab:
