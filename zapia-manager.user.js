@@ -207,6 +207,11 @@
     );
   }
 
+  function hasManagedPrefix(title) {
+    const raw = String(title ?? '');
+    return stripManagedPrefix(raw) !== raw;
+  }
+
   function withPrefix(title, prefix) {
     if (!configuredPrefixes().includes(prefix)) {
       throw new Error(`Unsupported Zapia label: ${prefix}`);
@@ -2097,7 +2102,7 @@
       });
     }
 
-    function renderToastCard(record) {
+    function renderToastCard(record, options = {}) {
       const card = doc.createElement('div');
       card.className = `zapia-manager-toast zapia-manager-toast-${record.meta.kind}`;
       card.dataset.zapiaManagerControl = 'true';
@@ -2117,7 +2122,24 @@
       const dismiss = makeButton('Dismiss', 'Dismiss notification', () => dismissNotice(record.id));
       dismiss.classList.add('zapia-manager-toast-dismiss');
 
-      card.append(body, dismiss);
+      const actionConfig = options?.action;
+      if (actionConfig && typeof actionConfig.onClick === 'function' && actionConfig.label) {
+        const actions = doc.createElement('div');
+        actions.className = 'zapia-manager-toast-actions';
+        const actionBtn = makeButton(
+          actionConfig.label,
+          actionConfig.title || actionConfig.label,
+          () => {
+            dismissNotice(record.id);
+            actionConfig.onClick();
+          },
+        );
+        actionBtn.classList.add('zapia-manager-toast-action');
+        actions.append(actionBtn, dismiss);
+        card.append(body, actions);
+      } else {
+        card.append(body, dismiss);
+      }
       return card;
     }
 
@@ -2186,7 +2208,7 @@
 
       record.element = entry.variant === 'copy-feedback'
         ? renderCopyFeedback(record, options)
-        : renderToastCard(record);
+        : renderToastCard(record, options);
 
       activeNotices.set(id, record);
       attachNoticeInteractions(record);
@@ -2563,6 +2585,18 @@
       .zapia-manager-view-options label { box-sizing: border-box; display: flex; align-items: center; gap: 7px; min-block-size: 24px; padding: 3px 0; line-height: 1.3; cursor: pointer; }
       .zapia-manager-view-options label:has(input:disabled) { opacity: .5; cursor: default; }
       .zapia-manager-view-options input { flex: 0 0 auto; inline-size: 14px; block-size: 14px; margin: 0; accent-color: #32bfa6; }
+      .zapia-manager-selection-bar {
+        flex: 0 0 auto; display: flex; align-items: center; justify-content: space-between; gap: 8px;
+        padding: 4px 12px; border-bottom: 1px solid #292b2b; background: var(--zm-surface-elevated);
+        font-size: 11px; color: #cbd4dc; min-block-size: 28px; box-sizing: border-box;
+      }
+      .zapia-manager-select-all {
+        display: inline-flex; align-items: center; gap: 7px; min-block-size: 24px;
+        cursor: pointer; user-select: none; color: #f2f3f3; font-weight: 500;
+      }
+      .zapia-manager-select-all:has(input:disabled) { opacity: .5; cursor: default; }
+      .zapia-manager-select-all input { flex: 0 0 auto; inline-size: 14px; block-size: 14px; margin: 0; accent-color: #32bfa6; }
+      .zapia-manager-selection-count { flex: 0 0 auto; color: #a4abaa; font-size: 11px; }
       .zapia-manager-chat-list { flex: 1 1 auto; min-block-size: 0; overflow: auto; overscroll-behavior: contain; margin: 0; padding: 4px 6px 8px; list-style: none; scrollbar-width: thin; scrollbar-color: #4e5553 transparent; }
       .zapia-manager-chat-option { display: flex; align-items: center; gap: 4px; margin: 0; padding: 2px 4px; min-inline-size: 0; border-radius: 7px; user-select: text; }
       .zapia-manager-chat-option:hover, .zapia-manager-chat-option.is-current { background: var(--zm-surface-hover); }
@@ -2602,11 +2636,13 @@
       .zapia-manager-row-menu button:focus { background: var(--zm-surface-hover); }
       .zapia-manager-row-menu button:focus-visible { outline: 2px solid var(--zm-focus-ring); outline-offset: -2px; }
       .zapia-manager-row-menu button:disabled { opacity: .45; cursor: default; }
-      .zapia-manager-row-menu button.is-danger { color: #f28b82; }
+      .zapia-manager-row-menu button.is-danger { color: #f28b82; margin-top: 2px; border-top: 1px solid #333737; border-radius: 0 0 5px 5px; }
       .zapia-manager-row-menu button.is-danger:hover:not(:disabled),
       .zapia-manager-row-menu button.is-danger:focus { background: #4a2222; }
       .zapia-manager-empty { display: block; padding: 12px 8px; color: #a4abaa; }
       .zapia-manager-panel-actions { flex: 0 0 auto; display: grid; grid-template-columns: 1fr 1fr; gap: 5px; padding: 8px; border-top: 1px solid #292b2b; font-size: 11px; }
+      .zapia-manager-panel-actions button.is-danger { color: #f28b82; border-color: #7c3535; background: rgba(121, 0, 7, 0.22); }
+      .zapia-manager-panel-actions button.is-danger:hover:not(:disabled) { background: rgba(121, 0, 7, 0.38); }
       .zapia-manager-settings { z-index: 2147483647; inline-size: min(360px, calc(100vw - 32px)); border: 1px solid var(--zm-border-control); border-radius: 10px; background: var(--zm-surface); color: #f2f3f3; box-shadow: 0 16px 40px #0008; font: 14px/1.35 Inter, system-ui, sans-serif; }
       .zapia-manager-settings::backdrop { background: #0009; }
       .zapia-manager-settings h2 { margin: 0 0 12px; font-size: 16px; }
@@ -2681,6 +2717,17 @@
       .zapia-manager-toast-body { display: flex; align-items: flex-start; gap: 8px; min-inline-size: 0; flex: 1 1 auto; }
       .zapia-manager-toast-message { margin: 0; overflow-wrap: anywhere; }
       .zapia-manager-notification-icon { flex: 0 0 auto; margin-top: 2px; }
+      .zapia-manager-toast-actions { display: flex; align-items: center; gap: 6px; flex: 0 0 auto; }
+      .zapia-manager-toast-action {
+        flex: 0 0 auto; min-block-size: 28px; padding: 4px 10px; border-radius: 6px;
+        font-size: 12px; font-weight: 600;
+        border-color: #34a38d; color: #71f8e4; background: rgba(20, 108, 92, 0.25);
+      }
+      .zapia-manager-toast-action:hover:not(:disabled) { background: rgba(20, 108, 92, 0.45); color: #ffffff; }
+      .zapia-manager-toast-warning .zapia-manager-toast-action {
+        background: rgba(18, 19, 22, 0.35); border-color: #ffdcc3; color: #fff4eb;
+      }
+      .zapia-manager-toast-warning .zapia-manager-toast-action:hover:not(:disabled) { background: rgba(18, 19, 22, 0.55); }
       .zapia-manager-toast-dismiss {
         flex: 0 0 auto; min-block-size: 28px; padding: 4px 10px; border-radius: 6px;
         font-size: 12px; font-weight: 500;
@@ -2793,7 +2840,6 @@
       :is(.zapia-manager-chat-id-apply, .zapia-manager-chat-id-dismiss):focus-visible { outline: 2px solid var(--zm-focus-ring-on-accent); outline-offset: -2px; box-shadow: inset 0 0 0 4px var(--zm-focus-ring-contrast); }
       .zapia-manager-stale-notice { flex: 0 0 auto; display: flex; align-items: center; gap: 8px; padding: 6px 8px; font-size: 11px; background: #3a2e12; color: #f0d9a0; border-bottom: 1px solid #292b2b; }
       .zapia-manager-stale-notice span { flex: 1; min-width: 0; }
-      .zapia-manager-copy-context { grid-column: 1 / -1; }
       .zapia-manager-settings input[type="checkbox"] { inline-size: auto; justify-self: start; }
       .zapia-manager-context-dialog { inline-size: min(640px, calc(100vw - 32px)); }
       .zapia-manager-context-label { display: block; margin-bottom: 6px; color: #cbd4dc; font-size: 12px; }
@@ -2846,6 +2892,7 @@
     chatInfoCopyButtonPosition,
     normalizeSpace,
     stripManagedPrefix,
+    hasManagedPrefix,
     withPrefix,
     isHoverActionLabel,
     isMenuButtonLabel,
@@ -3824,14 +3871,14 @@
     isDisposed: () => lifetime.signal.aborted,
   });
 
-  function toast(message, kind = 'info') {
-    if (lifetime.signal.aborted) return;
+  function toast(message, kind = 'info', options = {}) {
+    if (lifetime.signal.aborted) return null;
     const openDialogs = [...document.querySelectorAll('dialog[open].zapia-manager-settings')];
     const openDialog = openDialogs[openDialogs.length - 1] ?? null;
-    if (openDialog && announceInLiveRegion(openDialog, message, kind)) {
-      return;
+    if (openDialog && !options?.action && announceInLiveRegion(openDialog, message, kind)) {
+      return null;
     }
-    notificationCenter.notify(message, kind);
+    return notificationCenter.notify(message, kind, options);
   }
 
   function chatInfoSemanticTitleNode() {
@@ -4100,6 +4147,10 @@
 
   function applyPrefix(row, prefix) {
     return applyRename(row, (title) => withPrefix(title, prefix));
+  }
+
+  function removeManagedPrefix(row) {
+    return applyRename(row, (title) => stripManagedPrefix(title).trimStart());
   }
 
   // A control over the open chat that applies the latest suggested title or id.
@@ -4623,6 +4674,22 @@
 
   async function runCurrentChatShortcut(action) {
     try {
+      if (action === 'delete' && selectedChatIds.size > 0) {
+        const openTitle = currentChatHeaderTitle();
+        const targetLabel = openTitle ? `"${openTitle}"` : 'the currently open chat';
+        const count = selectedChatIds.size;
+        const shortcut = shortcutLabel(preferences.shortcuts.delete);
+        const confirmed = window.confirm(
+          `${shortcut} targets the currently open chat (${targetLabel}), not your ${count} selected chat${count === 1 ? '' : 's'}.\n\nDelete ${targetLabel}? Use Delete in the batch bar to delete selected chats.`,
+        );
+        if (!confirmed) {
+          toast(
+            `${shortcut} targets the open chat. Use Delete in the batch bar to delete selected chats.`,
+            'info',
+          );
+          return;
+        }
+      }
       await runChatAction(async () => {
         if (action === 'prefix-check') {
           await applyPrefix(
@@ -4722,7 +4789,7 @@
     for (const action of shortcutActions) {
       const input = field(
         action,
-        `Shortcut: ${
+        `Open-chat shortcut: ${
           action === 'delete'
             ? 'delete'
             : action === 'prefix-check'
@@ -5387,6 +5454,10 @@
     return runBatchAction('Prefixing', 'Prefixed', (id) => rediscoverAndApply(id, prefix));
   }
 
+  function removePrefixFromSelectedChats() {
+    return runBatchAction('Removing prefix', 'Removed prefix from', rediscoverAndRemovePrefix);
+  }
+
   async function deleteSelectedChats() {
     if (nativeDeleteDialogOpen()) {
       throw new Error(
@@ -5397,16 +5468,87 @@
     await runBatchAction('Deleting', 'Deleted', rediscoverAndDelete);
   }
 
-  function pruneHiddenSelection(chats = filteredChats()) {
+  let lastSelectionDropNoticeId = null;
+
+  function captureViewSelectionSnapshot() {
+    return {
+      filters: new Set(activeFilters),
+      view: { ...preferences.view },
+      searchOpen: catalogueSearchOpen,
+      searchQuery: catalogueSearchQuery,
+      selection: new Set(selectedChatIds),
+      anchorId: selectionAnchorId,
+    };
+  }
+
+  function restoreViewSelectionSnapshot(snapshot) {
+    if (!snapshot) return;
+    activeFilters.clear();
+    for (const filter of snapshot.filters) activeFilters.add(filter);
+    filtersVersion += 1;
+
+    const viewChanged = Object.keys(snapshot.view).some(
+      (key) => preferences.view[key] !== snapshot.view[key],
+    );
+    if (viewChanged) {
+      savePreferences(
+        { ...preferences, view: { ...preferences.view, ...snapshot.view } },
+        window.localStorage,
+      );
+    }
+
+    catalogueSearchOpen = snapshot.searchOpen;
+    catalogueSearchQuery = snapshot.searchQuery;
+
+    const chats = filteredChats();
     const shown = new Set(chats.map(({ id }) => id));
+    selectedChatIds.clear();
+    for (const id of snapshot.selection) {
+      if (shown.has(id)) selectedChatIds.add(id);
+    }
+    selectionAnchorId = snapshot.anchorId && selectedChatIds.has(snapshot.anchorId)
+      ? snapshot.anchorId
+      : null;
+
+    renderManagerPanel(chats);
+  }
+
+  function pruneHiddenSelection(chats = filteredChats(), { undoSnapshot = null, reason = 'view change' } = {}) {
+    const shown = new Set(chats.map(({ id }) => id));
+    let droppedCount = 0;
 
     for (const id of [...selectedChatIds]) {
-      if (!shown.has(id)) selectedChatIds.delete(id);
+      if (!shown.has(id)) {
+        selectedChatIds.delete(id);
+        droppedCount += 1;
+      }
+    }
+
+    if (droppedCount > 0 && undoSnapshot) {
+      if (lastSelectionDropNoticeId !== null) {
+        notificationCenter.dismissNotice(lastSelectionDropNoticeId);
+        lastSelectionDropNoticeId = null;
+      }
+      lastSelectionDropNoticeId = toast(
+        `${droppedCount} hidden chat${droppedCount === 1 ? '' : 's'} unselected after ${reason}.`,
+        'warning',
+        {
+          action: {
+            label: 'Undo',
+            title: 'Restore previous view and selection',
+            onClick: () => {
+              lastSelectionDropNoticeId = null;
+              restoreViewSelectionSnapshot(undoSnapshot);
+            },
+          },
+        },
+      );
     }
     return chats;
   }
 
   function toggleFilter(filter) {
+    const undoSnapshot = captureViewSelectionSnapshot();
     if (activeFilters.has(filter)) {
       activeFilters.delete(filter);
     } else {
@@ -5414,7 +5556,10 @@
     }
     filtersVersion += 1;
 
-    const chats = pruneHiddenSelection();
+    const chats = pruneHiddenSelection(filteredChats(), {
+      undoSnapshot,
+      reason: 'filter change',
+    });
     renderManagerPanel(chats);
   }
 
@@ -5472,8 +5617,12 @@
   }
 
   function setViewOption(key, value) {
+    const undoSnapshot = captureViewSelectionSnapshot();
     savePreferences({ ...preferences, view: { ...preferences.view, [key]: value } }, window.localStorage);
-    const chats = pruneHiddenSelection();
+    const chats = pruneHiddenSelection(filteredChats(), {
+      undoSnapshot,
+      reason: 'view option change',
+    });
     renderManagerPanel(chats);
   }
 
@@ -5491,15 +5640,23 @@
   }
 
   function clearCatalogueSearch() {
+    const undoSnapshot = captureViewSelectionSnapshot();
     catalogueSearchOpen = false;
     catalogueSearchQuery = '';
-    const chats = pruneHiddenSelection();
+    const chats = pruneHiddenSelection(filteredChats(), {
+      undoSnapshot,
+      reason: 'clearing search',
+    });
     renderManagerPanel(chats, { focusKey: 'filter:search-toggle' });
   }
 
   function setCatalogueSearchQuery(query) {
+    const undoSnapshot = captureViewSelectionSnapshot();
     catalogueSearchQuery = query;
-    const chats = pruneHiddenSelection();
+    const chats = pruneHiddenSelection(filteredChats(), {
+      undoSnapshot,
+      reason: 'search change',
+    });
     renderManagerPanel(chats);
   }
 
@@ -5534,6 +5691,11 @@
       }, { refresh: false });
     }, { role: 'menuitem', tabIndex: -1 });
 
+    const copyContextItem = textButton('Copy context', 'Copy this chat context to the clipboard', async () => {
+      closeRowMenu({ restoreFocus: false });
+      await copySelectedChatsContext([chat]);
+    }, { role: 'menuitem', tabIndex: -1 });
+
     const prefix0Item = textButton(`${preferences.prefixes[0]} Prefix`, `Prefix with ${preferences.prefixes[0]}`, async () => {
       closeRowMenu({ restoreFocus: false });
       await runChatAction(async () => {
@@ -5548,6 +5710,22 @@
       });
     }, { role: 'menuitem', tabIndex: -1 });
 
+    const removePrefixItem = textButton('Remove prefix', 'Remove managed emoji prefix from this chat', async () => {
+      closeRowMenu({ restoreFocus: false });
+      await runChatAction(async () => {
+        await rediscoverAndRemovePrefix(chat.id);
+      });
+    }, { role: 'menuitem', tabIndex: -1 });
+    if (!hasManagedPrefix(chat.title)) {
+      removePrefixItem.disabled = true;
+    }
+
+    const hideItem = textButton('Hide chat', 'Hide this chat from the sidebar', () => {
+      closeRowMenu({ restoreFocus: true });
+      hideChat(chat.id, chat.title);
+      toast(`Hidden "${chat.title}". Restore it in Settings → Hidden chats.`, 'info');
+    }, { role: 'menuitem', tabIndex: -1 });
+
     const deleteItem = textButton('Delete', 'Delete chat', async () => {
       closeRowMenu({ restoreFocus: false });
       assertChatTitle(chat.title);
@@ -5560,7 +5738,7 @@
       triggerButton,
       chatId: chat.id,
       triggerFocusKey: `row:menu:${chat.id}`,
-      items: [renameItem, prefix0Item, prefix1Item, deleteItem],
+      items: [renameItem, copyContextItem, prefix0Item, prefix1Item, removePrefixItem, hideItem, deleteItem],
       initialFocus,
     });
   }
@@ -5625,11 +5803,13 @@
 
     const selectTarget = document.createElement('label');
     selectTarget.className = 'zapia-manager-chat-select';
+    selectTarget.title = 'Shift+click to select a range';
     const select = document.createElement('input');
     select.type = 'checkbox';
     const selected = selectedChatIds.has(chat.id);
     select.checked = selected;
     select.disabled = busy;
+    select.title = 'Shift+click to select a range';
     select.dataset.focusKey = `row:select:${chat.id}`;
     select.setAttribute('aria-label', `Select ${chat.title}`);
     selectTarget.append(select);
@@ -5986,6 +6166,21 @@
       viewOptionControls.set(key, { input, textNode });
     }
 
+    const selectionBar = document.createElement('div');
+    selectionBar.className = 'zapia-manager-selection-bar';
+    const selectAllLabel = document.createElement('label');
+    selectAllLabel.className = 'zapia-manager-select-all';
+    const selectAllCheckbox = document.createElement('input');
+    selectAllCheckbox.type = 'checkbox';
+    selectAllCheckbox.dataset.zapiaManagerControl = 'true';
+    selectAllCheckbox.dataset.focusKey = 'selection:select-all';
+    const selectAllText = document.createElement('span');
+    selectAllText.textContent = 'Select all visible';
+    selectAllLabel.append(selectAllCheckbox, selectAllText);
+    const selectionCount = document.createElement('span');
+    selectionCount.className = 'zapia-manager-selection-count';
+    selectionBar.append(selectAllLabel, selectionCount);
+
     const list = document.createElement('ul');
     list.className = 'zapia-manager-chat-list';
     list.setAttribute('role', 'list');
@@ -5994,30 +6189,6 @@
 
     const actions = document.createElement('div');
     actions.className = 'zapia-manager-panel-actions';
-    const prefixOk = textButton(
-      `${preferences.prefixes[0]} Prefix (${shortcutLabel(preferences.shortcuts['prefix-check'])})`,
-      'Apply the first prefix to selected chats',
-      () => applyPrefixToSelectedChats(`${preferences.prefixes[0]} `),
-      { focusKey: 'batch:prefix-0' },
-    );
-    const prefixYellow = textButton(
-      `${preferences.prefixes[1]} Prefix (${shortcutLabel(preferences.shortcuts['prefix-yellow'])})`,
-      'Apply the second prefix to selected chats',
-      () => applyPrefixToSelectedChats(`${preferences.prefixes[1]} `),
-      { focusKey: 'batch:prefix-1' },
-    );
-    const removeBtn = textButton(
-      `Delete (${shortcutLabel(preferences.shortcuts.delete)})`,
-      'Delete selected chats',
-      deleteSelectedChats,
-      { focusKey: 'batch:delete' },
-    );
-    const clearBtn = textButton('Clear selection', 'Clear chat selection', () => {
-      selectedChatIds.clear();
-      selectionAnchorId = null;
-      deletionQueue = [];
-      renderManagerPanel();
-    }, { focusKey: 'batch:clear' });
     const copyContextBtn = textButton(
       'Copy context',
       'Copy the title and full conversation of the selected chats to the clipboard',
@@ -6027,9 +6198,39 @@
         focusKey: 'batch:copy-context',
       },
     );
-    actions.append(copyContextBtn, prefixOk, prefixYellow, removeBtn, clearBtn);
+    const prefixOk = textButton(
+      `${preferences.prefixes[0]} Prefix`,
+      'Apply the first prefix to selected chats',
+      () => applyPrefixToSelectedChats(`${preferences.prefixes[0]} `),
+      { focusKey: 'batch:prefix-0' },
+    );
+    const prefixYellow = textButton(
+      `${preferences.prefixes[1]} Prefix`,
+      'Apply the second prefix to selected chats',
+      () => applyPrefixToSelectedChats(`${preferences.prefixes[1]} `),
+      { focusKey: 'batch:prefix-1' },
+    );
+    const removePrefixBtn = textButton(
+      'Remove prefix',
+      'Remove managed emoji prefix from selected chats',
+      removePrefixFromSelectedChats,
+      { focusKey: 'batch:remove-prefix' },
+    );
+    const removeBtn = textButton(
+      'Delete',
+      'Delete selected chats',
+      deleteSelectedChats,
+      { className: 'is-danger', focusKey: 'batch:delete' },
+    );
+    const clearBtn = textButton('Clear selection', 'Clear chat selection', () => {
+      selectedChatIds.clear();
+      selectionAnchorId = null;
+      deletionQueue = [];
+      renderManagerPanel();
+    }, { focusKey: 'batch:clear' });
+    actions.append(copyContextBtn, prefixOk, prefixYellow, removePrefixBtn, removeBtn, clearBtn);
 
-    panel.append(heading, filters, advanced, list);
+    panel.append(heading, filters, advanced, selectionBar, list);
     document.body.append(panel);
 
     const shell = {
@@ -6054,12 +6255,16 @@
       advanced,
       advancedTitle,
       viewOptionControls,
+      selectionBar,
+      selectAllCheckbox,
+      selectionCount,
       list,
       emptyEl: empty,
       actions,
       copyContextBtn,
       prefixOk,
       prefixYellow,
+      removePrefixBtn,
       removeBtn,
       clearBtn,
       rowsById: new Map(),
@@ -6068,6 +6273,7 @@
       initialScrollPending: Boolean(restoredState?.listScroll),
       lastMinimized: null,
       lastSummaryText: null,
+      lastSelectionBarKey: null,
       lastBusy: null,
       lastStaleCount: -1,
       lastSearchOpen: false,
@@ -6080,6 +6286,23 @@
       lastActionsPrefsVersion: -1,
       lastCopyProgress: null,
     };
+
+    selectAllCheckbox.addEventListener('change', () => {
+      if (selectAllCheckbox.disabled) return;
+      const visible = shell.renderedChats;
+      if (!visible.length) return;
+      const allVisibleSelected = visible.every((chat) => selectedChatIds.has(chat.id));
+      if (allVisibleSelected) {
+        for (const chat of visible) selectedChatIds.delete(chat.id);
+        if (!selectedChatIds.size) {
+          selectionAnchorId = null;
+          deletionQueue = [];
+        }
+      } else {
+        for (const chat of visible) selectedChatIds.add(chat.id);
+      }
+      renderManagerPanel();
+    });
 
     list.addEventListener('scroll', () => closeRowMenu({ restoreFocus: false }), { passive: true });
     list.addEventListener('mousedown', (event) => {
@@ -6278,12 +6501,13 @@
         shell.minimizeBtn.setAttribute('aria-label', minimizeHint);
         if (minimized) {
           if (shell.list.parentNode === panel) shell.savedScrollTop = shell.list.scrollTop;
-          for (const section of [shell.staleNotice, shell.filters, shell.advanced, shell.list, shell.actions]) {
+          for (const section of [shell.staleNotice, shell.filters, shell.advanced, shell.selectionBar, shell.list, shell.actions]) {
             if (section.parentNode === panel) section.remove();
           }
         } else {
           if (shell.filters.parentNode !== panel) panel.append(shell.filters);
           if (shell.advanced.parentNode !== panel) panel.append(shell.advanced);
+          if (shell.selectionBar.parentNode !== panel) panel.append(shell.selectionBar);
           if (shell.list.parentNode !== panel) {
             panel.append(shell.list);
             shell.list.scrollTop = shell.savedScrollTop;
@@ -6457,6 +6681,22 @@
         }
       }
 
+      // Selection bar section
+      let visibleSelectedCount = 0;
+      for (const chat of chats) {
+        if (selectedChatIds.has(chat.id)) visibleSelectedCount += 1;
+      }
+      const selectionBarKey = `${chats.length}|${visibleSelectedCount}|${busy}`;
+      if (shell.lastSelectionBarKey !== selectionBarKey) {
+        const allSelected = chats.length > 0 && visibleSelectedCount === chats.length;
+        const someSelected = visibleSelectedCount > 0 && visibleSelectedCount < chats.length;
+        shell.selectAllCheckbox.checked = allSelected;
+        shell.selectAllCheckbox.indeterminate = someSelected;
+        shell.selectAllCheckbox.disabled = busy || chats.length === 0;
+        shell.selectionCount.textContent = `${visibleSelectedCount} selected`;
+        shell.lastSelectionBarKey = selectionBarKey;
+      }
+
       // Bottom actions section
       const actionsVisible = selectedChatIds.size > 0;
       if (actionsVisible) {
@@ -6464,13 +6704,14 @@
           panel.append(shell.actions);
         }
         if (shell.lastActionsPrefsVersion !== preferencesVersion) {
-          shell.prefixOk.textContent = `${preferences.prefixes[0]} Prefix (${shortcutLabel(preferences.shortcuts['prefix-check'])})`;
-          shell.prefixYellow.textContent = `${preferences.prefixes[1]} Prefix (${shortcutLabel(preferences.shortcuts['prefix-yellow'])})`;
-          shell.removeBtn.textContent = `Delete (${shortcutLabel(preferences.shortcuts.delete)})`;
+          shell.prefixOk.textContent = `${preferences.prefixes[0]} Prefix`;
+          shell.prefixYellow.textContent = `${preferences.prefixes[1]} Prefix`;
+          shell.removePrefixBtn.textContent = 'Remove prefix';
+          shell.removeBtn.textContent = 'Delete';
           shell.lastActionsPrefsVersion = preferencesVersion;
         }
         if (shell.lastBusy !== busy || !shell.lastActionsVisible) {
-          for (const action of [shell.prefixOk, shell.prefixYellow, shell.removeBtn, shell.clearBtn]) {
+          for (const action of [shell.prefixOk, shell.prefixYellow, shell.removePrefixBtn, shell.removeBtn, shell.clearBtn]) {
             action.disabled = busy;
           }
           shell.removeBtn.disabled = busy || !selectedChatIds.size;
@@ -6605,6 +6846,12 @@
 
   async function rediscoverAndApply(id, prefix) {
     await applyPrefix(await openChatForAction(id), prefix);
+  }
+
+  async function rediscoverAndRemovePrefix(id) {
+    const chat = knownChats.find((candidate) => candidate.id === id);
+    if (chat && !hasManagedPrefix(chat.title)) return;
+    await removeManagedPrefix(await openChatForAction(id));
   }
 
   async function rediscoverAndDelete(id) {
@@ -7565,8 +7812,8 @@
     area.select();
   }
 
-  async function copySelectedChatsContext() {
-    const chats = selectedChats(knownChats, selectedChatIds);
+  async function copySelectedChatsContext(explicitChats = null) {
+    const chats = Array.isArray(explicitChats) ? explicitChats : selectedChats(knownChats, selectedChatIds);
     if (copyProgress || !chats.length) return;
     if (!apiSession) throw new Error('Zapia has not made a request yet. Open any chat and try again.');
 
@@ -7657,7 +7904,13 @@
       }
     }
 
-    if (!sections.length) throw new Error('None of the selected chats were found in the Zapia chat list.');
+    if (!sections.length) {
+      throw new Error(
+        Array.isArray(explicitChats) && explicitChats.length === 1
+          ? 'This chat was not found in the Zapia chat list.'
+          : 'None of the selected chats were found in the Zapia chat list.',
+      );
+    }
     const text = sections.join('\n\n---\n\n');
     let copied = true;
     try {
