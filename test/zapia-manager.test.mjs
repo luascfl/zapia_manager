@@ -1890,6 +1890,9 @@ function createFakeDom() {
       if (selector === '[data-zapia-manager-toast-region]') {
         return this.attributes.has('data-zapia-manager-toast-region');
       }
+      if (selector === 'dialog[open]') {
+        return this.tagName === 'DIALOG' && this.open;
+      }
       if (selector === 'dialog[open].zapia-manager-settings') {
         return this.tagName === 'DIALOG' && this.open && this.classList.contains('zapia-manager-settings');
       }
@@ -1947,6 +1950,8 @@ function createFakeDom() {
       }
       if (!event.propagationStopped && this.parentNode) {
         this.parentNode.dispatchEvent(event);
+      } else if (!event.propagationStopped && !this.parentNode && this === this.ownerDocument.body) {
+        this.ownerDocument.dispatchEvent?.(event);
       }
       return !event.defaultPrevented;
     }
@@ -1976,6 +1981,7 @@ function createFakeDom() {
   const doc = {
     body: null,
     activeElement: null,
+    listeners: docListeners,
     createElement(tag) {
       return new FakeElement(tag, doc);
     },
@@ -1987,8 +1993,9 @@ function createFakeDom() {
     },
     addEventListener(type, listener, options = false) {
       const capture = typeof options === 'boolean' ? options : Boolean(options?.capture);
+      const once = typeof options === 'object' && options !== null ? Boolean(options.once) : false;
       if (!docListeners.has(type)) docListeners.set(type, []);
-      docListeners.get(type).push({ listener, capture });
+      docListeners.get(type).push({ listener, capture, once });
     },
     removeEventListener(type, listener, options = false) {
       const capture = typeof options === 'boolean' ? options : Boolean(options?.capture);
@@ -1998,16 +2005,22 @@ function createFakeDom() {
       if (idx >= 0) list.splice(idx, 1);
     },
     dispatch(type, event = {}) {
-      const ev = {
-        type,
-        preventDefault() { this.defaultPrevented = true; },
-        stopPropagation() { this.propagationStopped = true; },
-        ...event,
-      };
-      for (const entry of [...(docListeners.get(type) ?? [])]) {
-        entry.listener(ev);
+      return doc.dispatchEvent({ type, ...event });
+    },
+    dispatchEvent(event) {
+      event.target = event.target ?? doc;
+      event.preventDefault = event.preventDefault ?? (() => { event.defaultPrevented = true; });
+      event.stopPropagation = event.stopPropagation ?? (() => { event.propagationStopped = true; });
+      const list = [...(docListeners.get(event.type) ?? [])];
+      for (const entry of list) {
+        if (entry.once) {
+          const cur = docListeners.get(event.type) ?? [];
+          const i = cur.indexOf(entry);
+          if (i >= 0) cur.splice(i, 1);
+        }
+        entry.listener(event);
       }
-      return !ev.defaultPrevented;
+      return !event.defaultPrevented;
     },
     listenerCount(type) {
       return (docListeners.get(type) ?? []).length;
@@ -2435,6 +2448,169 @@ test('notification drawer supports Close button, outside-click and Escape dismis
   center.dispose();
   assert.equal(doc.listenerCount('pointerdown'), 0);
   assert.equal(doc.listenerCount('keydown'), 0);
+});
+
+test('notification drawer focuses first enabled control on open before onStateChange and closes on Escape from trigger or drawer', () => {
+  const doc = createFakeDom();
+  const clock = createFakeClock();
+  const trigger = doc.createElement('button');
+  trigger.className = 'zapia-manager-notifications-trigger';
+  doc.body.append(trigger);
+  trigger.focus();
+
+  const activeDuringStateChange = [];
+  const center = manager.createNotificationCenter({
+    doc,
+    onStateChange: () => {
+      activeDuringStateChange.push(doc.activeElement);
+    },
+    setTimeoutFn: clock.setTimeout,
+    clearTimeoutFn: clock.clearTimeout,
+    now: clock.now,
+  });
+
+  center.mount();
+
+  // Opening with empty history skips disabled Clear button and focuses the Auto-hide switch
+  center.toggleDrawer();
+  const { drawerElement } = center.getRegions();
+  assert.equal(drawerElement.tabIndex, -1);
+  const toggleSwitch = drawerElement.querySelector('.zapia-manager-auto-hide-switch');
+  assert.equal(doc.activeElement, toggleSwitch);
+  assert.equal(activeDuringStateChange.at(-1), toggleSwitch);
+  assert.equal(doc.listeners.get('keydown')?.length ?? 0, 1);
+
+  // Escape dispatched from the trigger bubbles to document, closes drawer, and restores focus to trigger
+  trigger.focus();
+  assert.equal(doc.activeElement, trigger);
+  trigger.dispatch('keydown', { key: 'Escape' });
+  assert.equal(center.getState().drawerOpen, false);
+  assert.equal(doc.activeElement, trigger);
+  assert.equal(doc.listeners.get('keydown')?.length ?? 0, 0);
+
+  // Opening with history focuses enabled Clear button
+  center.notify('Saved changes.', 'info');
+  trigger.focus();
+  center.toggleDrawer();
+  const openedDrawer = center.getRegions().drawerElement;
+  const clearBtn = openedDrawer.querySelector('.zapia-manager-drawer-clear');
+  assert.equal(clearBtn.disabled, false);
+  assert.equal(doc.activeElement, clearBtn);
+
+  // Escape inside drawer closes drawer and restores focus to trigger
+  clearBtn.dispatch('keydown', { key: 'Escape' });
+  assert.equal(center.getState().drawerOpen, false);
+  assert.equal(doc.activeElement, trigger);
+  assert.equal(doc.listeners.get('keydown')?.length ?? 0, 0);
+
+  // Closing via toggleDrawer() also restores focus to trigger
+  center.toggleDrawer();
+  assert.equal(center.getState().drawerOpen, true);
+  assert.notEqual(doc.activeElement, trigger);
+  center.toggleDrawer();
+  assert.equal(center.getState().drawerOpen, false);
+  assert.equal(doc.activeElement, trigger);
+
+  // closeDrawer() with default restoreFocus: false does not steal focus
+  const externalInput = doc.createElement('input');
+  doc.body.append(externalInput);
+  center.toggleDrawer();
+  externalInput.focus();
+  center.closeDrawer();
+  assert.equal(center.getState().drawerOpen, false);
+  assert.equal(doc.activeElement, externalInput);
+
+  center.dispose();
+});
+
+test('notification drawer preserves focus across re-renders, respects modal dialogs and defaultPrevented, and cleans up on dispose', () => {
+  const doc = createFakeDom();
+  const clock = createFakeClock();
+  const trigger = doc.createElement('button');
+  trigger.className = 'zapia-manager-notifications-trigger';
+  const externalBtn = doc.createElement('button');
+  doc.body.append(trigger, externalBtn);
+
+  const center = manager.createNotificationCenter({
+    doc,
+    setTimeoutFn: clock.setTimeout,
+    clearTimeoutFn: clock.clearTimeout,
+    now: clock.now,
+  });
+
+  center.mount();
+  center.notify('First notice', 'info');
+  center.toggleDrawer();
+
+  let { drawerElement } = center.getRegions();
+  let clearBtn = drawerElement.querySelector('.zapia-manager-drawer-clear');
+  assert.equal(doc.activeElement, clearBtn);
+
+  // Background notification while focused on Clear keeps focus on the re-rendered Clear button
+  center.notify('Second notice', 'warning');
+  clearBtn = drawerElement.querySelector('.zapia-manager-drawer-clear');
+  assert.equal(doc.activeElement, clearBtn);
+
+  // Clicking Clear disables Clear button and falls back focus to the Auto-hide switch
+  clearBtn.click();
+  let toggleSwitch = drawerElement.querySelector('.zapia-manager-auto-hide-switch');
+  assert.equal(drawerElement.querySelector('.zapia-manager-drawer-clear').disabled, true);
+  assert.equal(doc.activeElement, toggleSwitch);
+
+  // Background notification while focus is outside drawer leaves external focus untouched
+  externalBtn.focus();
+  center.notify('Background notice', 'info');
+  assert.equal(doc.activeElement, externalBtn);
+
+  // Escape with defaultPrevented is ignored
+  doc.dispatch('keydown', { key: 'Escape', defaultPrevented: true });
+  assert.equal(center.getState().drawerOpen, true);
+
+  // Escape while a modal dialog[open] is active is ignored
+  const dialog = doc.createElement('dialog');
+  dialog.showModal();
+  doc.body.append(dialog);
+  doc.dispatch('keydown', { key: 'Escape' });
+  assert.equal(center.getState().drawerOpen, true);
+  dialog.close();
+  dialog.remove();
+
+  // dispose() detaches the document keydown listener while drawer is open
+  assert.equal(doc.listeners.get('keydown')?.length ?? 0, 1);
+  center.dispose();
+  assert.equal(doc.listeners.get('keydown')?.length ?? 0, 0);
+  assert.equal(center.getState().drawerOpen, false);
+});
+
+test('notification drawer tolerates lightweight document mocks without addEventListener/removeEventListener', () => {
+  const fullDoc = createFakeDom();
+  const minimalDoc = {
+    body: fullDoc.body,
+    get activeElement() {
+      return fullDoc.activeElement;
+    },
+    set activeElement(el) {
+      fullDoc.activeElement = el;
+    },
+    createElement: (tag) => fullDoc.createElement(tag),
+    querySelector: (sel) => fullDoc.querySelector(sel),
+    querySelectorAll: (sel) => fullDoc.querySelectorAll(sel),
+  };
+  const clock = createFakeClock();
+  const center = manager.createNotificationCenter({
+    doc: minimalDoc,
+    setTimeoutFn: clock.setTimeout,
+    clearTimeoutFn: clock.clearTimeout,
+    now: clock.now,
+  });
+
+  center.mount();
+  assert.doesNotThrow(() => {
+    center.toggleDrawer();
+    center.closeDrawer({ restoreFocus: true });
+    center.toggleDrawer();
+    center.dispose();
+  });
 });
 
 test('createManagedDialog wires aria-labelledby, unique heading ids, surface protection, live regions, and focus restoration', () => {
