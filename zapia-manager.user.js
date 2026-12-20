@@ -2833,8 +2833,8 @@
       .zapia-manager-filter-unread-group { display: inline-flex; align-items: center; gap: 5px; max-inline-size: 100%; }
       .zapia-manager-filter-separator { inline-size: 1px; block-size: 14px; background: #373b3b; flex: 0 0 auto; }
       .zapia-manager-filter { display: inline-flex; align-items: center; justify-content: center; gap: 4px; min-inline-size: 0; max-inline-size: 100%; font-size: 11px; line-height: 1.2; min-block-size: 24px; padding: 3px 8px; border-radius: 999px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-      .zapia-manager-filter.is-active { background: #24443d; border-color: #34a38d; color: #e9fffa; font-weight: 700; box-shadow: inset 0 -2px 0 0 #5eead4; }
-      .zapia-manager-filter.is-active::before { content: '\\2713'; font-size: 11px; line-height: 1; }
+      .zapia-manager-filter.is-active { background: #1e5b50; border-color: #5eead4; color: #f4fffe; font-weight: 700; box-shadow: inset 0 0 0 1px #5eead4, inset 0 -2px 0 0 #99f6e4; }
+      .zapia-manager-filter.is-active:hover:not(:disabled) { background: #246d60; border-color: #71f8e4; }
       .zapia-manager-search-input { box-sizing: border-box; inline-size: 100%; min-inline-size: 0; min-block-size: 26px; border: 1px solid var(--zm-border-control); border-radius: 6px; background: var(--zm-surface-field); color: inherit; font: 12px/1.35 Inter, system-ui, sans-serif; padding: 4px 26px 4px 8px; }
       .zapia-manager-search-clear { position: absolute; inset-inline-end: 2px; border: 0; background: transparent; color: #a4abaa; min-block-size: 24px; min-inline-size: 24px; padding: 0; font-size: 13px; line-height: 1; display: inline-flex; align-items: center; justify-content: center; }
       .zapia-manager-search-clear[hidden] { display: none; }

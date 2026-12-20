@@ -2474,8 +2474,9 @@ test('sidebar styles include wrapping filter toolbar, non-color active cues, lis
 
   assert.match(source, /\.zapia-manager-panel-heading-copy h2\s*\{[^}]*margin:\s*0;/);
   assert.match(source, /\.zapia-manager-filter-chips\s*\{[^}]*flex-wrap:\s*wrap;[^}]*align-items:\s*center;/);
-  assert.match(source, /\.zapia-manager-filter\.is-active\s*\{[^}]*font-weight:\s*700;[^}]*box-shadow:\s*inset 0 -2px 0 0/);
-  assert.match(source, /\.zapia-manager-filter\.is-active::before\s*\{[^}]*content:\s*'\\\\2713';/);
+  assert.match(source, /\.zapia-manager-filter\.is-active\s*\{[^}]*font-weight:\s*700;[^}]*box-shadow:\s*inset 0 0 0 1px[^;]*,\s*inset 0 -2px 0 0/);
+  assert.match(source, /\.zapia-manager-filter\.is-active:hover:not\(:disabled\)\s*\{[^}]*background:/);
+  assert.doesNotMatch(source, /\.zapia-manager-filter\.is-active::before\s*\{[^}]*2713/);
   assert.match(source, /\.zapia-manager-chat-list\s*\{[^}]*margin:\s*0;[^}]*list-style:\s*none;/);
   assert.match(source, /\.zapia-manager-chat-option\.is-current\s*\{[^}]*box-shadow:\s*inset 3px 0 0 0/);
   assert.match(source, /\.zapia-manager-chat-option\.is-current \.zapia-manager-chat-title\s*\{[^}]*font-weight:\s*700;/);
