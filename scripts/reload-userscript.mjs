@@ -1,6 +1,7 @@
 import { readFile } from 'node:fs/promises';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
+import { connectZapiaTab } from './cdp-client.mjs';
 
 // Development-only: replace the userscript in one existing, authenticated tab.
 const args = process.argv.slice(2);
@@ -15,52 +16,12 @@ const sourcePath = fileURLToPath(new URL('../zapia-manager.user.js', import.meta
 const check = spawnSync(process.execPath, ['--check', sourcePath], { encoding: 'utf8' });
 if (check.status !== 0) throw new Error(check.stderr || 'Userscript syntax check failed.');
 const source = await readFile(sourcePath, 'utf8');
-const endpoint = 'http://127.0.0.1:9222';
-const targets = await fetch(`${endpoint}/json/list`, { signal: AbortSignal.timeout(5000) }).then((r) => r.json());
-const matches = targets.filter((target) => {
-  if (target.type !== 'page' || (targetId && target.id !== targetId)) return false;
-  const url = new URL(target.url);
-  return url.origin === 'https://app.zapia.com' && url.pathname.startsWith('/chat');
+const { target, send, close } = await connectZapiaTab({
+  targetId,
+  matchPathname: (pathname) => pathname.startsWith('/chat'),
+  targetLabel: 'Zapia tab',
 });
-if (matches.length !== 1) {
-  throw new Error(`Expected one Zapia tab, found ${matches.length}. Choose its exact CDP id with --target.`);
-}
-const target = matches[0];
 const isChatInfo = new URL(target.url).pathname === '/chat-info';
-const socket = new WebSocket(target.webSocketDebuggerUrl);
-await new Promise((resolve, reject) => {
-  socket.addEventListener('open', resolve, { once: true });
-  socket.addEventListener('error', reject, { once: true });
-});
-let sequence = 0;
-const pending = new Map();
-socket.addEventListener('message', ({ data }) => {
-  const result = JSON.parse(data);
-  const task = pending.get(result.id);
-  if (!task) return;
-  pending.delete(result.id);
-  clearTimeout(task.timer);
-  if (result.error) task.reject(new Error(result.error.message));
-  else task.resolve(result.result);
-});
-socket.addEventListener('close', () => {
-  for (const task of pending.values()) {
-    clearTimeout(task.timer);
-    task.reject(new Error('CDP tab disconnected.'));
-  }
-  pending.clear();
-});
-function send(method, params = {}) {
-  return new Promise((resolve, reject) => {
-    const id = ++sequence;
-    const timer = setTimeout(() => {
-      pending.delete(id);
-      reject(new Error(`CDP timed out: ${method}`));
-    }, 15000);
-    pending.set(id, { resolve, reject, timer });
-    socket.send(JSON.stringify({ id, method, params }));
-  });
-}
 async function evaluate(expression) {
   const result = await send('Runtime.evaluate', { expression, returnByValue: true, awaitPromise: true });
   if (result.exceptionDetails) {
@@ -136,5 +97,5 @@ try {
     styles: after.styles,
   }, null, 2));
 } finally {
-  socket.close();
+  close();
 }
