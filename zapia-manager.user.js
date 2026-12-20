@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Zapia Manager
 // @namespace    https://github.com/luascfl/userscripts
-// @version      0.5.64
+// @version      0.5.69
 // @description  Enhance Zapia's sidebar with a searchable chat catalogue, filters, selection, native actions and configurable shortcuts.
 // @updateURL    https://raw.githubusercontent.com/luascfl/zapia_manager/main/zapia-manager.user.js
 // @downloadURL  https://raw.githubusercontent.com/luascfl/zapia_manager/main/zapia-manager.user.js
@@ -17,14 +17,14 @@
 (() => {
   'use strict';
 
-  const SCRIPT_VERSION = '0.5.64';
+  const SCRIPT_VERSION = '0.5.69';
 
   const DEFAULT_PREFERENCES = Object.freeze({
     prefixes: ['✔', '🟡'],
     view: { prioritizeAgents: false, prioritizeIds: false, hideCompleted: false, onlyUnprefixed: false, pauseAnimations: false },
     panel: { minimized: false },
     copy: { includeActivity: false },
-    notifications: { autoHideInfo: false },
+    notifications: { autoHideInfo: true },
     hiddenChats: [],
     shortcuts: {
       'prefix-check': { altKey: true, shiftKey: false, ctrlKey: false, metaKey: false, code: 'KeyC' },
@@ -85,8 +85,8 @@
   let catalogueSearchQuery = '';
   const HEADER_CLIP_TOP = 50;
   const FALLBACK_SIDEBAR_TOP = 320;
-  const PROFILE_SAFE_BOTTOM_GUTTER = 80;
-  const PROFILE_BAR_PADDING = 20;
+  const PROFILE_SAFE_BOTTOM_GUTTER = 56;
+  const PROFILE_BAR_PADDING = 8;
 
   function normalizeSpace(value) {
     return String(value ?? '').replace(/\s+/gu, ' ').trim();
@@ -118,6 +118,15 @@
       && rect.left >= navRight
       && rect.top >= 0
       && rect.top < CHAT_HEADER_BOTTOM;
+  }
+
+  function selectNativeRenameInput(candidates, activeElement = null) {
+    const enabled = [...(candidates ?? [])].filter(
+      (element) => element && !element.disabled && !element.hasAttribute?.('disabled'),
+    );
+    if (!enabled.length) return null;
+    if (activeElement && enabled.includes(activeElement)) return activeElement;
+    return enabled.find((element) => String(element.value ?? '').length > 0) ?? enabled[0];
   }
 
   // The conversation body: right of the sidebar, below the header, above the composer.
@@ -529,6 +538,111 @@
     return parts.join('\n');
   }
 
+  function extractThreadLabelFromPayload(payload) {
+    if (!payload) return null;
+    let obj = payload;
+    if (typeof obj === 'string') {
+      try {
+        obj = JSON.parse(obj);
+      } catch {
+        return null;
+      }
+    }
+    if (!obj || typeof obj !== 'object') return null;
+    for (const candidate of [obj.label, obj.thread?.label, obj.title, obj.name]) {
+      if (typeof candidate === 'string') {
+        const normalized = normalizeSpace(candidate);
+        if (normalized) return normalized;
+      }
+    }
+    return null;
+  }
+
+  function threadLabelRequest(input, init = null) {
+    try {
+      const raw = typeof input === 'string' || input instanceof URL ? String(input) : input?.url;
+      if (!raw) return null;
+      const base = typeof location !== 'undefined' && location?.href ? location.href : 'https://app.zapia.com';
+      const url = new URL(raw, base);
+      const match = url.pathname.match(/\/api\/v1\/threads\/([^/]+)\/label$/u);
+      if (!match) return null;
+      const threadId = decodeURIComponent(match[1]);
+      if (!threadId) return null;
+      return {
+        threadId,
+        label: extractThreadLabelFromPayload(init?.body),
+      };
+    } catch {
+      return null;
+    }
+  }
+
+  function pageCursorsForThreadIds(pages, threadIds) {
+    const wanted = new Set([...(threadIds ?? [])].filter(Boolean));
+    if (!wanted.size || !(pages instanceof Map)) return [];
+    const seen = new Set();
+    const cursors = [];
+    for (const page of pages.values()) {
+      if (!Array.isArray(page?.threads)) continue;
+      if (!page.threads.some((thread) => wanted.has(thread?.id))) continue;
+      if (seen.has(page.before)) continue;
+      seen.add(page.before);
+      cursors.push(page.before);
+    }
+    return cursors;
+  }
+
+  function updateCachedThreadLabel(pages, { threadId = null, previousTitle = null, nextTitle }) {
+    const label = normalizeSpace(nextTitle);
+    if (!label || !(pages instanceof Map)) return { updated: false, cursors: [] };
+    const cursors = [];
+    const seenCursors = new Set();
+    const addCursor = (cursor) => {
+      if (seenCursors.has(cursor)) return;
+      seenCursors.add(cursor);
+      cursors.push(cursor);
+    };
+
+    if (threadId) {
+      let updated = false;
+      for (const page of pages.values()) {
+        if (!Array.isArray(page?.threads)) continue;
+        let pageChanged = false;
+        const nextThreads = page.threads.map((thread) => {
+          if (thread?.id !== threadId) return thread;
+          addCursor(page.before);
+          if (thread.label === label) return thread;
+          pageChanged = true;
+          updated = true;
+          return { ...thread, label };
+        });
+        if (pageChanged) page.threads = nextThreads;
+      }
+      return { updated, cursors };
+    }
+
+    if (!previousTitle) return { updated: false, cursors: [] };
+    const prevKey = matchKey(previousTitle);
+    if (!prevKey) return { updated: false, cursors: [] };
+    const matches = [];
+    for (const page of pages.values()) {
+      if (!Array.isArray(page?.threads)) continue;
+      for (let index = 0; index < page.threads.length; index += 1) {
+        if (matchKey(page.threads[index]?.label) === prevKey) {
+          matches.push({ page, index });
+        }
+      }
+    }
+    if (matches.length !== 1) return { updated: false, cursors: [] };
+    const { page, index } = matches[0];
+    addCursor(page.before);
+    if (page.threads[index].label === label) return { updated: false, cursors };
+    const nextThreads = page.threads.slice();
+    nextThreads[index] = { ...nextThreads[index], label };
+    page.threads = nextThreads;
+    return { updated: true, cursors };
+  }
+
   // Cached thread keys that the server no longer lists. The special home and
   // notifications threads are not part of the regular list and are never stale.
   function findStaleThreadIds(cacheKeys, serverIds) {
@@ -828,7 +942,12 @@
         .map((key) => [key, stored.view?.[key] === true]));
       const panel = { minimized: stored.panel?.minimized === true };
       const copy = { includeActivity: stored.copy?.includeActivity === true };
-      const notifications = { autoHideInfo: stored.notifications?.autoHideInfo === true };
+      const notifications = {
+        autoHideInfo: stored.notifications?.autoHide === false ? false : true,
+        ...(typeof stored.notifications?.autoHide === 'boolean'
+          ? { autoHide: stored.notifications.autoHide }
+          : {}),
+      };
       const hiddenChats = Array.isArray(stored.hiddenChats)
         ? stored.hiddenChats
             .map((item) => (typeof item === 'string' ? { id: item, title: item } : item))
@@ -915,8 +1034,31 @@
 
   function safeProfileTop(detectedProfileTop, height, gutter = PROFILE_SAFE_BOTTOM_GUTTER) {
     if (!Number.isFinite(height) || height <= 0) return 0;
-    const detectedTop = Number.isFinite(detectedProfileTop) ? detectedProfileTop : height;
-    return Math.min(detectedTop, Math.max(0, height - gutter));
+    if (Number.isFinite(detectedProfileTop) && detectedProfileTop > 0 && detectedProfileTop < height) {
+      return detectedProfileTop;
+    }
+    return Math.max(0, height - gutter);
+  }
+
+  function isFooterProfileButtonRect(rect, navRect) {
+    return Boolean(
+      rect
+      && navRect
+      && Number.isFinite(rect.left)
+      && Number.isFinite(rect.top)
+      && Number.isFinite(rect.bottom)
+      && Number.isFinite(rect.height)
+      && Number.isFinite(navRect.left)
+      && Number.isFinite(navRect.top)
+      && Number.isFinite(navRect.bottom)
+      && Number.isFinite(navRect.height)
+      && navRect.height > 0
+      && rect.left > navRect.left + 5
+      && rect.height >= 24
+      && rect.height <= 96
+      && rect.top >= navRect.top + navRect.height * 0.5
+      && rect.bottom <= navRect.bottom + 2,
+    );
   }
 
   function pointInChatViewport(viewport, clientX, clientY) {
@@ -1957,7 +2099,9 @@
 
   const NOTIFICATION_HISTORY_LIMIT = 50;
   const MAX_VISIBLE_TOASTS = 3;
-  const INFO_TOAST_DURATION_MS = 4500;
+  const INFO_TOAST_DURATION_MS = 4000;
+  const WARNING_TOAST_DURATION_MS = 6000;
+  const ERROR_TOAST_DURATION_MS = 8000;
   const COPY_FEEDBACK_DURATION_MS = 1800;
 
   function notificationSeverityMeta(kind) {
@@ -2104,7 +2248,7 @@
     doc,
     win = null,
     createButton,
-    initialAutoHideInfo = false,
+    initialAutoHideInfo = true,
     onAutoHideInfoChange = () => {},
     onStateChange = () => {},
     protectSurface = () => {},
@@ -2313,7 +2457,7 @@
     }
 
     function startNoticeTimer(record) {
-      if (!record || record.meta.isAssertive || !autoHideInfo) return;
+      if (!record || !autoHideInfo) return;
       record.timer?.cancel();
       record.timer = createPausableTimer(
         () => dismissNotice(record.id),
@@ -2471,8 +2615,14 @@
       history = [entry, ...history].slice(0, NOTIFICATION_HISTORY_LIMIT);
       announce(text, meta);
 
-      const durationMs = options.durationMs
-        ?? (entry.variant === 'copy-feedback' ? COPY_FEEDBACK_DURATION_MS : INFO_TOAST_DURATION_MS);
+      const defaultDurationMs = entry.variant === 'copy-feedback'
+        ? COPY_FEEDBACK_DURATION_MS
+        : meta.kind === 'error'
+          ? ERROR_TOAST_DURATION_MS
+          : meta.kind === 'warning'
+            ? WARNING_TOAST_DURATION_MS
+            : INFO_TOAST_DURATION_MS;
+      const durationMs = options.durationMs ?? defaultDurationMs;
 
       const record = {
         id,
@@ -2496,7 +2646,7 @@
       if (entry.variant !== 'copy-feedback') {
         syncToastStack();
       }
-      if (!meta.isAssertive && autoHideInfo) {
+      if (autoHideInfo) {
         startNoticeTimer(record);
       }
 
@@ -2511,7 +2661,6 @@
       autoHideInfo = next;
       onAutoHideInfoChange(autoHideInfo);
       for (const record of activeNotices.values()) {
-        if (record.meta.isAssertive) continue;
         if (autoHideInfo) {
           startNoticeTimer(record);
         } else {
@@ -2828,7 +2977,6 @@
       .zapia-manager-sidebar.is-minimized { height: auto !important; overflow: visible; border: 0; border-right: 1px solid transparent; background: transparent; pointer-events: none !important; }
       .zapia-manager-sidebar.is-minimized .zapia-manager-panel-heading { justify-content: flex-end; }
       .zapia-manager-sidebar.is-minimized .zapia-manager-panel-heading-copy,
-      .zapia-manager-sidebar.is-minimized .zapia-manager-notifications-trigger,
       .zapia-manager-sidebar.is-minimized .zapia-manager-settings-trigger { display: none; }
       .zapia-manager-sidebar.is-minimized .zapia-manager-panel-heading-actions,
       .zapia-manager-sidebar.is-minimized .zapia-manager-minimize-trigger { pointer-events: auto !important; }
@@ -2837,18 +2985,6 @@
       .zapia-manager-panel-heading-copy span { font-size: 11px; color: #a4abaa; }
       .zapia-manager-panel-heading { flex: 0 0 auto; display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 2px 22px 14px 12px; min-block-size: 32px; }
       .zapia-manager-panel-heading-actions { display: flex; align-items: center; gap: 4px; flex: 0 0 auto; }
-      .zapia-manager-notifications-trigger {
-        position: relative; display: inline-flex; align-items: center; justify-content: center;
-        inline-size: 26px; block-size: 26px; min-block-size: 26px; padding: 0;
-        border: 1px solid transparent; border-radius: 6px; color: #b3baba;
-      }
-      .zapia-manager-notifications-trigger.is-open { background: #292a2d; border-color: var(--zm-border-control); color: #f2f3f3; }
-      .zapia-manager-notifications-badge {
-        position: absolute; top: -3px; right: -4px; display: inline-flex; align-items: center; justify-content: center;
-        min-inline-size: 16px; block-size: 16px; padding: 0 4px; box-sizing: border-box;
-        border-radius: 999px; background: #790007; border: 1px solid #ff7a6e;
-        color: #ffdad6; font-size: 10px; font-weight: 600; line-height: 1;
-      }
       .zapia-manager-filters { flex: 0 0 auto; display: flex; flex-direction: column; gap: 6px; padding: 0 10px 8px; border-bottom: 1px solid #292b2b; }
       .zapia-manager-search-row { display: flex; align-items: center; gap: 6px; min-inline-size: 0; }
       .zapia-manager-search-field { position: relative; flex: 1 1 auto; display: flex; align-items: center; min-inline-size: 0; }
@@ -2860,8 +2996,8 @@
       .zapia-manager-filter-unread-group { display: inline-flex; align-items: center; gap: 5px; max-inline-size: 100%; }
       .zapia-manager-filter-separator { inline-size: 1px; block-size: 14px; background: #373b3b; flex: 0 0 auto; }
       .zapia-manager-filter { display: inline-flex; align-items: center; justify-content: center; gap: 4px; min-inline-size: 0; max-inline-size: 100%; font-size: 11px; line-height: 1.2; min-block-size: 24px; padding: 3px 8px; border-radius: 999px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-      .zapia-manager-filter.is-active { background: #24443d; border-color: #34a38d; color: #e9fffa; font-weight: 700; box-shadow: inset 0 -2px 0 0 #5eead4; }
-      .zapia-manager-filter.is-active::before { content: '\\2713'; font-size: 11px; line-height: 1; }
+      .zapia-manager-filter.is-active { background: #1e5b50; border-color: #5eead4; color: #f4fffe; font-weight: 700; box-shadow: inset 0 0 0 1px #5eead4, inset 0 -2px 0 0 #99f6e4; }
+      .zapia-manager-filter.is-active:hover:not(:disabled) { background: #246d60; border-color: #71f8e4; }
       .zapia-manager-search-input { box-sizing: border-box; inline-size: 100%; min-inline-size: 0; min-block-size: 26px; border: 1px solid var(--zm-border-control); border-radius: 6px; background: var(--zm-surface-field); color: inherit; font: 12px/1.35 Inter, system-ui, sans-serif; padding: 4px 26px 4px 8px; }
       .zapia-manager-search-clear { position: absolute; inset-inline-end: 2px; border: 0; background: transparent; color: #a4abaa; min-block-size: 24px; min-inline-size: 24px; padding: 0; font-size: 13px; line-height: 1; display: inline-flex; align-items: center; justify-content: center; }
       .zapia-manager-search-clear[hidden] { display: none; }
@@ -2956,21 +3092,20 @@
       .zapia-manager-settings-hidden-list { display: grid; gap: 6px; max-block-size: 140px; overflow: auto; }
       .zapia-manager-settings-hidden-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; font-size: 12px; padding: 3px 0; border-bottom: 1px dashed #2a2e2e; }
       .zapia-manager-settings-hidden-row span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-inline-size: 200px; }
-      .zapia-manager-toast-region { position: fixed; z-index: 2147483647 !important; right: 16px; bottom: 16px; display: grid; gap: 6px; max-inline-size: min(420px, calc(100vw - 32px)); pointer-events: none; }
-      .zapia-manager-toast-container,
-      .zapia-manager-toast-stack {
+      .zapia-manager-toast-region { position: fixed; z-index: 2147483647 !important; right: 16px; bottom: 16px; display: grid; gap: 6px; max-inline-size: min(340px, calc(100vw - 32px)); pointer-events: none; }
+      .zapia-manager-toast-container {
         position: fixed; z-index: 2147483647 !important; right: 16px; bottom: 16px;
-        display: flex; flex-direction: column; gap: 10px;
-        inline-size: min(420px, calc(100vw - 32px));
+        display: flex; flex-direction: column; gap: 6px;
+        inline-size: min(340px, calc(100vw - 32px));
         pointer-events: none;
       }
       .zapia-manager-toast-controls {
         display: flex; align-items: center; justify-content: space-between; gap: 8px;
-        box-sizing: border-box; inline-size: 100%; padding: 8px 12px;
-        border-radius: 10px; border: 1px solid #3c4947;
+        box-sizing: border-box; inline-size: 100%; padding: 6px 10px;
+        border-radius: 8px; border: 1px solid #3c4947;
         background: #1b1b1f; color: #e3e2e6;
         box-shadow: 0 4px 16px rgba(0, 0, 0, 0.28);
-        font: 12px/1.35 Inter, system-ui, sans-serif;
+        font: 11px/1.3 Inter, system-ui, sans-serif;
         pointer-events: auto !important;
       }
       .zapia-manager-toast-overflow {
@@ -2986,17 +3121,17 @@
       .zapia-manager-toast-dismiss-all:hover:not(:disabled) { background: #292a2d; color: #e3e2e6; }
       .zapia-manager-toast-dismiss-all:focus-visible { outline: 2px solid #4fdbc8; outline-offset: 2px; }
       .zapia-manager-toast-stack {
-        display: flex; flex-direction: column; gap: 10px;
+        display: flex; flex-direction: column; gap: 6px;
         inline-size: 100%;
         pointer-events: none;
       }
       .zapia-manager-toast {
-        display: flex; align-items: flex-start; justify-content: space-between; gap: 12px;
-        box-sizing: border-box; inline-size: 100%; padding: 12px 14px;
-        border-radius: 10px; border: 1px solid #46464c;
+        display: flex; align-items: flex-start; justify-content: space-between; gap: 8px;
+        box-sizing: border-box; inline-size: 100%; padding: 8px 10px;
+        border-radius: 8px; border: 1px solid #46464c;
         background: #1f1f23; color: #e3e2e6;
         box-shadow: 0 8px 24px rgba(0, 0, 0, 0.45);
-        font: 13px/1.45 Inter, system-ui, sans-serif;
+        font: 12px/1.35 Inter, system-ui, sans-serif;
         pointer-events: auto !important;
       }
       .zapia-manager-toast:focus-visible { outline: 2px solid #e3e2e6; outline-offset: 2px; }
@@ -3016,8 +3151,8 @@
       .zapia-manager-notification-icon { flex: 0 0 auto; margin-top: 2px; }
       .zapia-manager-toast-actions { display: flex; align-items: center; gap: 6px; flex: 0 0 auto; }
       .zapia-manager-toast-action {
-        flex: 0 0 auto; min-block-size: 28px; padding: 4px 10px; border-radius: 6px;
-        font-size: 12px; font-weight: 600;
+        flex: 0 0 auto; min-block-size: 24px; padding: 2px 8px; border-radius: 6px;
+        font-size: 11px; font-weight: 600;
         border-color: #34a38d; color: #71f8e4; background: rgba(20, 108, 92, 0.25);
       }
       .zapia-manager-toast-action:hover:not(:disabled) { background: rgba(20, 108, 92, 0.45); color: #ffffff; }
@@ -3026,8 +3161,8 @@
       }
       .zapia-manager-toast-warning .zapia-manager-toast-action:hover:not(:disabled) { background: rgba(18, 19, 22, 0.55); }
       .zapia-manager-toast-dismiss {
-        flex: 0 0 auto; min-block-size: 28px; padding: 4px 10px; border-radius: 6px;
-        font-size: 12px; font-weight: 500;
+        flex: 0 0 auto; min-block-size: 24px; padding: 2px 8px; border-radius: 6px;
+        font-size: 11px; font-weight: 500;
         border-color: var(--zm-border-control); color: #c6c6cc; background: transparent;
       }
       .zapia-manager-toast-dismiss:hover:not(:disabled) { background: #292a2d; color: #e3e2e6; }
@@ -3215,6 +3350,7 @@
     isHoverActionLabel,
     isMenuButtonLabel,
     isChatHeaderControl,
+    selectNativeRenameInput,
     radarNavigationDirection,
     radarKeyboardAction,
     isRadarNavigationCandidate,
@@ -3228,6 +3364,7 @@
     sidebarPlacement,
     sidebarLayoutState,
     safeProfileTop,
+    isFooterProfileButtonRect,
     pointInChatViewport,
     rectanglesOverlap,
     selectRootChatRows,
@@ -3248,6 +3385,10 @@
     pinnedBetweenSections,
     excludeHiddenChats,
     threadListFromPages,
+    extractThreadLabelFromPayload,
+    threadLabelRequest,
+    pageCursorsForThreadIds,
+    updateCachedThreadLabel,
     findStaleThreadIds,
     mergeUnreadCounts,
     parseReplyStatus,
@@ -3580,6 +3721,8 @@
     syncLoopTimer = null;
     actionRefreshTimer = null;
     queuedThreadSync = null;
+    pendingRenames.clear();
+    activeActionCursors = null;
     browserTabTitleTimer = null;
     browserTabTitleScheduled = false;
     notificationCenter.dispose();
@@ -3892,6 +4035,38 @@
         detectedProfileTop = Math.min(detectedProfileTop, rect.top - PROFILE_BAR_PADDING);
       }
     }
+
+    if (detectedProfileTop === window.innerHeight) {
+      const scrollHost = nav.querySelector('flt-semantics-scroll-overflow')?.parentElement;
+      if (scrollHost) {
+        const scrollRect = scrollHost.getBoundingClientRect();
+        if (
+          Number.isFinite(scrollRect.bottom)
+          && scrollRect.bottom > HEADER_CLIP_TOP
+          && scrollRect.bottom < navRect.bottom
+        ) {
+          detectedProfileTop = Math.min(detectedProfileTop, scrollRect.bottom);
+        }
+      }
+
+      const directChildren = [...(nav.children ?? [])];
+      for (let i = directChildren.length - 1; i >= 0; i -= 1) {
+        const child = directChildren[i];
+        if (child.getAttribute?.('role') !== 'button') continue;
+        const label = normalizeSpace(
+          child.textContent
+          || child.getAttribute('aria-label')
+          || '',
+        );
+        if (isPrimaryNavigationLabel(label) || isNewChatLabel(label)) continue;
+        const childRect = child.getBoundingClientRect();
+        if (isFooterProfileButtonRect(childRect, navRect)) {
+          detectedProfileTop = Math.min(detectedProfileTop, childRect.top - PROFILE_BAR_PADDING);
+        }
+        break;
+      }
+    }
+
     const profileTop = safeProfileTop(detectedProfileTop, window.innerHeight);
 
     return {
@@ -4199,7 +4374,7 @@
       ...document.querySelectorAll(
         '[role="menu"], [data-radix-menu-content], [data-radix-popper-content-wrapper]',
       ),
-    ].filter(isVisible);
+    ].filter((menu) => !menu.closest?.('[data-zapia-manager-control]') && isVisible(menu));
   }
 
   function visibleSemanticMenuAction(pattern, buttonNodes = null) {
@@ -4236,22 +4411,19 @@
   }
 
   function nativeRenameInput() {
-    const dialog = [
+    const selector = 'input:not([disabled]):not([type="checkbox"]):not([type="radio"]):not([type="submit"]):not([type="button"]):not([type="hidden"]), textarea:not([disabled])';
+    const dialogs = [
       ...document.querySelectorAll(
         'dialog, [role="dialog"], [data-radix-dialog-content]',
       ),
-    ]
-      .filter(isVisible)
-      .find((candidate) =>
-        candidate.querySelector(
-          'input:not([type="checkbox"]):not([type="radio"]), textarea',
-        ),
-      );
+    ].filter((candidate) => !candidate.closest?.('[data-zapia-manager-control]') && isVisible(candidate));
 
-    if (dialog) {
-      return dialog.querySelector(
-        'input:not([type="checkbox"]):not([type="radio"]), textarea',
+    for (const dialog of dialogs) {
+      const inputs = [...dialog.querySelectorAll(selector)].filter(
+        (el) => !el.disabled && !el.hasAttribute?.('disabled') && isVisible(el),
       );
+      const selected = selectNativeRenameInput(inputs, document.activeElement);
+      if (selected) return selected;
     }
 
     const focused = document.activeElement;
@@ -4261,6 +4433,8 @@
         focused instanceof HTMLInputElement
         || focused instanceof HTMLTextAreaElement
       )
+      && !focused.disabled
+      && !focused.hasAttribute?.('disabled')
       && isVisible(focused)
       && !focused.closest('[data-zapia-manager-control]')
     ) {
@@ -4325,6 +4499,8 @@
   }
 
   function setInputValue(input, value) {
+    const nextValue = String(value ?? '');
+    input.focus?.();
     const prototype = input instanceof HTMLTextAreaElement
       ? HTMLTextAreaElement.prototype
       : HTMLInputElement.prototype;
@@ -4334,38 +4510,55 @@
       'value',
     )?.set;
 
-    setter?.call(input, value);
+    setter?.call(input, nextValue);
+    try {
+      input.selectionStart = nextValue.length;
+      input.selectionEnd = nextValue.length;
+    } catch {
+      // Non-text inputs do not expose selection offsets.
+    }
 
-    input.dispatchEvent(new Event('input', { bubbles: true }));
+    input.dispatchEvent(
+      typeof InputEvent === 'function'
+        ? new InputEvent('input', { bubbles: true, inputType: 'insertText', data: nextValue })
+        : new Event('input', { bubbles: true }),
+    );
     input.dispatchEvent(new Event('change', { bubbles: true }));
   }
 
   function visibleSaveAction() {
+    const isEnabledButton = (button) => (
+      button
+      && !button.disabled
+      && button.getAttribute?.('aria-disabled') !== 'true'
+    );
     const htmlAction = [
       ...document.querySelectorAll(
         'dialog, [role="dialog"], [data-radix-dialog-content]',
       ),
     ]
-      .filter(isVisible)
+      .filter((dialog) => !dialog.closest?.('[data-zapia-manager-control]') && isVisible(dialog))
       .flatMap((dialog) => [
         ...dialog.querySelectorAll(
           'button, [role="button"]',
         ),
       ])
       .find((button) => {
+        if (!isEnabledButton(button)) return false;
         const label = normalizeSpace(
           button.textContent
           || button.getAttribute('aria-label'),
         );
 
-        return /^(?:salvar|save|confirmar|confirm)$/i.test(label)
+        return /^(?:salvar|save|confirmar|confirm|ok)$/i.test(label)
           && !DELETE_PATTERN.test(label);
       });
 
-    return htmlAction
-      ?? semanticButton(
-        /^(?:salvar|save|confirmar|confirm|ok)$/i,
-      );
+    if (htmlAction) return htmlAction;
+    const semanticAction = semanticButton(
+      /^(?:salvar|save|confirmar|confirm|ok)$/i,
+    );
+    return isEnabledButton(semanticAction) ? semanticAction : null;
   }
 
   const notificationCenter = createNotificationCenter({
@@ -4376,20 +4569,19 @@
         ? textButton(label, title, handler)
         : iconButton('', title, handler)
     ),
-    initialAutoHideInfo: preferences.notifications?.autoHideInfo === true,
+    initialAutoHideInfo: preferences.notifications?.autoHideInfo !== false,
     onAutoHideInfoChange: (enabled) => {
       savePreferences(
         {
           ...preferences,
-          notifications: { ...preferences.notifications, autoHideInfo: Boolean(enabled) },
+          notifications: {
+            ...preferences.notifications,
+            autoHideInfo: Boolean(enabled),
+            autoHide: Boolean(enabled),
+          },
         },
         window.localStorage,
       );
-    },
-    onStateChange: () => {
-      if (document.querySelector('[data-zapia-manager-panel]')) {
-        renderManagerPanel();
-      }
     },
     protectSurface: (element) => protectManagedSurface(element),
     setTimeoutFn: (callback, delay) => later(callback, delay),
@@ -4706,7 +4898,7 @@
   }
 
   // Opens the chat's native rename dialog and saves whatever `transform` makes of its title.
-  async function applyRename(row, transform) {
+  async function applyRename(row, transform, { threadId = null } = {}) {
     if (row) {
       await openNativeActions(row);
     } else {
@@ -4725,29 +4917,45 @@
       'the native rename dialog',
     );
 
-    const saveAction = visibleSaveAction();
-
-    if (!input || !saveAction) {
-      throw new Error(
-        'The native rename dialog does not expose a safe text input and save button.',
-      );
-    }
-
-    setInputValue(input, transform(input.value));
+    const previousTitle = input.value;
+    const nextTitle = transform(previousTitle);
+    setInputValue(input, nextTitle);
+    await nextFrame();
+    const saveAction = await waitFor(
+      visibleSaveAction,
+      'the native rename save button',
+    );
     saveAction.click();
 
     await waitFor(
       () => !input.isConnected || !isVisible(input),
       'the native rename dialog to close',
     );
+
+    const resolvedThreadId = threadId
+      ?? (!row ? new URL(location.href).searchParams.get('pulsusNumber') : null);
+    const cursors = applyOptimisticThreadRename({
+      threadId: resolvedThreadId,
+      previousTitle,
+      nextTitle,
+    });
+    if (activeActionCursors) {
+      for (const cursor of cursors) activeActionCursors.add(cursor);
+    }
+    return {
+      threadId: resolvedThreadId,
+      previousTitle,
+      nextTitle,
+      cursors,
+    };
   }
 
-  function applyPrefix(row, prefix) {
-    return applyRename(row, (title) => withPrefix(title, prefix));
+  function applyPrefix(row, prefix, options = {}) {
+    return applyRename(row, (title) => withPrefix(title, prefix), options);
   }
 
-  function removeManagedPrefix(row) {
-    return applyRename(row, (title) => stripManagedPrefix(title).trimStart());
+  function removeManagedPrefix(row, options = {}) {
+    return applyRename(row, (title) => stripManagedPrefix(title).trimStart(), options);
   }
 
   // A control over the open chat that applies the latest suggested title or id.
@@ -5927,18 +6135,17 @@
     chatListVersion += 1;
 
     try {
-      if (!getChatViewport()?.nav) {
-        if (apiSession) {
-          if (!activeThreadSync) {
-            chainAttempts = 0;
-            lastThreadListRefresh = 0;
-          }
-          await fetchThreadChain();
-          reconcileCatalogue({ allowDuringScan: true });
+      if (apiSession) {
+        if (!activeThreadSync) {
+          chainAttempts = 0;
+          lastThreadListRefresh = 0;
         }
+        await fetchThreadChain({ incremental: false, resetAttempts: true });
+        reconcileCatalogue({ allowDuringScan: true });
         return;
       }
 
+      if (!getChatViewport()?.nav) return;
 
       await scrollSidebarToTop();
 
@@ -5995,13 +6202,23 @@
     }
 
     chatActionDepth += 1;
+    const actionCursors = new Set();
+    const previousActionCursors = activeActionCursors;
+    activeActionCursors = actionCursors;
     renderManagerPanel();
 
     try {
       await task();
     } finally {
+      activeActionCursors = previousActionCursors;
       chatActionDepth -= 1;
-      if (refresh) refreshAfterAction();
+      reconcileCatalogue();
+      const collectedCursors = [...actionCursors];
+      if (refresh) {
+        refreshAfterAction({
+          targetCursors: collectedCursors.length ? collectedCursors : null,
+        });
+      }
       renderManagerPanel();
     }
   }
@@ -6030,6 +6247,12 @@
     queueFromSelection();
     if (!deletionQueue.length) throw new Error('Select at least one chat.');
     const ids = [...deletionQueue];
+    const affectedThreadIds = ids
+      .map((id) => {
+        const chat = knownChats.find((candidate) => candidate.id === id);
+        return chat?.threadId ?? (chat ? threadIdsForTitle(chat.title)[0] : null);
+      })
+      .filter(Boolean);
     const failed = [];
     let done = 0;
 
@@ -6059,7 +6282,8 @@
       deletionQueue = [];
     }
 
-    refreshAfterAction();
+    const cursors = pageCursorsForThreadIds(threadPages, affectedThreadIds);
+    refreshAfterAction({ targetCursors: cursors.length ? cursors : null });
     const result = summarizeBatch(pastTense, ids.length, done, failed);
     const toastOptions = failed.length
       ? {
@@ -6729,21 +6953,6 @@
     headingCopy.append(title, document.createTextNode(' '), summary);
     const headingActions = document.createElement('div');
     headingActions.className = 'zapia-manager-panel-heading-actions';
-    const notificationsTrigger = iconButton(
-      '',
-      'Notifications',
-      () => notificationCenter.toggleDrawer(),
-      {
-        className: 'zapia-manager-notifications-trigger',
-        focusKey: 'panel:notifications',
-        aria: {
-          expanded: 'false',
-          controls: notificationCenter.DRAWER_ID,
-        },
-      },
-    );
-    notificationsTrigger.firstChild?.remove?.();
-    notificationsTrigger.append(createNotificationIcon(document, 'bell'));
     const settingsBtn = iconButton('⚙', 'Zapia Manager settings', configurePreferences, {
       className: 'zapia-manager-settings-trigger',
       focusKey: 'panel:settings',
@@ -6752,7 +6961,7 @@
       className: 'zapia-manager-minimize-trigger',
       focusKey: 'panel:minimize',
     });
-    headingActions.append(notificationsTrigger, settingsBtn, minimizeBtn);
+    headingActions.append(settingsBtn, minimizeBtn);
     heading.append(headingCopy, headingActions);
 
     const staleNotice = document.createElement('div');
@@ -6943,9 +7152,6 @@
       panel,
       heading,
       summary,
-      notificationsTrigger,
-      notificationsBadge: null,
-      lastNotificationKey: null,
       settingsBtn,
       minimizeBtn,
       staleNotice,
@@ -7162,31 +7368,6 @@
       panel.classList.toggle('is-minimized', minimized);
       panel.classList.toggle('is-animations-paused', preferences.view.pauseAnimations);
       syncSidebarWheelGuard();
-
-      const notificationState = notificationCenter.getState();
-      const notificationKey = `${notificationState.drawerOpen}|${notificationState.historyCount}|${notificationState.historyVersion}`;
-      if (shell.lastNotificationKey !== notificationKey) {
-        const triggerLabel = notificationState.historyCount
-          ? `Notifications (${notificationState.historyCount})`
-          : 'Notifications';
-        shell.notificationsTrigger.title = triggerLabel;
-        shell.notificationsTrigger.setAttribute('aria-label', triggerLabel);
-        shell.notificationsTrigger.setAttribute('aria-expanded', String(notificationState.drawerOpen));
-        shell.notificationsTrigger.classList.toggle('is-open', notificationState.drawerOpen);
-        if (notificationState.historyCount > 0) {
-          if (!shell.notificationsBadge) {
-            const badge = document.createElement('span');
-            badge.className = 'zapia-manager-notifications-badge';
-            shell.notificationsTrigger.append(badge);
-            shell.notificationsBadge = badge;
-          }
-          shell.notificationsBadge.textContent = String(notificationState.historyCount);
-        } else if (shell.notificationsBadge) {
-          shell.notificationsBadge.remove();
-          shell.notificationsBadge = null;
-        }
-        shell.lastNotificationKey = notificationKey;
-      }
 
       const summaryText = batchProgress ? `${batchProgress}…` : chatScanRunning ? 'Loading…'
         : selectedChatIds.size ? `${selectedChatIds.size} selected`
@@ -7496,7 +7677,7 @@
 
   // After an action the server list is the quick way to see new titles and removals; a full
   // sidebar scroll is only the fallback when no session has been captured yet.
-  function refreshAfterAction({ isChangeVisible = null } = {}) {
+  function refreshAfterAction({ isChangeVisible = null, targetCursors = null } = {}) {
     if (!apiSession) {
       scheduleChatRescan();
       return;
@@ -7510,11 +7691,16 @@
     const baselineSignature = threadListSignature(threadPages);
     const hasObservedChange = () => {
       if (typeof isChangeVisible === 'function') return Boolean(isChangeVisible());
+      const now = Date.now();
+      for (const [id, pending] of pendingRenames.entries()) {
+        if (now >= pending.until) pendingRenames.delete(id);
+      }
+      if (pendingRenames.size > 0) return false;
       const currentSignature = threadListSignature(threadPages);
       return currentSignature !== null && currentSignature !== baselineSignature;
     };
 
-    void requestThreadChain({ force: true, incremental: true, trailing: true })
+    void requestThreadChain({ force: true, incremental: true, trailing: true, targetCursors })
       .finally(() => {
         if (lifetime.signal.aborted || generation !== actionRefreshGeneration) return;
         if (hasObservedChange()) return;
@@ -7522,19 +7708,22 @@
         actionRefreshTimer = later(() => {
           actionRefreshTimer = null;
           if (generation !== actionRefreshGeneration || hasObservedChange()) return;
-          void requestThreadChain({ force: true, incremental: true, trailing: true });
+          void requestThreadChain({ force: true, incremental: true, trailing: true, targetCursors });
         }, 3000);
       });
   }
 
   async function rediscoverAndApply(id, prefix) {
-    await applyPrefix(await openChatForAction(id), prefix);
+    const chat = knownChats.find((candidate) => candidate.id === id);
+    const threadId = chat?.threadId ?? (chat ? threadIdsForTitle(chat.title)[0] : null);
+    await applyPrefix(await openChatForAction(id), prefix, { threadId });
   }
 
   async function rediscoverAndRemovePrefix(id) {
     const chat = knownChats.find((candidate) => candidate.id === id);
     if (chat && !hasManagedPrefix(chat.title)) return;
-    await removeManagedPrefix(await openChatForAction(id));
+    const threadId = chat?.threadId ?? (chat ? threadIdsForTitle(chat.title)[0] : null);
+    await removeManagedPrefix(await openChatForAction(id), { threadId });
   }
 
   async function rediscoverAndDelete(id) {
@@ -7807,6 +7996,8 @@
   }
 
   const threadPages = new Map();
+  const pendingRenames = new Map();
+  let activeActionCursors = null;
   let unreadByThreadId = new Map();
   let unreadVersion = 0;
   let titleIndexCache = null;
@@ -7910,20 +8101,74 @@
       },
     );
     if (!request.unreadOnly) {
+      const now = Date.now();
       threadPages.set(request.before, {
         before: request.before,
         nextCursor: body.next_cursor ?? null,
         hasMore: body.has_more === true,
-        threads: received.map((thread) => ({
-          id: thread.id,
-          label: typeof thread.label === 'string' ? thread.label : '',
-          pinned: (body.threads_pinned ?? []).some((pinned) => pinned?.id === thread.id),
-          createdAt: typeof thread.created_at === 'string' ? thread.created_at : '',
-        })),
+        threads: received.map((thread) => {
+          let label = typeof thread.label === 'string' ? thread.label : '';
+          const pending = pendingRenames.get(thread.id);
+          if (pending) {
+            if (now < pending.until) {
+              if (matchKey(label) === matchKey(pending.label)) {
+                pendingRenames.delete(thread.id);
+              } else {
+                label = pending.label;
+              }
+            } else {
+              pendingRenames.delete(thread.id);
+            }
+          }
+          return {
+            id: thread.id,
+            label,
+            pinned: (body.threads_pinned ?? []).some((pinned) => pinned?.id === thread.id),
+            createdAt: typeof thread.created_at === 'string' ? thread.created_at : '',
+          };
+        }),
       });
       return { recorded: true, updatedPages: true };
     }
     return { recorded: true, updatedPages: false };
+  }
+
+  function applyOptimisticThreadRename({ threadId = null, previousTitle = null, nextTitle }) {
+    const label = normalizeSpace(nextTitle);
+    if (!label) return [];
+    if (threadId) {
+      pendingRenames.set(threadId, { label, until: Date.now() + 5000 });
+    }
+    const { updated, cursors } = updateCachedThreadLabel(threadPages, {
+      threadId,
+      previousTitle,
+      nextTitle: label,
+    });
+    if (updated) {
+      titleIndexCache = null;
+      threadsVersion += 1;
+    } else if (knownChats.length) {
+      let targetIndex = -1;
+      if (threadId) {
+        targetIndex = knownChats.findIndex((chat) => chat.threadId === threadId);
+      } else if (previousTitle) {
+        const prevKey = matchKey(previousTitle);
+        const matches = [];
+        for (let i = 0; i < knownChats.length; i += 1) {
+          if (matchKey(knownChats[i].title) === prevKey) matches.push(i);
+        }
+        if (matches.length === 1) targetIndex = matches[0];
+      }
+      if (targetIndex >= 0) {
+        const target = knownChats[targetIndex];
+        const nextId = `text:${label}`;
+        const nextList = knownChats.slice();
+        nextList[targetIndex] = { ...target, id: nextId, title: label };
+        setKnownChats(nextList);
+        if (activeCatalogueId === target.id) activeCatalogueId = nextId;
+      }
+    }
+    return cursors;
   }
 
   function recordThreadsPages(entries) {
@@ -8097,7 +8342,7 @@
   let chainAttempts = 0;
 
   // At most three tries in a row, so a list that never completes cannot cause endless polling.
-  function requestThreadChain({ force = false, incremental = true, trailing = false } = {}) {
+  function requestThreadChain({ force = false, incremental = true, trailing = false, targetCursors = null } = {}) {
     if (lifetime.signal.aborted || !apiSession) return Promise.resolve();
     if (activeThreadSync && !trailing) return activeThreadSync;
     if (!force && (chainAttempts >= 3 || Date.now() - lastThreadListRefresh <= 5000)) {
@@ -8105,6 +8350,7 @@
     }
     if (!force) chainAttempts += 1;
     return fetchThreadChain({
+      targetCursors,
       incremental,
       trailing,
       resetAttempts: force,
@@ -8215,7 +8461,13 @@
     setKnownChats(next);
     reconciledKey = `${chatListVersion}:${threadsVersion}`;
     pruneSelection();
-    if (activeCatalogueId && !next.some((chat) => chat.id === activeCatalogueId)) activeCatalogueId = null;
+    if (activeCatalogueId && !next.some((chat) => chat.id === activeCatalogueId)) {
+      const previousActive = knownChats.find((chat) => chat.id === activeCatalogueId);
+      const renamedActive = previousActive?.threadId
+        ? next.find((chat) => chat.threadId === previousActive.threadId)
+        : null;
+      activeCatalogueId = renamedActive ? renamedActive.id : null;
+    }
     renderManagerPanel();
   }
 
@@ -8371,6 +8623,27 @@
         promise
           .then((response) => (response.ok ? response.clone().json() : null))
           .then((body) => recordThreadsPage(request, body))
+          .catch(() => {});
+      }
+      const labelReq = threadLabelRequest(args[0], args[1]);
+      if (labelReq) {
+        promise
+          .then(async (response) => {
+            if (!response.ok || lifetime.signal.aborted) return;
+            const responseBody = await response.clone().json().catch(() => null);
+            const nextLabel = labelReq.label || extractThreadLabelFromPayload(responseBody);
+            const cursors = nextLabel
+              ? applyOptimisticThreadRename({ threadId: labelReq.threadId, nextTitle: nextLabel })
+              : pageCursorsForThreadIds(threadPages, [labelReq.threadId]);
+            if (nextLabel) {
+              reconcileCatalogue();
+              if (panelShell) renderManagerPanel();
+            }
+            const targetCursors = cursors.length
+              ? cursors
+              : pageCursorsForThreadIds(threadPages, [labelReq.threadId]);
+            refreshAfterAction({ targetCursors: targetCursors.length ? targetCursors : null });
+          })
           .catch(() => {});
       }
       return promise;
