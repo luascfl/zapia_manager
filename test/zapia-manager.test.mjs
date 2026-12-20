@@ -40,13 +40,6 @@ test('only configured labels are accepted', () => {
   assert.throws(() => manager.withPrefix('Alice', '🔴 '), /Unsupported Zapia label/);
 });
 
-test('a delete candidate is safe only in a native menu', () => {
-  assert.equal(manager.canActivateDeleteCandidate({ containerRole: 'menu', label: 'Excluir chat' }), true);
-  assert.equal(manager.canActivateDeleteCandidate({ containerRole: 'menu', label: 'Delete conversation' }), true);
-  assert.equal(manager.canActivateDeleteCandidate({ containerRole: 'dialog', label: 'Excluir chat' }), false);
-  assert.equal(manager.canActivateDeleteCandidate({ containerRole: 'menu', label: 'Salvar' }), false);
-});
-
 test('current-chat shortcuts accept both Alt and Alt+Shift chords while rejecting unmodified or browser keys', () => {
   assert.equal(manager.currentChatShortcut({ altKey: true, shiftKey: false, ctrlKey: false, metaKey: false, repeat: false, code: 'KeyC' }), 'prefix-check');
   assert.equal(manager.currentChatShortcut({ altKey: true, shiftKey: true, ctrlKey: false, metaKey: false, repeat: false, code: 'KeyC' }), 'prefix-check');
@@ -58,18 +51,22 @@ test('current-chat shortcuts accept both Alt and Alt+Shift chords while rejectin
   assert.equal(manager.currentChatShortcut({ altKey: true, shiftKey: false, ctrlKey: false, metaKey: false, repeat: true, code: 'KeyX' }), null);
 });
 
-test('shortcut configuration parses only modified supported keys', () => {
-  assert.deepEqual(manager.parseShortcut('Alt+Shift+Y'), { ctrlKey: false, altKey: true, shiftKey: true, metaKey: false, code: 'KeyY' });
-  assert.equal(manager.parseShortcut('Y'), null);
-  assert.equal(manager.parseShortcut('Alt+Shift+Escape'), null);
-});
-
 test('reserved browser shortcuts are rejected while custom chords are accepted', () => {
-  for (const chord of ['Alt+F4', 'Ctrl+W']) {
-    assert.ok(manager.shortcutValidationError(manager.parseShortcut(chord)));
+  const reserved = [
+    { ctrlKey: false, altKey: true, shiftKey: false, metaKey: false, code: 'F4' },
+    { ctrlKey: true, altKey: false, shiftKey: false, metaKey: false, code: 'KeyW' },
+  ];
+  for (const chord of reserved) {
+    assert.ok(manager.shortcutValidationError(chord));
   }
-  assert.equal(manager.shortcutValidationError(manager.parseShortcut('Alt+Shift+C')), null);
-  assert.equal(manager.shortcutValidationError(manager.parseShortcut('Alt+C')), null);
+  assert.equal(
+    manager.shortcutValidationError({ ctrlKey: false, altKey: true, shiftKey: true, metaKey: false, code: 'KeyC' }),
+    null,
+  );
+  assert.equal(
+    manager.shortcutValidationError({ ctrlKey: false, altKey: true, shiftKey: false, metaKey: false, code: 'KeyC' }),
+    null,
+  );
 });
 
 test('shortcut inputs pass through Tab, Shift+Tab, Escape, and bare modifiers while capturing chords and invalid keys', () => {
@@ -406,13 +403,6 @@ test('filters follow configured emoji changes rather than the default palette', 
   assert.equal(manager.chatMatchesFilter('🟡 Work', 'prefix-1', custom), false);
 });
 
-test('active filters combine with OR and an empty set shows everything', () => {
-  const chats = [{ id: 'a', title: '[1] A' }, { id: 'b', title: '🟡 B' }, { id: 'c', title: 'C' }];
-
-  assert.deepEqual(manager.filterChats(chats, new Set(), prefixes), chats);
-  assert.deepEqual(manager.filterChats(chats, new Set(['numbered', 'prefix-1']), prefixes).map((c) => c.id), ['a', 'b']);
-});
-
 test('filterChatsByQuery performs accent and case-insensitive matching in catalogue order', () => {
   const chats = [
     { id: '1', title: '[2] Capítulo de Larissa: preparar releitura de Lacan' },
@@ -544,17 +534,6 @@ function node(managed) {
     closest: () => (managed ? {} : null),
   };
 }
-
-test('the observer ignores mutations produced by its own controls', () => {
-  const managedToolbar = node(true);
-  const pageRow = node(false);
-  const managedControl = node(true);
-  const pageContent = node(false);
-
-  assert.equal(manager.needsRemount([{ target: managedToolbar, addedNodes: [pageContent], removedNodes: [] }]), false);
-  assert.equal(manager.needsRemount([{ target: pageRow, addedNodes: [managedControl], removedNodes: [] }]), false);
-  assert.equal(manager.needsRemount([{ target: pageRow, addedNodes: [pageContent], removedNodes: [] }]), true);
-});
 
 test('the chat manager stays hidden until Zapia renders a chat row', () => {
   assert.equal(manager.shouldShowChatManager([]), false);
@@ -1510,17 +1489,39 @@ function parseHexColor(hex) {
   ];
 }
 
-function relativeLuminance(hex) {
-  const [r, g, b] = parseHexColor(hex).map((channel) => {
+function parseRgbaColor(rgba) {
+  const match = rgba.trim().match(/^rgba\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)\s*,\s*([0-9.]+)\s*\)$/i);
+  assert.ok(match, `Expected rgba() color, got ${rgba}`);
+  return [
+    Number(match[1]),
+    Number(match[2]),
+    Number(match[3]),
+    Number(match[4]),
+  ];
+}
+
+function compositeRgbaOverHex(rgba, bgHex) {
+  const [r, g, b, alpha] = parseRgbaColor(rgba);
+  const [br, bg, bb] = parseHexColor(bgHex);
+  return [
+    r * alpha + br * (1 - alpha),
+    g * alpha + bg * (1 - alpha),
+    b * alpha + bb * (1 - alpha),
+  ];
+}
+
+function relativeLuminance(color) {
+  const rgb = Array.isArray(color) ? color : parseHexColor(color);
+  const [r, g, b] = rgb.map((channel) => {
     const srgb = channel / 255;
     return srgb <= 0.04045 ? srgb / 12.92 : ((srgb + 0.055) / 1.055) ** 2.4;
   });
   return 0.2126 * r + 0.7152 * g + 0.0722 * b;
 }
 
-function contrastRatio(fgHex, bgHex) {
-  const l1 = relativeLuminance(fgHex);
-  const l2 = relativeLuminance(bgHex);
+function contrastRatio(fgColor, bgColor) {
+  const l1 = relativeLuminance(fgColor);
+  const l2 = relativeLuminance(bgColor);
   const lighter = Math.max(l1, l2);
   const darker = Math.min(l1, l2);
   return (lighter + 0.05) / (darker + 0.05);
@@ -1569,7 +1570,7 @@ test('installStyles scopes WCAG color tokens to root containers and meets AA con
   const css = style.textContent;
   const rules = parseCssRules(css);
 
-  // Tokens must be scoped to the four Zapia Manager root containers, never :root.
+  // Tokens must be scoped to all Zapia Manager root containers, never :root.
   assert.equal(
     rules.some((rule) => rule.selector.includes(':root') && rule.body.includes('--zm-')),
     false,
@@ -1581,12 +1582,15 @@ test('installStyles scopes WCAG color tokens to root containers and meets AA con
     '.zapia-manager-row-menu',
     '.zapia-manager-settings',
     '.zapia-manager-chat-id',
+    '.zapia-manager-notification-drawer',
+    '.zapia-manager-toast-stack',
+    '.zapia-manager-chat-info-copy-feedback',
   ];
   const tokenRule = rules.find((rule) => (
     rule.body.includes('--zm-border-control')
     && rootContainers.every((container) => rule.selector.includes(container))
   ));
-  assert.ok(tokenRule, 'Expected --zm-* tokens to be declared on all four Zapia Manager root containers');
+  assert.ok(tokenRule, 'Expected --zm-* tokens to be declared on all Zapia Manager root containers');
 
   const tokens = extractCustomProperties(tokenRule.body);
   for (const requiredToken of [
@@ -1627,12 +1631,38 @@ test('installStyles scopes WCAG color tokens to root containers and meets AA con
     assert.ok(ratio >= 4.5, `${label} contrast ${ratio.toFixed(2)}:1 is below 4.5:1`);
   }
 
+  const drawerTimeRule = rules.find((entry) => entry.selector === '.zapia-manager-drawer-time');
+  assert.ok(drawerTimeRule, 'Missing CSS rule for .zapia-manager-drawer-time');
+  const drawerTimeColor = drawerTimeRule.body.match(/\bcolor\s*:\s*(#[0-9a-f]{3,6})/i)?.[1];
+  assert.equal(drawerTimeColor, '#a4abaa', '.zapia-manager-drawer-time must use #a4abaa');
+
+  const drawerWarnRule = rules.find((entry) => entry.selector === '.zapia-manager-drawer-item.is-warning');
+  const drawerErrorRule = rules.find((entry) => entry.selector === '.zapia-manager-drawer-item.is-error');
+  const drawerInfoRule = rules.find((entry) => entry.selector === '.zapia-manager-drawer-item.is-info');
+  assert.ok(drawerWarnRule && drawerErrorRule && drawerInfoRule, 'Missing drawer item severity rules');
+  const drawerWarnTint = drawerWarnRule.body.match(/\bbackground\s*:\s*(rgba\([^)]+\))/i)?.[1];
+  const drawerErrorTint = drawerErrorRule.body.match(/\bbackground\s*:\s*(rgba\([^)]+\))/i)?.[1];
+  const drawerInfoBg = drawerInfoRule.body.match(/\bbackground\s*:\s*(#[0-9a-f]{3,6})/i)?.[1];
+  assert.ok(drawerWarnTint && drawerErrorTint && drawerInfoBg, 'Expected drawer row backgrounds');
+
+  const drawerTextPairs = [
+    ['drawer timestamp on warning row (composited)', drawerTimeColor, compositeRgbaOverHex(drawerWarnTint, drawerInfoBg)],
+    ['drawer timestamp on error row (composited)', drawerTimeColor, compositeRgbaOverHex(drawerErrorTint, drawerInfoBg)],
+    ['drawer timestamp on info row', drawerTimeColor, drawerInfoBg],
+  ];
+  for (const [label, fg, bg] of drawerTextPairs) {
+    const ratio = contrastRatio(fg, bg);
+    assert.ok(ratio >= 4.5, `${label} contrast ${ratio.toFixed(2)}:1 is below 4.5:1`);
+  }
+
   // WCAG 2.2 SC 1.4.11 Non-text Contrast: >= 3:1 for control borders and focus indicators.
   const surfaces = [
     ['--zm-surface', tokens['--zm-surface']],
     ['--zm-surface-elevated', tokens['--zm-surface-elevated']],
     ['--zm-surface-field', tokens['--zm-surface-field']],
     ['--zm-surface-hover', tokens['--zm-surface-hover']],
+    ['drawer/toast surface (#1f1f23)', '#1f1f23'],
+    ['auto-hide switch OFF track (#121316)', '#121316'],
   ];
   for (const [surfaceName, surfaceHex] of surfaces) {
     const borderRatio = contrastRatio(tokens['--zm-border-control'], surfaceHex);
@@ -1646,8 +1676,50 @@ test('installStyles scopes WCAG color tokens to root containers and meets AA con
       `--zm-focus-ring on ${surfaceName} contrast ${focusRatio.toFixed(2)}:1 is below 3:1`,
     );
   }
+  for (const [surfaceName, surfaceHex] of [
+    ['error toast (#790007)', '#790007'],
+    ['warning toast (#5a3200)', '#5a3200'],
+    ['copy feedback pill (#164f42)', '#164f42'],
+  ]) {
+    const focusRatio = contrastRatio(tokens['--zm-focus-ring'], surfaceHex);
+    assert.ok(
+      focusRatio >= 3,
+      `--zm-focus-ring on ${surfaceName} contrast ${focusRatio.toFixed(2)}:1 is below 3:1`,
+    );
+  }
   const pillFocusRatio = contrastRatio(tokens['--zm-focus-ring-on-accent'], '#1f554e');
   assert.ok(pillFocusRatio >= 3, `Chat ID pill focus ring contrast ${pillFocusRatio.toFixed(2)}:1 is below 3:1`);
+
+  // Notification control borders must use shared border token or opaque >= 3:1 palette colors.
+  const openTriggerRule = rules.find((entry) => entry.selector === '.zapia-manager-notifications-trigger.is-open');
+  assert.ok(openTriggerRule, 'Missing CSS rule for .zapia-manager-notifications-trigger.is-open');
+  assert.match(openTriggerRule.body, /border-color\s*:\s*var\(--zm-border-control\)/);
+
+  const toastDismissRule = rules.find((entry) => entry.selector === '.zapia-manager-toast-dismiss');
+  assert.ok(toastDismissRule, 'Missing CSS rule for .zapia-manager-toast-dismiss');
+  assert.match(toastDismissRule.body, /border-color\s*:\s*var\(--zm-border-control\)/);
+
+  const autoHideSwitchRule = rules.find((entry) => entry.selector === '.zapia-manager-auto-hide-switch');
+  assert.ok(autoHideSwitchRule, 'Missing CSS rule for .zapia-manager-auto-hide-switch');
+  assert.match(autoHideSwitchRule.body, /border\s*:\s*1px solid var\(--zm-border-control\)/);
+
+  const errorToastDismissRule = rules.find((entry) => entry.selector === '.zapia-manager-toast-error .zapia-manager-toast-dismiss');
+  assert.ok(errorToastDismissRule, 'Missing CSS rule for .zapia-manager-toast-error .zapia-manager-toast-dismiss');
+  const errorDismissBorder = errorToastDismissRule.body.match(/border-color\s*:\s*(#[0-9a-f]{3,6})/i)?.[1];
+  assert.equal(errorDismissBorder, '#ff7a6e', 'Error toast dismiss border must be opaque #ff7a6e');
+  assert.ok(
+    contrastRatio(errorDismissBorder, '#790007') >= 3,
+    `Error toast dismiss border contrast ${contrastRatio(errorDismissBorder, '#790007').toFixed(2)}:1 is below 3:1`,
+  );
+
+  const copyDismissRule = rules.find((entry) => entry.selector === '.zapia-manager-copy-feedback-dismiss');
+  assert.ok(copyDismissRule, 'Missing CSS rule for .zapia-manager-copy-feedback-dismiss');
+  const copyDismissBorder = copyDismissRule.body.match(/border-color\s*:\s*(#[0-9a-f]{3,6})/i)?.[1];
+  assert.equal(copyDismissBorder, '#44c29d', 'Copy feedback dismiss border must be opaque #44c29d');
+  assert.ok(
+    contrastRatio(copyDismissBorder, '#164f42') >= 3,
+    `Copy feedback dismiss border contrast ${contrastRatio(copyDismissBorder, '#164f42').toFixed(2)}:1 is below 3:1`,
+  );
 
   // Required selectors must reference the centralized border and badge tokens.
   const borderedSelectors = [
@@ -1671,7 +1743,7 @@ test('installStyles scopes WCAG color tokens to root containers and meets AA con
 
   // Unified :focus-visible rules must exist and no :focus-visible rule may remove outlines (Failure F78).
   const unifiedFocusRule = rules.find((entry) => (
-    entry.selector === ':is(.zapia-manager-sidebar, .zapia-manager-row-menu, .zapia-manager-settings) :is(button, input, textarea, summary):focus-visible'
+    entry.selector === ':is(.zapia-manager-sidebar, .zapia-manager-row-menu, .zapia-manager-settings, .zapia-manager-notification-drawer, .zapia-manager-toast-stack, .zapia-manager-chat-info-copy-feedback) :is(button, input, textarea, summary):focus-visible'
   ));
   assert.ok(unifiedFocusRule, 'Missing unified root-scoped :focus-visible rule');
   assert.match(unifiedFocusRule.body, /outline\s*:\s*2px solid var\(--zm-focus-ring\)/);
@@ -1732,6 +1804,22 @@ test('SIDEBAR_STYLES enforces 24px minimum targets, header action spacing, and 2
     /\.zapia-manager-chat-select\s*\{[^}]*display:\s*inline-flex;[^}]*inline-size:\s*24px;[^}]*block-size:\s*24px;/,
   );
   assert.match(css, /\.zapia-manager-chat-menu\s*\{[^}]*min-inline-size:\s*24px;/);
+  assert.match(
+    css,
+    /\.zapia-manager-copy-feedback-dismiss\s*\{[^}]*min-block-size:\s*24px;[^}]*min-inline-size:\s*24px;/,
+  );
+  assert.match(
+    css,
+    /\.zapia-manager-auto-hide-switch\s*\{[^}]*box-sizing:\s*border-box;[^}]*inline-size:\s*40px;[^}]*block-size:\s*24px;[^}]*min-block-size:\s*24px;[^}]*padding:\s*3px;/,
+  );
+  assert.match(
+    css,
+    /\.zapia-manager-auto-hide-thumb\s*\{[^}]*inline-size:\s*16px;[^}]*block-size:\s*16px;/,
+  );
+  assert.match(
+    css,
+    /\.zapia-manager-auto-hide-switch\.is-checked\s+\.zapia-manager-auto-hide-thumb\s*\{[^}]*transform:\s*translateX\(16px\);/,
+  );
 });
 
 test('SIDEBAR_STYLES stops pending spinner under prefers-reduced-motion and is-animations-paused', () => {
@@ -1890,6 +1978,9 @@ function createFakeDom() {
       if (selector === '[data-zapia-manager-toast-region]') {
         return this.attributes.has('data-zapia-manager-toast-region');
       }
+      if (selector === 'dialog[open]') {
+        return this.tagName === 'DIALOG' && this.open;
+      }
       if (selector === 'dialog[open].zapia-manager-settings') {
         return this.tagName === 'DIALOG' && this.open && this.classList.contains('zapia-manager-settings');
       }
@@ -1947,6 +2038,8 @@ function createFakeDom() {
       }
       if (!event.propagationStopped && this.parentNode) {
         this.parentNode.dispatchEvent(event);
+      } else if (!event.propagationStopped && !this.parentNode && this === this.ownerDocument.body) {
+        this.ownerDocument.dispatchEvent?.(event);
       }
       return !event.defaultPrevented;
     }
@@ -1972,9 +2065,11 @@ function createFakeDom() {
     }
   }
 
+  const docListeners = new Map();
   const doc = {
     body: null,
     activeElement: null,
+    listeners: docListeners,
     createElement(tag) {
       return new FakeElement(tag, doc);
     },
@@ -1983,6 +2078,34 @@ function createFakeDom() {
     },
     querySelectorAll(selector) {
       return doc.body.querySelectorAll(selector);
+    },
+    addEventListener(type, listener, options = {}) {
+      if (!docListeners.has(type)) docListeners.set(type, []);
+      docListeners.get(type).push({ listener, once: Boolean(options?.once) });
+    },
+    removeEventListener(type, listener) {
+      const list = docListeners.get(type);
+      if (!list) return;
+      const idx = list.findIndex((entry) => entry.listener === listener);
+      if (idx >= 0) list.splice(idx, 1);
+    },
+    dispatch(type, event = {}) {
+      return doc.dispatchEvent({ type, ...event });
+    },
+    dispatchEvent(event) {
+      event.target = event.target ?? doc;
+      event.preventDefault = event.preventDefault ?? (() => { event.defaultPrevented = true; });
+      event.stopPropagation = event.stopPropagation ?? (() => { event.propagationStopped = true; });
+      const list = [...(docListeners.get(event.type) ?? [])];
+      for (const entry of list) {
+        if (entry.once) {
+          const cur = docListeners.get(event.type) ?? [];
+          const i = cur.indexOf(entry);
+          if (i >= 0) cur.splice(i, 1);
+        }
+        entry.listener(event);
+      }
+      return !event.defaultPrevented;
     },
   };
   doc.body = new FakeElement('body', doc);
@@ -2165,6 +2288,169 @@ test('notification history drawer caps at 50 entries, displays severity labels, 
   assert.equal(center.getState().mounted, false);
 });
 
+test('notification drawer focuses first enabled control on open before onStateChange and closes on Escape from trigger or drawer', () => {
+  const doc = createFakeDom();
+  const clock = createFakeClock();
+  const trigger = doc.createElement('button');
+  trigger.className = 'zapia-manager-notifications-trigger';
+  doc.body.append(trigger);
+  trigger.focus();
+
+  const activeDuringStateChange = [];
+  const center = manager.createNotificationCenter({
+    doc,
+    onStateChange: () => {
+      activeDuringStateChange.push(doc.activeElement);
+    },
+    setTimeoutFn: clock.setTimeout,
+    clearTimeoutFn: clock.clearTimeout,
+    now: clock.now,
+  });
+
+  center.mount();
+
+  // Opening with empty history skips disabled Clear button and focuses the Auto-hide switch
+  center.toggleDrawer();
+  const { drawerElement } = center.getRegions();
+  assert.equal(drawerElement.tabIndex, -1);
+  const toggleSwitch = drawerElement.querySelector('.zapia-manager-auto-hide-switch');
+  assert.equal(doc.activeElement, toggleSwitch);
+  assert.equal(activeDuringStateChange.at(-1), toggleSwitch);
+  assert.equal(doc.listeners.get('keydown')?.length ?? 0, 1);
+
+  // Escape dispatched from the trigger bubbles to document, closes drawer, and restores focus to trigger
+  trigger.focus();
+  assert.equal(doc.activeElement, trigger);
+  trigger.dispatch('keydown', { key: 'Escape' });
+  assert.equal(center.getState().drawerOpen, false);
+  assert.equal(doc.activeElement, trigger);
+  assert.equal(doc.listeners.get('keydown')?.length ?? 0, 0);
+
+  // Opening with history focuses enabled Clear button
+  center.notify('Saved changes.', 'info');
+  trigger.focus();
+  center.toggleDrawer();
+  const openedDrawer = center.getRegions().drawerElement;
+  const clearBtn = openedDrawer.querySelector('.zapia-manager-drawer-clear');
+  assert.equal(clearBtn.disabled, false);
+  assert.equal(doc.activeElement, clearBtn);
+
+  // Escape inside drawer closes drawer and restores focus to trigger
+  clearBtn.dispatch('keydown', { key: 'Escape' });
+  assert.equal(center.getState().drawerOpen, false);
+  assert.equal(doc.activeElement, trigger);
+  assert.equal(doc.listeners.get('keydown')?.length ?? 0, 0);
+
+  // Closing via toggleDrawer() also restores focus to trigger
+  center.toggleDrawer();
+  assert.equal(center.getState().drawerOpen, true);
+  assert.notEqual(doc.activeElement, trigger);
+  center.toggleDrawer();
+  assert.equal(center.getState().drawerOpen, false);
+  assert.equal(doc.activeElement, trigger);
+
+  // closeDrawer() with default restoreFocus: false does not steal focus
+  const externalInput = doc.createElement('input');
+  doc.body.append(externalInput);
+  center.toggleDrawer();
+  externalInput.focus();
+  center.closeDrawer();
+  assert.equal(center.getState().drawerOpen, false);
+  assert.equal(doc.activeElement, externalInput);
+
+  center.dispose();
+});
+
+test('notification drawer preserves focus across re-renders, respects modal dialogs and defaultPrevented, and cleans up on dispose', () => {
+  const doc = createFakeDom();
+  const clock = createFakeClock();
+  const trigger = doc.createElement('button');
+  trigger.className = 'zapia-manager-notifications-trigger';
+  const externalBtn = doc.createElement('button');
+  doc.body.append(trigger, externalBtn);
+
+  const center = manager.createNotificationCenter({
+    doc,
+    setTimeoutFn: clock.setTimeout,
+    clearTimeoutFn: clock.clearTimeout,
+    now: clock.now,
+  });
+
+  center.mount();
+  center.notify('First notice', 'info');
+  center.toggleDrawer();
+
+  let { drawerElement } = center.getRegions();
+  let clearBtn = drawerElement.querySelector('.zapia-manager-drawer-clear');
+  assert.equal(doc.activeElement, clearBtn);
+
+  // Background notification while focused on Clear keeps focus on the re-rendered Clear button
+  center.notify('Second notice', 'warning');
+  clearBtn = drawerElement.querySelector('.zapia-manager-drawer-clear');
+  assert.equal(doc.activeElement, clearBtn);
+
+  // Clicking Clear disables Clear button and falls back focus to the Auto-hide switch
+  clearBtn.click();
+  let toggleSwitch = drawerElement.querySelector('.zapia-manager-auto-hide-switch');
+  assert.equal(drawerElement.querySelector('.zapia-manager-drawer-clear').disabled, true);
+  assert.equal(doc.activeElement, toggleSwitch);
+
+  // Background notification while focus is outside drawer leaves external focus untouched
+  externalBtn.focus();
+  center.notify('Background notice', 'info');
+  assert.equal(doc.activeElement, externalBtn);
+
+  // Escape with defaultPrevented is ignored
+  doc.dispatch('keydown', { key: 'Escape', defaultPrevented: true });
+  assert.equal(center.getState().drawerOpen, true);
+
+  // Escape while a modal dialog[open] is active is ignored
+  const dialog = doc.createElement('dialog');
+  dialog.showModal();
+  doc.body.append(dialog);
+  doc.dispatch('keydown', { key: 'Escape' });
+  assert.equal(center.getState().drawerOpen, true);
+  dialog.close();
+  dialog.remove();
+
+  // dispose() detaches the document keydown listener while drawer is open
+  assert.equal(doc.listeners.get('keydown')?.length ?? 0, 1);
+  center.dispose();
+  assert.equal(doc.listeners.get('keydown')?.length ?? 0, 0);
+  assert.equal(center.getState().drawerOpen, false);
+});
+
+test('notification drawer tolerates lightweight document mocks without addEventListener/removeEventListener', () => {
+  const fullDoc = createFakeDom();
+  const minimalDoc = {
+    body: fullDoc.body,
+    get activeElement() {
+      return fullDoc.activeElement;
+    },
+    set activeElement(el) {
+      fullDoc.activeElement = el;
+    },
+    createElement: (tag) => fullDoc.createElement(tag),
+    querySelector: (sel) => fullDoc.querySelector(sel),
+    querySelectorAll: (sel) => fullDoc.querySelectorAll(sel),
+  };
+  const clock = createFakeClock();
+  const center = manager.createNotificationCenter({
+    doc: minimalDoc,
+    setTimeoutFn: clock.setTimeout,
+    clearTimeoutFn: clock.clearTimeout,
+    now: clock.now,
+  });
+
+  center.mount();
+  assert.doesNotThrow(() => {
+    center.toggleDrawer();
+    center.closeDrawer({ restoreFocus: true });
+    center.toggleDrawer();
+    center.dispose();
+  });
+});
+
 test('createManagedDialog wires aria-labelledby, unique heading ids, surface protection, live regions, and focus restoration', () => {
   const doc = createFakeDom();
   const trigger = doc.createElement('button');
@@ -2233,10 +2519,11 @@ test('createManagedDialog wires aria-labelledby, unique heading ids, surface pro
 });
 
 test('validatePreferencesForm identifies empty emojis, over-long emojis, duplicate emojis, and duplicate or invalid shortcuts', () => {
+  const altShift = (code) => ({ ctrlKey: false, altKey: true, shiftKey: true, metaKey: false, code });
   const validShortcuts = {
-    'prefix-check': manager.parseShortcut('Alt+Shift+C'),
-    'prefix-yellow': manager.parseShortcut('Alt+Shift+Y'),
-    delete: manager.parseShortcut('Alt+Shift+X'),
+    'prefix-check': altShift('KeyC'),
+    'prefix-yellow': altShift('KeyY'),
+    delete: altShift('KeyX'),
   };
 
   const ok = manager.validatePreferencesForm({
@@ -2265,76 +2552,15 @@ test('validatePreferencesForm identifies empty emojis, over-long emojis, duplica
   const duplicateShortcuts = manager.validatePreferencesForm({
     prefixes: ['✔', '🟡'],
     shortcuts: {
-      'prefix-check': manager.parseShortcut('Alt+Shift+C'),
-      'prefix-yellow': manager.parseShortcut('Alt+Shift+C'),
-      delete: manager.parseShortcut('Alt+Shift+X'),
+      'prefix-check': altShift('KeyC'),
+      'prefix-yellow': altShift('KeyC'),
+      delete: altShift('KeyX'),
     },
   });
   assert.equal(duplicateShortcuts.valid, false);
   assert.match(duplicateShortcuts.fieldErrors['prefix-check'], /unique/i);
   assert.match(duplicateShortcuts.fieldErrors['prefix-yellow'], /unique/i);
   assert.equal(duplicateShortcuts.fieldErrors.delete, undefined);
-});
-
-test('routeToast reuses a persistent body live region when no modal is open and routes into an open managed modal otherwise', () => {
-  const doc = createFakeDom();
-  let scheduledCallback = null;
-  let cancelCount = 0;
-
-  const firstToast = manager.routeToast('Saved 1 chat.', 'info', {
-    doc,
-    cancelClear: () => { cancelCount += 1; },
-    scheduleClear: (cb) => { scheduledCallback = cb; },
-  });
-  assert.equal(firstToast.target, 'body');
-  const regionsAfterFirst = doc.querySelectorAll('[data-zapia-manager-toast-region]');
-  assert.equal(regionsAfterFirst.length, 1);
-  const statusNode = regionsAfterFirst[0].querySelector('[data-zapia-manager-live-status]');
-  const alertNode = regionsAfterFirst[0].querySelector('[data-zapia-manager-live-alert]');
-  assert.equal(statusNode.getAttribute('role'), 'status');
-  assert.equal(statusNode.getAttribute('aria-live'), 'polite');
-  assert.equal(statusNode.textContent, 'Saved 1 chat.');
-  assert.equal(alertNode.getAttribute('role'), 'alert');
-  assert.equal(alertNode.getAttribute('aria-live'), 'assertive');
-  assert.equal(alertNode.textContent, '');
-
-  // Second toast reuses the exact same persistent container and cancels previous clear timer
-  const secondToast = manager.routeToast('Storage quota exceeded.', 'error', {
-    doc,
-    cancelClear: () => { cancelCount += 1; },
-    scheduleClear: (cb) => { scheduledCallback = cb; },
-  });
-  assert.equal(secondToast.target, 'body');
-  assert.equal(doc.querySelectorAll('[data-zapia-manager-toast-region]').length, 1);
-  assert.equal(cancelCount, 2);
-  assert.equal(alertNode.textContent, 'Storage quota exceeded.');
-  assert.equal(statusNode.textContent, '');
-
-  scheduledCallback();
-  assert.equal(alertNode.textContent, '');
-  assert.equal(statusNode.textContent, '');
-
-  // When a managed modal is open, toast routes into the modal's live region instead of document.body
-  const managed = manager.createManagedDialog({ title: 'Chat context ready', doc });
-  managed.dialog.append(managed.heading, managed.feedback);
-  managed.open();
-
-  const modalToast = manager.routeToast('Copied to the clipboard.', 'info', {
-    doc,
-    cancelClear: () => { cancelCount += 1; },
-    scheduleClear: () => { throw new Error('should not schedule body toast clear when modal is open'); },
-  });
-  assert.equal(modalToast.target, 'dialog');
-  assert.equal(managed.statusNode.textContent, 'Copied to the clipboard.');
-  assert.equal(statusNode.textContent, '');
-
-  const modalError = manager.routeToast('Clipboard permission denied.', 'error', { doc });
-  assert.equal(modalError.target, 'dialog');
-  assert.equal(managed.alertNode.textContent, 'Clipboard permission denied.');
-  assert.equal(managed.statusNode.textContent, '');
-  assert.equal(alertNode.textContent, '');
-
-  managed.close();
 });
 
 test('focus snapshot ignores focus outside the managed panel and captures row index and text selection inside', () => {
@@ -2471,12 +2697,13 @@ test('resolveFocusTargetKey and restoreFocusSnapshot preserve exact focus, selec
   assert.deepEqual(search.selectionCalls, [[1, 3, 'forward']]);
 });
 
-test('configureButtonElement applies ARIA attributes, role, tabIndex, and focusKey on shared button helper', () => {
+test('createButtonHelpers applies ARIA attributes, role, tabIndex, and focusKey via applyButtonOptions', () => {
   const doc = createFakeDom();
-  const el = manager.configureButtonElement(
-    doc.createElement('button'),
+  const { iconButton, textButton } = manager.createButtonHelpers(doc);
+  const el = iconButton(
     '⋯',
     'More actions for Alpha',
+    () => {},
     {
       id: 'trigger-alpha',
       className: 'zapia-manager-chat-menu',
@@ -2494,29 +2721,46 @@ test('configureButtonElement applies ARIA attributes, role, tabIndex, and focusK
   assert.equal(el.getAttribute('aria-haspopup'), 'menu');
   assert.equal(el.getAttribute('aria-expanded'), 'false');
   assert.equal(el.getAttribute('aria-controls'), null);
+  assert.equal(el.getAttribute('aria-label'), 'More actions for Alpha');
   assert.equal(el.classList.contains('zapia-manager-button'), true);
   assert.equal(el.classList.contains('zapia-manager-chat-menu'), true);
+
+  const copy = textButton(
+    'Copy title',
+    'Copy chat title: Alpha',
+    () => {},
+    {
+      className: 'zapia-manager-chat-info-copy-button',
+      focusKey: 'chat-info:copy-title',
+      pressed: true,
+    },
+  );
+  assert.equal(copy.textContent, 'Copy title');
+  assert.equal(copy.title, 'Copy chat title: Alpha');
+  assert.equal(copy.getAttribute('aria-description'), 'Copy chat title: Alpha');
+  assert.equal(copy.getAttribute('aria-label'), null);
+  assert.equal(copy.getAttribute('aria-pressed'), 'true');
+  assert.equal(copy.classList.contains('is-active'), true);
+  assert.equal(copy.dataset.focusKey, 'chat-info:copy-title');
 });
 
 test('WAI-ARIA row menu controller manages ARIA state, wrapping keyboard navigation, and focus restoration across re-renders', () => {
   const doc = createFakeDom();
+  const { iconButton, textButton } = manager.createButtonHelpers(doc);
   const panel = doc.createElement('section');
   doc.body.append(panel);
 
-  const makeTrigger = () => {
-    const btn = manager.configureButtonElement(
-      doc.createElement('button'),
-      '⋯',
-      'More actions for Alpha',
-      {
-        id: manager.safeDomId('zapia-manager-row-menu-trigger', 'chat-alpha'),
-        className: 'zapia-manager-chat-menu',
-        focusKey: 'row:menu:chat-alpha',
-        aria: { haspopup: 'menu', expanded: 'false' },
-      },
-    );
-    return btn;
-  };
+  const makeTrigger = () => iconButton(
+    '⋯',
+    'More actions for Alpha',
+    () => {},
+    {
+      id: manager.safeDomId('zapia-manager-row-menu-trigger', 'chat-alpha'),
+      className: 'zapia-manager-chat-menu',
+      focusKey: 'row:menu:chat-alpha',
+      aria: { haspopup: 'menu', expanded: 'false' },
+    },
+  );
 
   let trigger = makeTrigger();
   panel.append(trigger);
@@ -2528,11 +2772,9 @@ test('WAI-ARIA row menu controller manages ARIA state, wrapping keyboard navigat
   });
 
   const activated = [];
-  const buildItems = () => ['Rename', 'Prefix 0', 'Prefix 1', 'Delete'].map((label) => {
-    const item = manager.configureButtonElement(doc.createElement('button'), label, label);
-    item.addEventListener('click', () => activated.push(label));
-    return item;
-  });
+  const buildItems = () => ['Rename', 'Prefix 0', 'Prefix 1', 'Delete'].map((label) => (
+    textButton(label, label, () => { activated.push(label); })
+  ));
 
   // Closed state
   assert.equal(trigger.getAttribute('aria-haspopup'), 'menu');
@@ -2638,6 +2880,7 @@ test('chatInfoCopyButtonPosition anchors the keyboard copy button next to the ti
 
 test('keyboard chat info copy button activates on Enter and Space and announces copied status', async () => {
   const doc = createFakeDom();
+  const { textButton } = manager.createButtonHelpers(doc);
   const copied = [];
   const notices = [];
 
@@ -2645,24 +2888,23 @@ test('keyboard chat info copy button activates on Enter and Space and announces 
   titleNode.textContent = '🟡 [2] Accessibility Audit';
   doc.body.append(titleNode);
 
-  const copyBtn = manager.configureButtonElement(
-    doc.createElement('button'),
+  const copyBtn = textButton(
     'Copy title',
     `Copy chat title: ${titleNode.textContent}`,
+    async () => {
+      copied.push(titleNode.textContent);
+      const notice = doc.createElement('output');
+      notice.className = 'zapia-manager-chat-info-copy-feedback';
+      notice.setAttribute('role', 'status');
+      notice.textContent = '✓ Copied';
+      doc.body.append(notice);
+      notices.push(notice);
+    },
     {
       className: 'zapia-manager-chat-info-copy-button',
       focusKey: 'chat-info:copy-title',
     },
   );
-  copyBtn.addEventListener('click', async () => {
-    copied.push(titleNode.textContent);
-    const notice = doc.createElement('output');
-    notice.className = 'zapia-manager-chat-info-copy-feedback';
-    notice.setAttribute('role', 'status');
-    notice.textContent = '✓ Copied';
-    doc.body.append(notice);
-    notices.push(notice);
-  });
   copyBtn.addEventListener('keydown', (event) => {
     if (event.key !== 'Enter' && event.key !== ' ') return;
     event.preventDefault();
@@ -3754,7 +3996,8 @@ test('copySelectedChatsContext updates only the copy button label without rebuil
     title: `Chat ${i}`,
     pinned: false,
   }));
-  const progressLabels = [];
+  const inFlightSnapshots = [];
+  const labelTransitions = [];
   let capturedPanel = null;
   let capturedMetrics = null;
   const env = bootUserscriptHarness(chats, {
@@ -3762,8 +4005,10 @@ test('copySelectedChatsContext updates only the copy button label without rebuil
       const urlStr = String(url);
       if (urlStr.includes('/messages')) {
         if (capturedPanel) {
-          progressLabels.push({
-            label: capturedPanel.querySelector('.zapia-manager-copy-context')?.textContent,
+          const btn = capturedPanel.querySelector('.zapia-manager-copy-context');
+          inFlightSnapshots.push({
+            label: btn?.textContent,
+            disabled: btn?.disabled,
             created: capturedMetrics.createdElements,
             removed: capturedMetrics.removedElements,
             replaceChildren: capturedMetrics.replaceChildrenCalls,
@@ -3798,18 +4043,43 @@ test('copySelectedChatsContext updates only the copy button label without rebuil
     }
 
     const rowBefore = capturedPanel.querySelectorAll('.zapia-manager-chat-option')[0];
-    env.resetMetrics();
     const copyBtn = capturedPanel.querySelector('.zapia-manager-copy-context');
+    const textContentDesc = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(copyBtn), 'textContent');
+    Object.defineProperty(copyBtn, 'textContent', {
+      configurable: true,
+      get() { return textContentDesc.get.call(this); },
+      set(v) {
+        textContentDesc.set.call(this, v);
+        labelTransitions.push({
+          label: String(v),
+          created: capturedMetrics.createdElements,
+          removed: capturedMetrics.removedElements,
+          replaceChildren: capturedMetrics.replaceChildrenCalls,
+        });
+      },
+    });
+
+    env.resetMetrics();
     copyBtn.dispatchEvent({ type: 'click', bubbles: true });
-    // Let async copy loop settle
+    // Let async copy pool settle
     await new Promise((resolve) => setTimeout(resolve, 25));
 
-    assert.equal(progressLabels.length, 3);
-    assert.deepEqual(progressLabels.map((p) => p.label), ['Copying 1/3…', 'Copying 2/3…', 'Copying 3/3…']);
-    for (const p of progressLabels) {
-      assert.equal(p.created, 0);
-      assert.equal(p.removed, 0);
-      assert.equal(p.replaceChildren, 0);
+    assert.equal(inFlightSnapshots.length, 3);
+    for (const snap of inFlightSnapshots) {
+      assert.equal(snap.label, 'Copying 0/3…');
+      assert.equal(snap.disabled, true);
+      assert.equal(snap.created, 0);
+      assert.equal(snap.removed, 0);
+      assert.equal(snap.replaceChildren, 0);
+    }
+    assert.deepEqual(
+      labelTransitions.map((t) => t.label),
+      ['Copying 0/3…', 'Copying 1/3…', 'Copying 2/3…', 'Copying 3/3…', 'Copy context'],
+    );
+    for (const transition of labelTransitions) {
+      assert.equal(transition.created, 0);
+      assert.equal(transition.removed, 0);
+      assert.equal(transition.replaceChildren, 0);
     }
     assert.equal(copyBtn.textContent, 'Copy context');
     assert.equal(copyBtn.disabled, false);
@@ -4511,3 +4781,312 @@ test('disposeRuntime aborts in-flight thread sync and cancels queued trailing an
     sim.dispose();
   }
 });
+
+test('copySelectedChatsContext enforces a concurrency cap of 4 workers', async () => {
+  const chats = Array.from({ length: 10 }, (_, i) => ({
+    id: `chat-${i}`,
+    threadId: `thread-${i}`,
+    title: `Chat ${i}`,
+    pinned: false,
+  }));
+  let inFlight = 0;
+  let maxInFlight = 0;
+  let completedFetches = 0;
+  let copiedText = '';
+
+  const env = bootUserscriptHarness(chats, {
+    fetchImpl: async (url) => {
+      const urlStr = String(url);
+      if (urlStr.includes('/messages')) {
+        inFlight += 1;
+        maxInFlight = Math.max(maxInFlight, inFlight);
+        await new Promise((resolve) => setTimeout(resolve, 10));
+        inFlight -= 1;
+        completedFetches += 1;
+        const match = urlStr.match(/\/threads\/([^/]+)\/messages/);
+        const threadId = match ? match[1] : 'unknown';
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            messages: [{ message_id: `m-${threadId}`, sequence: 1, role: 'user', message_type: 'TEXT', content: `msg-${threadId}` }],
+            has_more: false,
+          }),
+          clone() { return this; },
+        };
+      }
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({ threads: [], threads_pinned: [], has_more: false }),
+        clone() { return this; },
+      };
+    },
+  });
+  try {
+    env.sandbox.navigator.clipboard.writeText = async (text) => { copiedText = text; };
+    await env.sandbox.fetch('https://app.zapia.com/api/v1/threads?contact_number=1&device_id=2&user_email=a@b.c&auth_token=tok');
+
+    const panel = env.doc.querySelector('[data-zapia-manager-panel]');
+    for (const cb of panel.querySelectorAll('.zapia-manager-chat-option input[type="checkbox"]')) {
+      cb.checked = true;
+      cb.dispatchEvent({ type: 'click', bubbles: true });
+    }
+
+    const copyBtn = panel.querySelector('.zapia-manager-copy-context');
+    copyBtn.dispatchEvent({ type: 'click', bubbles: true });
+    await new Promise((resolve) => setTimeout(resolve, 100));
+
+    assert.equal(completedFetches, 10);
+    assert.equal(maxInFlight, 4);
+    assert.equal(copyBtn.textContent, 'Copy context');
+    assert.equal(copyBtn.disabled, false);
+    assert.equal(copiedText.split('\n\n---\n\n').length, 10);
+  } finally {
+    env.sandbox.__zapiaManager.dispose();
+  }
+});
+
+test('copySelectedChatsContext preserves exact selection order when responses finish out of order', async () => {
+  const chats = [
+    { id: 'chat-0', threadId: 'thread-0', title: 'Alpha', pinned: false },
+    { id: 'chat-1', threadId: 'thread-1', title: 'Beta', pinned: false },
+    { id: 'chat-2', threadId: 'thread-2', title: 'Gamma', pinned: false },
+    { id: 'chat-3', threadId: 'thread-3', title: 'Delta', pinned: false },
+  ];
+  const delays = new Map([
+    ['thread-0', 40],
+    ['thread-1', 25],
+    ['thread-2', 10],
+    ['thread-3', 1],
+  ]);
+  const completionOrder = [];
+  let copiedText = '';
+
+  const env = bootUserscriptHarness(chats, {
+    fetchImpl: async (url) => {
+      const urlStr = String(url);
+      if (urlStr.includes('/messages')) {
+        const match = urlStr.match(/\/threads\/([^/]+)\/messages/);
+        const threadId = match[1];
+        await new Promise((resolve) => setTimeout(resolve, delays.get(threadId) ?? 0));
+        completionOrder.push(threadId);
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            messages: [{ message_id: `m-${threadId}`, sequence: 1, role: 'user', message_type: 'TEXT', content: `Body of ${threadId}` }],
+            has_more: false,
+          }),
+          clone() { return this; },
+        };
+      }
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({ threads: [], threads_pinned: [], has_more: false }),
+        clone() { return this; },
+      };
+    },
+  });
+  try {
+    env.sandbox.navigator.clipboard.writeText = async (text) => { copiedText = text; };
+    await env.sandbox.fetch('https://app.zapia.com/api/v1/threads?contact_number=1&device_id=2&user_email=a@b.c&auth_token=tok');
+
+    const panel = env.doc.querySelector('[data-zapia-manager-panel]');
+    for (const cb of panel.querySelectorAll('.zapia-manager-chat-option input[type="checkbox"]')) {
+      cb.checked = true;
+      cb.dispatchEvent({ type: 'click', bubbles: true });
+    }
+
+    panel.querySelector('.zapia-manager-copy-context').dispatchEvent({ type: 'click', bubbles: true });
+    await new Promise((resolve) => setTimeout(resolve, 100));
+
+    assert.deepEqual(completionOrder, ['thread-3', 'thread-2', 'thread-1', 'thread-0']);
+    assert.deepEqual(
+      copiedText.split('\n\n---\n\n'),
+      [
+        '# Alpha\n\n**User**\nBody of thread-0',
+        '# Beta\n\n**User**\nBody of thread-1',
+        '# Gamma\n\n**User**\nBody of thread-2',
+        '# Delta\n\n**User**\nBody of thread-3',
+      ],
+    );
+  } finally {
+    env.sandbox.__zapiaManager.dispose();
+  }
+});
+
+test('copySelectedChatsContext preserves order for multi-thread titles and tracks chat completion', async () => {
+  const chats = [
+    { id: 'chat-0', title: 'Duplicate Title', pinned: false },
+    { id: 'chat-1', title: 'Missing Chat', pinned: false },
+    { id: 'chat-2', title: 'Single Chat', pinned: false },
+  ];
+  const delays = new Map([
+    ['t-dup-1', 30],
+    ['t-dup-2', 5],
+    ['t-single', 15],
+  ]);
+  let copiedText = '';
+  const progressLabels = [];
+
+  const env = bootUserscriptHarness(chats, {
+    fetchImpl: async (url) => {
+      const urlStr = String(url);
+      if (urlStr.includes('/messages')) {
+        const match = urlStr.match(/\/threads\/([^/]+)\/messages/);
+        const threadId = match[1];
+        await new Promise((resolve) => setTimeout(resolve, delays.get(threadId) ?? 0));
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            messages: [{ message_id: `m-${threadId}`, sequence: 1, role: 'user', message_type: 'TEXT', content: `From ${threadId}` }],
+            has_more: false,
+          }),
+          clone() { return this; },
+        };
+      }
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          threads: [
+            { id: 't-dup-1', label: 'Duplicate Title' },
+            { id: 't-dup-2', label: 'Duplicate Title' },
+            { id: 't-single', label: 'Single Chat' },
+          ],
+          threads_pinned: [],
+          has_more: false,
+        }),
+        clone() { return this; },
+      };
+    },
+  });
+  try {
+    env.sandbox.navigator.clipboard.writeText = async (text) => { copiedText = text; };
+    await env.sandbox.fetch('https://app.zapia.com/api/v1/threads?contact_number=1&device_id=2&user_email=a@b.c&auth_token=tok');
+    await new Promise((resolve) => setTimeout(resolve, 0));
+
+    const panel = env.doc.querySelector('[data-zapia-manager-panel]');
+    for (const cb of panel.querySelectorAll('.zapia-manager-chat-option input[type="checkbox"]')) {
+      cb.checked = true;
+      cb.dispatchEvent({ type: 'click', bubbles: true });
+    }
+
+    const copyBtn = panel.querySelector('.zapia-manager-copy-context');
+    const textContentDesc = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(copyBtn), 'textContent');
+    Object.defineProperty(copyBtn, 'textContent', {
+      configurable: true,
+      get() { return textContentDesc.get.call(this); },
+      set(v) {
+        textContentDesc.set.call(this, v);
+        progressLabels.push(String(v));
+      },
+    });
+
+    copyBtn.dispatchEvent({ type: 'click', bubbles: true });
+    await new Promise((resolve) => setTimeout(resolve, 100));
+
+    // Missing Chat counted immediately (1/3), then Single Chat completes (2/3),
+    // then Duplicate Title completes only after both t-dup-2 and t-dup-1 finish (3/3).
+    assert.deepEqual(progressLabels, ['Copying 1/3…', 'Copying 2/3…', 'Copying 3/3…', 'Copy context']);
+    assert.deepEqual(
+      copiedText.split('\n\n---\n\n'),
+      [
+        '# Duplicate Title\n\n**User**\nFrom t-dup-1',
+        '# Duplicate Title\n\n**User**\nFrom t-dup-2',
+        '# Single Chat\n\n**User**\nFrom t-single',
+      ],
+    );
+  } finally {
+    env.sandbox.__zapiaManager.dispose();
+  }
+});
+
+for (const statusCode of [401, 403]) {
+  test(`copySelectedChatsContext fails fast and aborts sibling and queued requests on HTTP ${statusCode}`, async () => {
+    const chats = Array.from({ length: 8 }, (_, i) => ({
+      id: `chat-${i}`,
+      threadId: `thread-${i}`,
+      title: `Chat ${i}`,
+      pinned: false,
+    }));
+    const startedThreads = [];
+    const abortedThreads = [];
+
+    const env = bootUserscriptHarness(chats, {
+      fetchImpl: async (url, init = {}) => {
+        const urlStr = String(url);
+        if (urlStr.includes('/messages')) {
+          const match = urlStr.match(/\/threads\/([^/]+)\/messages/);
+          const threadId = match[1];
+          startedThreads.push(threadId);
+          if (threadId === 'thread-0') {
+            return {
+              ok: false,
+              status: statusCode,
+              json: async () => ({}),
+              clone() { return this; },
+            };
+          }
+          return new Promise((resolve, reject) => {
+            const onAbort = () => {
+              abortedThreads.push(threadId);
+              reject(new DOMException('The operation was aborted.', 'AbortError'));
+            };
+            if (init.signal?.aborted) {
+              onAbort();
+              return;
+            }
+            init.signal?.addEventListener('abort', onAbort, { once: true });
+            setTimeout(() => {
+              init.signal?.removeEventListener('abort', onAbort);
+              resolve({
+                ok: true,
+                status: 200,
+                json: async () => ({ messages: [], has_more: false }),
+                clone() { return this; },
+              });
+            }, 200);
+          });
+        }
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({ threads: [], threads_pinned: [], has_more: false }),
+          clone() { return this; },
+        };
+      },
+    });
+    try {
+      await env.sandbox.fetch('https://app.zapia.com/api/v1/threads?contact_number=1&device_id=2&user_email=a@b.c&auth_token=tok');
+
+      const panel = env.doc.querySelector('[data-zapia-manager-panel]');
+      for (const cb of panel.querySelectorAll('.zapia-manager-chat-option input[type="checkbox"]')) {
+        cb.checked = true;
+        cb.dispatchEvent({ type: 'click', bubbles: true });
+      }
+
+      const copyBtn = panel.querySelector('.zapia-manager-copy-context');
+      copyBtn.dispatchEvent({ type: 'click', bubbles: true });
+      await new Promise((resolve) => setTimeout(resolve, 40));
+
+      // Only the initial 4 workers started; queued threads 4..7 never started.
+      assert.deepEqual(startedThreads, ['thread-0', 'thread-1', 'thread-2', 'thread-3']);
+      assert.deepEqual(abortedThreads.sort(), ['thread-1', 'thread-2', 'thread-3']);
+      assert.equal(copyBtn.textContent, 'Copy context');
+      assert.equal(copyBtn.disabled, false);
+
+      // Session was cleared on auth error: clicking again must not start new /messages fetches.
+      startedThreads.length = 0;
+      copyBtn.dispatchEvent({ type: 'click', bubbles: true });
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      assert.deepEqual(startedThreads, []);
+      assert.equal(copyBtn.disabled, false);
+    } finally {
+      env.sandbox.__zapiaManager.dispose();
+    }
+  });
+}
