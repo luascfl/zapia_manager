@@ -95,8 +95,6 @@
   const FALLBACK_SIDEBAR_TOP = 320;
   const PROFILE_SAFE_BOTTOM_GUTTER = 80;
   const PROFILE_BAR_PADDING = 20;
-  let observerScheduled = false;
-  let settingsOpen = false;
 
   function normalizeSpace(value) {
     return String(value ?? '').replace(/\s+/gu, ' ').trim();
@@ -928,10 +926,79 @@
       && first.top < second.bottom && first.bottom > second.top;
   }
 
+  function sidebarLayoutState({
+    viewport,
+    topOffset = null,
+    viewportWidth,
+    viewportHeight,
+    radarOpen = false,
+    nativeTextEntry = false,
+    menuRect = null,
+  }) {
+    const bounds = viewport
+      ? sidebarPlacement(
+        viewport.navRect,
+        viewport.nav ? topOffset : viewport.top - viewport.navRect.top,
+        viewport.bottom,
+        viewportWidth,
+        viewportHeight,
+      )
+      : null;
+    const nativeMenuOverlaps = Boolean(
+      bounds
+      && menuRect
+      && rectanglesOverlap(bounds, menuRect),
+    );
+    const hideReasons = [
+      !bounds && 'no-valid-bounds',
+      radarOpen && 'radar-open',
+      nativeTextEntry && 'native-text-entry',
+      nativeMenuOverlaps && 'overlapping-native-menu',
+    ].filter(Boolean);
+    return {
+      bounds,
+      nativeMenuOverlaps,
+      hideReasons,
+      hidden: hideReasons.length > 0,
+    };
+  }
+
   function existingThreadUrl(currentUrl, threadId) {
     const url = new URL('/chat', new URL(currentUrl).origin);
     url.searchParams.set('pulsusNumber', threadId);
     return url.href;
+  }
+
+  function isValidThreadId(threadId) {
+    if (typeof threadId !== 'string' || !threadId) return false;
+    if (threadId === '.' || threadId === '..') return false;
+    return !/[/\\?#\s\u0000-\u001f\u007f]/u.test(threadId);
+  }
+
+  function threadMessagesUrl(threadId, session, extraParams = {}) {
+    if (!isValidThreadId(threadId)) {
+      throw new Error('Invalid Zapia thread id.');
+    }
+    if (!session?.origin || !session?.params || typeof session.params !== 'object') {
+      throw new Error('Missing Zapia API session.');
+    }
+    const baseOrigin = new URL(session.origin).origin;
+    const expectedPath = `/api/v1/threads/${encodeURIComponent(threadId)}/messages`;
+    const url = new URL(expectedPath, baseOrigin);
+    if (url.origin !== baseOrigin || url.pathname !== expectedPath) {
+      throw new Error('Invalid Zapia thread messages URL.');
+    }
+    for (const [name, value] of Object.entries(session.params)) {
+      url.searchParams.set(name, value);
+    }
+    if (extraParams && typeof extraParams === 'object') {
+      for (const [name, value] of Object.entries(extraParams)) {
+        if (value !== undefined && value !== null && value !== '') {
+          url.searchParams.set(name, String(value));
+        }
+      }
+    }
+    return url;
   }
 
   let managedDialogCounter = 0;
@@ -2589,6 +2656,8 @@
   const testApi = {
     createButtonHelpers,
     existingThreadUrl,
+    isValidThreadId,
+    threadMessagesUrl,
     NOTIFICATION_HISTORY_LIMIT,
     createPausableTimer,
     notificationSeverityMeta,
@@ -2622,6 +2691,7 @@
     shouldReleaseFlutterTapOverlay,
     sidebarDividerGeometry,
     sidebarPlacement,
+    sidebarLayoutState,
     safeProfileTop,
     pointInChatViewport,
     rectanglesOverlap,
@@ -3020,36 +3090,44 @@
     };
   }
 
-  function runtimeDiagnostics() {
-    const viewport = getChatViewport();
-    const panel = document.querySelector('[data-zapia-manager-panel]');
-    const bounds = viewport
-      ? sidebarPlacement(
-        viewport.navRect,
-        viewport.nav ? sidebarTopOffset : viewport.top - viewport.navRect.top,
-        viewport.bottom,
-        innerWidth,
-        innerHeight,
-      )
-      : null;
+  function readSidebarLayoutState(viewport, {
+    topOffset = sidebarTopOffset,
+    radarOpen = isRadarOverlayOpen(),
+    menuRect = undefined,
+    buttonNodes = null,
+  } = {}) {
     const focused = document.activeElement;
-    const nativeTextEntry = focused instanceof Element
+    const nativeTextEntry = Boolean(
+      focused instanceof Element
       && !focused.closest('[data-zapia-manager-control]')
       && isEditableTarget(focused)
       && viewport
-      && focused.getBoundingClientRect().left < viewport.navRect.right;
-    const action = visibleMenuAction(MENU_RENAME_ACTION);
-    const nativeMenuOverlaps = Boolean(
-      bounds
-      && action
-      && rectanglesOverlap(bounds, action.getBoundingClientRect()),
+      && focused.getBoundingClientRect().left < viewport.navRect.right,
     );
-    const hideReasons = [
-      !bounds && 'no-valid-bounds',
-      isRadarOverlayOpen() && 'radar-open',
-      nativeTextEntry && 'native-text-entry',
-      nativeMenuOverlaps && 'overlapping-native-menu',
-    ].filter(Boolean);
+    let resolvedMenuRect = menuRect;
+    if (resolvedMenuRect === undefined) {
+      const action = visibleMenuAction(MENU_RENAME_ACTION, buttonNodes);
+      resolvedMenuRect = action ? action.getBoundingClientRect() : null;
+    }
+    return {
+      ...sidebarLayoutState({
+        viewport,
+        topOffset,
+        viewportWidth: innerWidth,
+        viewportHeight: innerHeight,
+        radarOpen,
+        nativeTextEntry,
+        menuRect: resolvedMenuRect,
+      }),
+      radarOpen,
+      nativeTextEntry,
+    };
+  }
+
+  function runtimeDiagnostics() {
+    const viewport = getChatViewport();
+    const panel = document.querySelector('[data-zapia-manager-panel]');
+    const layout = readSidebarLayoutState(viewport);
 
     return Object.freeze({
       schemaVersion: 1,
@@ -3071,15 +3149,15 @@
         navigation: Boolean(viewport?.nav),
         navigationAtHome: nativeNavigationAtHome(viewport),
         navigationRect: diagnosticRect(viewport?.navRect),
-        bounds: diagnosticRect(bounds),
+        bounds: diagnosticRect(layout.bounds),
         topOffset: sidebarTopOffset,
         panel: Boolean(panel),
         styles: Boolean(document.querySelector('[data-zapia-manager-style]')),
         hidden: panel?.classList.contains('is-sidebar-hidden') ?? null,
         minimized: panel?.classList.contains('is-minimized') ?? null,
-        hideReasons,
+        hideReasons: layout.hideReasons,
       },
-      radarOpen: isRadarOverlayOpen(),
+      radarOpen: layout.radarOpen,
       textEntryFocused: hasFocusedTextEntry(),
     });
   }
@@ -4125,9 +4203,7 @@
   // Reads the latest assistant messages through the API, because it keeps the markdown that
   // marks the suggested title and reaches messages that are scrolled out of view.
   async function fetchRecentAssistantTexts(threadId) {
-    const url = new URL(`/api/v1/threads/${encodeURI(threadId)}/messages`, apiSession.origin);
-    for (const [name, value] of Object.entries(apiSession.params)) url.searchParams.set(name, value);
-    url.searchParams.set('limit', '12');
+    const url = threadMessagesUrl(threadId, apiSession, { limit: '12' });
     const response = await fetch(url, { signal: lifetime.signal });
     if (!response.ok) throw new Error(`Zapia answered ${response.status}.`);
     const body = await response.json();
@@ -4139,8 +4215,9 @@
 
   // One request per change of the visible messages; a failure waits for the next change.
   function requestTitleSuggestion(route, signature) {
+    if (!isValidThreadId(route)) return;
     const key = `${route}|${signature}`;
-    if (key === suggestionRequestKey || suggestionInFlight || !apiSession || !route || !signature) return;
+    if (key === suggestionRequestKey || suggestionInFlight || !apiSession || !signature) return;
     suggestionRequestKey = key;
     suggestionInFlight = true;
     fetchRecentAssistantTexts(route)
@@ -4183,7 +4260,8 @@
       .sort((a, b) => a.rect.top - b.rect.top);
     const labels = messages.map(({ node }) => node.getAttribute('aria-label') || node.textContent || '');
     const id = latestChatIdMention(labels);
-    const route = new URL(location.href).searchParams.get('pulsusNumber');
+    const rawRoute = new URL(location.href).searchParams.get('pulsusNumber');
+    const route = isValidThreadId(rawRoute) ? rawRoute : null;
     const signature = labels.map((label) => `${label.length}:${label.slice(-60)}`).join('|');
     const right = messages.length ? Math.max(...messages.map(({ rect }) => rect.right)) : window.innerWidth - 24;
     return {
@@ -4211,7 +4289,9 @@
       composerTop,
       right,
     } = plan;
-    requestTitleSuggestion(route, signature);
+    if (route) {
+      requestTitleSuggestion(route, signature);
+    }
     const suggested = titleSuggestion?.route === route && titleSuggestion.title
       && !sameChatTitle(title, titleSuggestion.title) ? titleSuggestion.title : null;
     // A suggested title (applied or not) already settles the chat's id; falling back to the
@@ -5611,9 +5691,7 @@
   }
 
   async function threadMessagesStatus(threadId) {
-    const url = new URL(`/api/v1/threads/${encodeURI(threadId)}/messages`, apiSession.origin);
-    for (const [name, value] of Object.entries(apiSession.params)) url.searchParams.set(name, value);
-    url.searchParams.set('limit', '1');
+    const url = threadMessagesUrl(threadId, apiSession, { limit: '1' });
     return (await fetch(url, { signal: lifetime.signal })).status;
   }
 
@@ -6638,38 +6716,22 @@
     updateSidebarGeometryCache(viewport);
     const atHome = navAtHome !== undefined ? navAtHome : nativeNavigationAtHome(viewport);
     const nextSidebarTopOffset = atHome && viewport ? viewport.top - viewport.navRect.top : sidebarTopOffset;
-    const bounds = viewport
-      ? sidebarPlacement(
-        viewport.navRect,
-        viewport.nav ? nextSidebarTopOffset : viewport.top - viewport.navRect.top,
-        viewport.bottom,
-        innerWidth,
-        innerHeight,
-      )
-      : null;
-    const focused = document.activeElement;
-    const nativeEntry = focused instanceof Element
-      && !focused.closest('[data-zapia-manager-control]')
-      && isEditableTarget(focused)
-      && Boolean(viewport)
-      && focused.getBoundingClientRect().left < viewport.navRect.right;
-    let actionRect = renameMenuActionRect;
-    if (actionRect === undefined) {
-      const action = visibleMenuAction(MENU_RENAME_ACTION, buttonNodes);
-      actionRect = action ? action.getBoundingClientRect() : null;
-    }
-    const menuOverlaps = Boolean(bounds && actionRect && rectanglesOverlap(bounds, actionRect));
-    const hidden = !bounds || radarOpen || nativeEntry || menuOverlaps;
+    const layout = readSidebarLayoutState(viewport, {
+      topOffset: nextSidebarTopOffset,
+      radarOpen,
+      menuRect: renameMenuActionRect,
+      buttonNodes,
+    });
     const shouldScrollHome = Boolean(
-      viewport?.nav && !preferences.panel.minimized && !atHome && !nativeEntry && !radarOpen
+      viewport?.nav && !preferences.panel.minimized && !atHome && !layout.nativeTextEntry && !layout.radarOpen
       && !sidebarHomePending && !chatScanRunning && !chatActionDepth,
     );
     return {
       viewport,
       atHome,
       nextSidebarTopOffset,
-      bounds,
-      hidden,
+      bounds: layout.bounds,
+      hidden: layout.hidden,
       shouldScrollHome,
     };
   }
@@ -6892,17 +6954,6 @@
   function mountControls() {
     if (lifetime.signal.aborted) return;
     applyMountControlsPlan(readMountControlsPlan());
-  }
-
-  function scheduleMount() {
-    if (observerScheduled) return;
-
-    observerScheduled = true;
-
-    queueMicrotask(() => {
-      observerScheduled = false;
-      mountControls();
-    });
   }
 
   function installStyles(doc = document) {
@@ -7473,10 +7524,7 @@
     let before = null;
 
     for (;;) {
-      const url = new URL(`/api/v1/threads/${encodeURI(threadId)}/messages`, apiSession.origin);
-      for (const [name, value] of Object.entries(apiSession.params)) url.searchParams.set(name, value);
-      url.searchParams.set('limit', '100');
-      if (before) url.searchParams.set('before', before);
+      const url = threadMessagesUrl(threadId, apiSession, { limit: '100', before });
 
       const response = await fetch(url, { signal: lifetime.signal });
       if (response.status === 401 || response.status === 403) {
