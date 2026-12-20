@@ -1,0 +1,55 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Set up Node.js 22
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '22'
+
+      - name: Syntax check
+        run: |
+          bash -n .githooks/pre-commit
+          node --check zapia-manager.user.js
+          node --check scripts/reload-userscript.mjs
+          node --check scripts/smoke-zapia.mjs
+          node --check test/zapia-manager.test.mjs
+
+      - name: Verify userscript version consistency
+        run: |
+          node -e '
+            const fs = require("node:fs");
+            const src = fs.readFileSync("zapia-manager.user.js", "utf8");
+            const header = src.match(/^\/\/\s*@version\s+(\S+)/m)?.[1];
+            const runtime = src.match(/^\s*const\s+SCRIPT_VERSION\s*=\s*[\x27"]([^\x27"]+)[\x27"]\s*;?/m)?.[1];
+            if (!header || !runtime) {
+              console.error("Failed to extract @version or SCRIPT_VERSION from zapia-manager.user.js");
+              process.exit(1);
+            }
+            if (header !== runtime) {
+              console.error(`Version mismatch: @version (${header}) !== SCRIPT_VERSION (${runtime})`);
+              process.exit(1);
+            }
+            console.log(`Version verified: ${header}`);
+          '
+
+      - name: Run unit tests
+        run: node --test test/zapia-manager.test.mjs
