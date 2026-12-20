@@ -120,6 +120,15 @@
       && rect.top < CHAT_HEADER_BOTTOM;
   }
 
+  function selectNativeRenameInput(candidates, activeElement = null) {
+    const enabled = [...(candidates ?? [])].filter(
+      (element) => element && !element.disabled && !element.hasAttribute?.('disabled'),
+    );
+    if (!enabled.length) return null;
+    if (activeElement && enabled.includes(activeElement)) return activeElement;
+    return enabled.find((element) => String(element.value ?? '').length > 0) ?? enabled[0];
+  }
+
   // The conversation body: right of the sidebar, below the header, above the composer.
   function isChatBodyPoint({ clientX, clientY, navRight, composerTop }) {
     return clientX >= navRight
@@ -3181,6 +3190,7 @@
     isHoverActionLabel,
     isMenuButtonLabel,
     isChatHeaderControl,
+    selectNativeRenameInput,
     radarNavigationDirection,
     radarKeyboardAction,
     isRadarNavigationCandidate,
@@ -4157,7 +4167,7 @@
       ...document.querySelectorAll(
         '[role="menu"], [data-radix-menu-content], [data-radix-popper-content-wrapper]',
       ),
-    ].filter(isVisible);
+    ].filter((menu) => !menu.closest?.('[data-zapia-manager-control]') && isVisible(menu));
   }
 
   function visibleSemanticMenuAction(pattern, buttonNodes = null) {
@@ -4194,22 +4204,19 @@
   }
 
   function nativeRenameInput() {
-    const dialog = [
+    const selector = 'input:not([disabled]):not([type="checkbox"]):not([type="radio"]):not([type="submit"]):not([type="button"]):not([type="hidden"]), textarea:not([disabled])';
+    const dialogs = [
       ...document.querySelectorAll(
         'dialog, [role="dialog"], [data-radix-dialog-content]',
       ),
-    ]
-      .filter(isVisible)
-      .find((candidate) =>
-        candidate.querySelector(
-          'input:not([type="checkbox"]):not([type="radio"]), textarea',
-        ),
-      );
+    ].filter((candidate) => !candidate.closest?.('[data-zapia-manager-control]') && isVisible(candidate));
 
-    if (dialog) {
-      return dialog.querySelector(
-        'input:not([type="checkbox"]):not([type="radio"]), textarea',
+    for (const dialog of dialogs) {
+      const inputs = [...dialog.querySelectorAll(selector)].filter(
+        (el) => !el.disabled && !el.hasAttribute?.('disabled') && isVisible(el),
       );
+      const selected = selectNativeRenameInput(inputs, document.activeElement);
+      if (selected) return selected;
     }
 
     const focused = document.activeElement;
@@ -4219,6 +4226,8 @@
         focused instanceof HTMLInputElement
         || focused instanceof HTMLTextAreaElement
       )
+      && !focused.disabled
+      && !focused.hasAttribute?.('disabled')
       && isVisible(focused)
       && !focused.closest('[data-zapia-manager-control]')
     ) {
@@ -4283,6 +4292,8 @@
   }
 
   function setInputValue(input, value) {
+    const nextValue = String(value ?? '');
+    input.focus?.();
     const prototype = input instanceof HTMLTextAreaElement
       ? HTMLTextAreaElement.prototype
       : HTMLInputElement.prototype;
@@ -4292,38 +4303,55 @@
       'value',
     )?.set;
 
-    setter?.call(input, value);
+    setter?.call(input, nextValue);
+    try {
+      input.selectionStart = nextValue.length;
+      input.selectionEnd = nextValue.length;
+    } catch {
+      // Non-text inputs do not expose selection offsets.
+    }
 
-    input.dispatchEvent(new Event('input', { bubbles: true }));
+    input.dispatchEvent(
+      typeof InputEvent === 'function'
+        ? new InputEvent('input', { bubbles: true, inputType: 'insertText', data: nextValue })
+        : new Event('input', { bubbles: true }),
+    );
     input.dispatchEvent(new Event('change', { bubbles: true }));
   }
 
   function visibleSaveAction() {
+    const isEnabledButton = (button) => (
+      button
+      && !button.disabled
+      && button.getAttribute?.('aria-disabled') !== 'true'
+    );
     const htmlAction = [
       ...document.querySelectorAll(
         'dialog, [role="dialog"], [data-radix-dialog-content]',
       ),
     ]
-      .filter(isVisible)
+      .filter((dialog) => !dialog.closest?.('[data-zapia-manager-control]') && isVisible(dialog))
       .flatMap((dialog) => [
         ...dialog.querySelectorAll(
           'button, [role="button"]',
         ),
       ])
       .find((button) => {
+        if (!isEnabledButton(button)) return false;
         const label = normalizeSpace(
           button.textContent
           || button.getAttribute('aria-label'),
         );
 
-        return /^(?:salvar|save|confirmar|confirm)$/i.test(label)
+        return /^(?:salvar|save|confirmar|confirm|ok)$/i.test(label)
           && !DELETE_PATTERN.test(label);
       });
 
-    return htmlAction
-      ?? semanticButton(
-        /^(?:salvar|save|confirmar|confirm|ok)$/i,
-      );
+    if (htmlAction) return htmlAction;
+    const semanticAction = semanticButton(
+      /^(?:salvar|save|confirmar|confirm|ok)$/i,
+    );
+    return isEnabledButton(semanticAction) ? semanticAction : null;
   }
 
   const notificationCenter = createNotificationCenter({
@@ -4683,15 +4711,12 @@
       'the native rename dialog',
     );
 
-    const saveAction = visibleSaveAction();
-
-    if (!input || !saveAction) {
-      throw new Error(
-        'The native rename dialog does not expose a safe text input and save button.',
-      );
-    }
-
     setInputValue(input, transform(input.value));
+    await nextFrame();
+    const saveAction = await waitFor(
+      visibleSaveAction,
+      'the native rename save button',
+    );
     saveAction.click();
 
     await waitFor(

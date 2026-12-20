@@ -7110,3 +7110,41 @@ for (const statusCode of [401, 403]) {
     }
   });
 }
+
+test('selectNativeRenameInput skips Flutter disabled dummy input and prefers active or populated enabled input', () => {
+  const disabledOverlay = { disabled: true, value: '', hasAttribute: (name) => name === 'disabled' };
+  const activeRealInput = { disabled: false, value: 'LMD Cidadania Espanhola', hasAttribute: () => false };
+  const emptyEnabled = { disabled: false, value: '', hasAttribute: () => false };
+  const otherEnabled = { disabled: false, value: 'Other title', hasAttribute: () => false };
+
+  assert.equal(
+    manager.selectNativeRenameInput([disabledOverlay, activeRealInput], activeRealInput),
+    activeRealInput,
+  );
+  assert.equal(
+    manager.selectNativeRenameInput([disabledOverlay, activeRealInput], null),
+    activeRealInput,
+  );
+  assert.equal(
+    manager.selectNativeRenameInput([emptyEnabled, otherEnabled], emptyEnabled),
+    emptyEnabled,
+  );
+  assert.equal(
+    manager.selectNativeRenameInput([emptyEnabled, otherEnabled], null),
+    otherEnabled,
+  );
+  assert.equal(
+    manager.selectNativeRenameInput([disabledOverlay], disabledOverlay),
+    null,
+  );
+});
+
+test('rename helpers scope native menus/dialogs outside managed controls and accept enabled OK buttons', () => {
+  const source = fs.readFileSync(new URL('../zapia-manager.user.js', import.meta.url), 'utf8');
+  assert.match(source, /function visibleMenus\(\)[\s\S]*?!menu\.closest\?\.\('\[data-zapia-manager-control\]'\)/);
+  assert.match(source, /function nativeRenameInput\(\)[\s\S]*?!candidate\.closest\?\.\('\[data-zapia-manager-control\]'\)/);
+  assert.match(source, /function nativeRenameInput\(\)[\s\S]*?selectNativeRenameInput\(inputs,\s*document\.activeElement\)/);
+  assert.match(source, /function visibleSaveAction\(\)[\s\S]*?!dialog\.closest\?\.\('\[data-zapia-manager-control\]'\)/);
+  assert.match(source, /function visibleSaveAction\(\)[\s\S]*?salvar\|save\|confirmar\|confirm\|ok/);
+  assert.match(source, /function visibleSaveAction\(\)[\s\S]*?aria-disabled'\)\s*!==\s*'true'/);
+});
