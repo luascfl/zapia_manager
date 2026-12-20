@@ -306,14 +306,6 @@
       && plain.startsWith(normalizeEmoji(prefixes[index]));
   }
 
-  function filterChats(chats, filters, prefixes) {
-    if (!filters.size) return chats;
-
-    return chats.filter(({ title }) =>
-      [...filters].some((filter) => chatMatchesFilter(title, filter, prefixes)),
-    );
-  }
-
   function normalizeSearchText(value) {
     return normalizeSpace(value)
       .normalize('NFD')
@@ -532,12 +524,6 @@
     return chats.filter((chat) => chat.id !== id);
   }
 
-
-  function canActivateDeleteCandidate({ containerRole, label }) {
-    return containerRole === 'menu'
-      && DELETE_PATTERN.test(normalizeSpace(label));
-  }
-
   function shortcutLabel(shortcut) {
     const key = shortcut.code
       .replace(/^Key/u, '')
@@ -630,19 +616,6 @@
     });
   }
 
-  function needsRemount(records) {
-    return records.some((record) => {
-      if (isManagedNode(record.target)) return false;
-
-      const changedNodes = [
-        ...record.addedNodes,
-        ...record.removedNodes,
-      ];
-
-      return changedNodes.some((node) => !isManagedNode(node));
-    });
-  }
-
   function shouldShowChatManager(chatRows) {
     return chatRows.length > 0;
   }
@@ -716,33 +689,6 @@
       PREFERENCES_STORAGE_KEY,
       JSON.stringify(preferences),
     );
-  }
-
-  function parseShortcut(value) {
-    const parts = String(value ?? '')
-      .split('+')
-      .map((part) => part.trim())
-      .filter(Boolean);
-
-    const key = parts.pop()?.toUpperCase();
-
-    const code = /^[A-Z]$/u.test(key)
-      ? `Key${key}`
-      : /^[0-9]$/u.test(key)
-        ? `Digit${key}`
-        : /^F(?:[1-9]|1[0-2])$/u.test(key)
-          ? key
-          : null;
-
-    const shortcut = {
-      ctrlKey: parts.some((part) => /^ctrl$/i.test(part)),
-      altKey: parts.some((part) => /^alt$/i.test(part)),
-      shiftKey: parts.some((part) => /^shift$/i.test(part)),
-      metaKey: parts.some((part) => /^meta$/i.test(part)),
-      code,
-    };
-
-    return isShortcut(shortcut) ? shortcut : null;
   }
 
   function shouldPassThroughShortcutKey(event) {
@@ -1066,55 +1012,6 @@
       statusNode.textContent = text;
     }
     return true;
-  }
-
-  function ensureToastRegion(doc = document) {
-    let region = doc.querySelector('[data-zapia-manager-toast-region]');
-    if (region) return region;
-
-    region = createManagedSurface('div', {
-      className: 'zapia-manager-toast-region',
-      doc,
-    });
-    region.dataset.zapiaManagerToastRegion = 'true';
-
-    const statusNode = doc.createElement('div');
-    statusNode.className = 'zapia-manager-toast zapia-manager-toast-status';
-    statusNode.setAttribute('role', 'status');
-    statusNode.setAttribute('aria-live', 'polite');
-    statusNode.setAttribute('aria-atomic', 'true');
-    statusNode.dataset.zapiaManagerLiveStatus = 'true';
-
-    const alertNode = doc.createElement('div');
-    alertNode.className = 'zapia-manager-toast zapia-manager-toast-alert zapia-manager-toast-error';
-    alertNode.setAttribute('role', 'alert');
-    alertNode.setAttribute('aria-live', 'assertive');
-    alertNode.setAttribute('aria-atomic', 'true');
-    alertNode.dataset.zapiaManagerLiveAlert = 'true';
-
-    region.append(statusNode, alertNode);
-    doc.body.append(region);
-    return region;
-  }
-
-  function routeToast(
-    message,
-    kind = 'info',
-    { doc = document, scheduleClear = null, cancelClear = null } = {},
-  ) {
-    const openDialogs = [...doc.querySelectorAll('dialog[open].zapia-manager-settings')];
-    const openDialog = openDialogs[openDialogs.length - 1] ?? null;
-    if (openDialog && announceInLiveRegion(openDialog, message, kind)) {
-      return { target: 'dialog', container: openDialog };
-    }
-
-    const region = ensureToastRegion(doc);
-    if (typeof cancelClear === 'function') cancelClear();
-    announceInLiveRegion(region, message, kind);
-    if (typeof scheduleClear === 'function') {
-      scheduleClear(() => clearLiveRegion(region), 4500);
-    }
-    return { target: 'body', container: region };
   }
 
   function createManagedDialog({
@@ -1729,42 +1626,6 @@
     const left = Math.max(8, Math.min(titleRect.right + 8, maxLeft));
     const top = Math.max(4, Math.round(titleRect.top + (titleRect.height - height) / 2));
     return { left: Math.round(left), top };
-  }
-
-  function configureButtonElement(element, label, title, options = {}) {
-    element.type = 'button';
-    element.className = 'zapia-manager-button';
-    element.dataset.zapiaManagerControl = 'true';
-    element.textContent = label;
-    if (title) {
-      element.title = title;
-      element.setAttribute('aria-label', title);
-    }
-    if (options.id) element.id = options.id;
-    if (options.className) {
-      for (const cls of options.className.split(/\s+/).filter(Boolean)) {
-        element.classList.add(cls);
-      }
-    }
-    if (options.focusKey) element.dataset.focusKey = options.focusKey;
-    if (options.role) element.setAttribute('role', options.role);
-    if (options.tabIndex !== undefined) element.tabIndex = options.tabIndex;
-    if (typeof options.pressed === 'boolean') {
-      element.setAttribute('aria-pressed', String(options.pressed));
-      if (element.classList) {
-        element.classList.toggle('is-active', options.pressed);
-      } else if (options.pressed) {
-        element.className = [element.className, 'is-active'].filter(Boolean).join(' ');
-      }
-    }
-    if (options.aria) {
-      for (const [name, value] of Object.entries(options.aria)) {
-        if (value === null || value === undefined) continue;
-        const attr = name.startsWith('aria-') ? name : `aria-${name}`;
-        element.setAttribute(attr, String(value));
-      }
-    }
-    return element;
   }
 
   const NOTIFICATION_HISTORY_LIMIT = 50;
@@ -2538,7 +2399,6 @@
       .zapia-manager-settings-hidden-list { display: grid; gap: 6px; max-block-size: 140px; overflow: auto; }
       .zapia-manager-settings-hidden-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; font-size: 12px; padding: 3px 0; border-bottom: 1px dashed #2a2e2e; }
       .zapia-manager-settings-hidden-row span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-inline-size: 200px; }
-      .zapia-manager-toast-region { position: fixed; z-index: 2147483647 !important; right: 16px; bottom: 16px; display: grid; gap: 6px; max-inline-size: min(420px, calc(100vw - 32px)); pointer-events: none; }
       .zapia-manager-toast-stack {
         position: fixed; z-index: 2147483647 !important; right: 16px; bottom: 16px;
         display: flex; flex-direction: column; gap: 10px;
@@ -2715,11 +2575,9 @@
     nextMenuItemIndex,
     createAriaMenuController,
     chatInfoCopyButtonPosition,
-    configureButtonElement,
     normalizeSpace,
     stripManagedPrefix,
     withPrefix,
-    canActivateDeleteCandidate,
     isHoverActionLabel,
     isMenuButtonLabel,
     isChatHeaderControl,
@@ -2746,7 +2604,6 @@
     pointInRect,
     selectedChatTextForCopy,
     chatMatchesFilter,
-    filterChats,
     normalizeSearchText,
     filterChatsByQuery,
     mergeChatList,
@@ -2779,12 +2636,10 @@
     assertChatTitle,
     isManagedNode,
     hasExternalMutation,
-    needsRemount,
     shouldShowChatManager,
     requestZapiaCacheRecovery,
     currentChatShortcut,
     withoutChatId,
-    parseShortcut,
     shortcutLabel,
     shouldPassThroughShortcutKey,
     shortcutFromEvent,
@@ -2797,8 +2652,6 @@
     protectManagedSurface,
     announceInLiveRegion,
     clearLiveRegion,
-    ensureToastRegion,
-    routeToast,
     createManagedDialog,
     validatePreferencesForm,
     installStyles,
