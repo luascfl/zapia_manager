@@ -29,27 +29,15 @@ jobs:
         run: |
           bash -n .githooks/pre-commit
           node --check zapia-manager.user.js
+          node --check scripts/cdp-client.mjs
+          node --check scripts/check-version.mjs
           node --check scripts/reload-userscript.mjs
           node --check scripts/smoke-zapia.mjs
+          node --check test/cdp-client.test.mjs
           node --check test/zapia-manager.test.mjs
 
       - name: Verify userscript version consistency
-        run: |
-          node -e '
-            const fs = require("node:fs");
-            const src = fs.readFileSync("zapia-manager.user.js", "utf8");
-            const header = src.match(/^\/\/\s*@version\s+(\S+)/m)?.[1];
-            const runtime = src.match(/^\s*const\s+SCRIPT_VERSION\s*=\s*[\x27"]([^\x27"]+)[\x27"]\s*;?/m)?.[1];
-            if (!header || !runtime) {
-              console.error("Failed to extract @version or SCRIPT_VERSION from zapia-manager.user.js");
-              process.exit(1);
-            }
-            if (header !== runtime) {
-              console.error(`Version mismatch: @version (${header}) !== SCRIPT_VERSION (${runtime})`);
-              process.exit(1);
-            }
-            console.log(`Version verified: ${header}`);
-          '
+        run: node scripts/check-version.mjs
 
       - name: Run unit tests
-        run: node --test test/zapia-manager.test.mjs
+        run: node --test test/zapia-manager.test.mjs test/cdp-client.test.mjs
