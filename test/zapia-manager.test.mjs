@@ -3996,7 +3996,8 @@ test('copySelectedChatsContext updates only the copy button label without rebuil
     title: `Chat ${i}`,
     pinned: false,
   }));
-  const progressLabels = [];
+  const inFlightSnapshots = [];
+  const labelTransitions = [];
   let capturedPanel = null;
   let capturedMetrics = null;
   const env = bootUserscriptHarness(chats, {
@@ -4004,8 +4005,10 @@ test('copySelectedChatsContext updates only the copy button label without rebuil
       const urlStr = String(url);
       if (urlStr.includes('/messages')) {
         if (capturedPanel) {
-          progressLabels.push({
-            label: capturedPanel.querySelector('.zapia-manager-copy-context')?.textContent,
+          const btn = capturedPanel.querySelector('.zapia-manager-copy-context');
+          inFlightSnapshots.push({
+            label: btn?.textContent,
+            disabled: btn?.disabled,
             created: capturedMetrics.createdElements,
             removed: capturedMetrics.removedElements,
             replaceChildren: capturedMetrics.replaceChildrenCalls,
@@ -4040,18 +4043,43 @@ test('copySelectedChatsContext updates only the copy button label without rebuil
     }
 
     const rowBefore = capturedPanel.querySelectorAll('.zapia-manager-chat-option')[0];
-    env.resetMetrics();
     const copyBtn = capturedPanel.querySelector('.zapia-manager-copy-context');
+    const textContentDesc = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(copyBtn), 'textContent');
+    Object.defineProperty(copyBtn, 'textContent', {
+      configurable: true,
+      get() { return textContentDesc.get.call(this); },
+      set(v) {
+        textContentDesc.set.call(this, v);
+        labelTransitions.push({
+          label: String(v),
+          created: capturedMetrics.createdElements,
+          removed: capturedMetrics.removedElements,
+          replaceChildren: capturedMetrics.replaceChildrenCalls,
+        });
+      },
+    });
+
+    env.resetMetrics();
     copyBtn.dispatchEvent({ type: 'click', bubbles: true });
-    // Let async copy loop settle
+    // Let async copy pool settle
     await new Promise((resolve) => setTimeout(resolve, 25));
 
-    assert.equal(progressLabels.length, 3);
-    assert.deepEqual(progressLabels.map((p) => p.label), ['Copying 1/3…', 'Copying 2/3…', 'Copying 3/3…']);
-    for (const p of progressLabels) {
-      assert.equal(p.created, 0);
-      assert.equal(p.removed, 0);
-      assert.equal(p.replaceChildren, 0);
+    assert.equal(inFlightSnapshots.length, 3);
+    for (const snap of inFlightSnapshots) {
+      assert.equal(snap.label, 'Copying 0/3…');
+      assert.equal(snap.disabled, true);
+      assert.equal(snap.created, 0);
+      assert.equal(snap.removed, 0);
+      assert.equal(snap.replaceChildren, 0);
+    }
+    assert.deepEqual(
+      labelTransitions.map((t) => t.label),
+      ['Copying 0/3…', 'Copying 1/3…', 'Copying 2/3…', 'Copying 3/3…', 'Copy context'],
+    );
+    for (const transition of labelTransitions) {
+      assert.equal(transition.created, 0);
+      assert.equal(transition.removed, 0);
+      assert.equal(transition.replaceChildren, 0);
     }
     assert.equal(copyBtn.textContent, 'Copy context');
     assert.equal(copyBtn.disabled, false);
@@ -4060,3 +4088,312 @@ test('copySelectedChatsContext updates only the copy button label without rebuil
     env.sandbox.__zapiaManager.dispose();
   }
 });
+
+test('copySelectedChatsContext enforces a concurrency cap of 4 workers', async () => {
+  const chats = Array.from({ length: 10 }, (_, i) => ({
+    id: `chat-${i}`,
+    threadId: `thread-${i}`,
+    title: `Chat ${i}`,
+    pinned: false,
+  }));
+  let inFlight = 0;
+  let maxInFlight = 0;
+  let completedFetches = 0;
+  let copiedText = '';
+
+  const env = bootUserscriptHarness(chats, {
+    fetchImpl: async (url) => {
+      const urlStr = String(url);
+      if (urlStr.includes('/messages')) {
+        inFlight += 1;
+        maxInFlight = Math.max(maxInFlight, inFlight);
+        await new Promise((resolve) => setTimeout(resolve, 10));
+        inFlight -= 1;
+        completedFetches += 1;
+        const match = urlStr.match(/\/threads\/([^/]+)\/messages/);
+        const threadId = match ? match[1] : 'unknown';
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            messages: [{ message_id: `m-${threadId}`, sequence: 1, role: 'user', message_type: 'TEXT', content: `msg-${threadId}` }],
+            has_more: false,
+          }),
+          clone() { return this; },
+        };
+      }
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({ threads: [], threads_pinned: [], has_more: false }),
+        clone() { return this; },
+      };
+    },
+  });
+  try {
+    env.sandbox.navigator.clipboard.writeText = async (text) => { copiedText = text; };
+    await env.sandbox.fetch('https://app.zapia.com/api/v1/threads?contact_number=1&device_id=2&user_email=a@b.c&auth_token=tok');
+
+    const panel = env.doc.querySelector('[data-zapia-manager-panel]');
+    for (const cb of panel.querySelectorAll('.zapia-manager-chat-option input[type="checkbox"]')) {
+      cb.checked = true;
+      cb.dispatchEvent({ type: 'click', bubbles: true });
+    }
+
+    const copyBtn = panel.querySelector('.zapia-manager-copy-context');
+    copyBtn.dispatchEvent({ type: 'click', bubbles: true });
+    await new Promise((resolve) => setTimeout(resolve, 100));
+
+    assert.equal(completedFetches, 10);
+    assert.equal(maxInFlight, 4);
+    assert.equal(copyBtn.textContent, 'Copy context');
+    assert.equal(copyBtn.disabled, false);
+    assert.equal(copiedText.split('\n\n---\n\n').length, 10);
+  } finally {
+    env.sandbox.__zapiaManager.dispose();
+  }
+});
+
+test('copySelectedChatsContext preserves exact selection order when responses finish out of order', async () => {
+  const chats = [
+    { id: 'chat-0', threadId: 'thread-0', title: 'Alpha', pinned: false },
+    { id: 'chat-1', threadId: 'thread-1', title: 'Beta', pinned: false },
+    { id: 'chat-2', threadId: 'thread-2', title: 'Gamma', pinned: false },
+    { id: 'chat-3', threadId: 'thread-3', title: 'Delta', pinned: false },
+  ];
+  const delays = new Map([
+    ['thread-0', 40],
+    ['thread-1', 25],
+    ['thread-2', 10],
+    ['thread-3', 1],
+  ]);
+  const completionOrder = [];
+  let copiedText = '';
+
+  const env = bootUserscriptHarness(chats, {
+    fetchImpl: async (url) => {
+      const urlStr = String(url);
+      if (urlStr.includes('/messages')) {
+        const match = urlStr.match(/\/threads\/([^/]+)\/messages/);
+        const threadId = match[1];
+        await new Promise((resolve) => setTimeout(resolve, delays.get(threadId) ?? 0));
+        completionOrder.push(threadId);
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            messages: [{ message_id: `m-${threadId}`, sequence: 1, role: 'user', message_type: 'TEXT', content: `Body of ${threadId}` }],
+            has_more: false,
+          }),
+          clone() { return this; },
+        };
+      }
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({ threads: [], threads_pinned: [], has_more: false }),
+        clone() { return this; },
+      };
+    },
+  });
+  try {
+    env.sandbox.navigator.clipboard.writeText = async (text) => { copiedText = text; };
+    await env.sandbox.fetch('https://app.zapia.com/api/v1/threads?contact_number=1&device_id=2&user_email=a@b.c&auth_token=tok');
+
+    const panel = env.doc.querySelector('[data-zapia-manager-panel]');
+    for (const cb of panel.querySelectorAll('.zapia-manager-chat-option input[type="checkbox"]')) {
+      cb.checked = true;
+      cb.dispatchEvent({ type: 'click', bubbles: true });
+    }
+
+    panel.querySelector('.zapia-manager-copy-context').dispatchEvent({ type: 'click', bubbles: true });
+    await new Promise((resolve) => setTimeout(resolve, 100));
+
+    assert.deepEqual(completionOrder, ['thread-3', 'thread-2', 'thread-1', 'thread-0']);
+    assert.deepEqual(
+      copiedText.split('\n\n---\n\n'),
+      [
+        '# Alpha\n\n**User**\nBody of thread-0',
+        '# Beta\n\n**User**\nBody of thread-1',
+        '# Gamma\n\n**User**\nBody of thread-2',
+        '# Delta\n\n**User**\nBody of thread-3',
+      ],
+    );
+  } finally {
+    env.sandbox.__zapiaManager.dispose();
+  }
+});
+
+test('copySelectedChatsContext preserves order for multi-thread titles and tracks chat completion', async () => {
+  const chats = [
+    { id: 'chat-0', title: 'Duplicate Title', pinned: false },
+    { id: 'chat-1', title: 'Missing Chat', pinned: false },
+    { id: 'chat-2', title: 'Single Chat', pinned: false },
+  ];
+  const delays = new Map([
+    ['t-dup-1', 30],
+    ['t-dup-2', 5],
+    ['t-single', 15],
+  ]);
+  let copiedText = '';
+  const progressLabels = [];
+
+  const env = bootUserscriptHarness(chats, {
+    fetchImpl: async (url) => {
+      const urlStr = String(url);
+      if (urlStr.includes('/messages')) {
+        const match = urlStr.match(/\/threads\/([^/]+)\/messages/);
+        const threadId = match[1];
+        await new Promise((resolve) => setTimeout(resolve, delays.get(threadId) ?? 0));
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            messages: [{ message_id: `m-${threadId}`, sequence: 1, role: 'user', message_type: 'TEXT', content: `From ${threadId}` }],
+            has_more: false,
+          }),
+          clone() { return this; },
+        };
+      }
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          threads: [
+            { id: 't-dup-1', label: 'Duplicate Title' },
+            { id: 't-dup-2', label: 'Duplicate Title' },
+            { id: 't-single', label: 'Single Chat' },
+          ],
+          threads_pinned: [],
+          has_more: false,
+        }),
+        clone() { return this; },
+      };
+    },
+  });
+  try {
+    env.sandbox.navigator.clipboard.writeText = async (text) => { copiedText = text; };
+    await env.sandbox.fetch('https://app.zapia.com/api/v1/threads?contact_number=1&device_id=2&user_email=a@b.c&auth_token=tok');
+    await new Promise((resolve) => setTimeout(resolve, 0));
+
+    const panel = env.doc.querySelector('[data-zapia-manager-panel]');
+    for (const cb of panel.querySelectorAll('.zapia-manager-chat-option input[type="checkbox"]')) {
+      cb.checked = true;
+      cb.dispatchEvent({ type: 'click', bubbles: true });
+    }
+
+    const copyBtn = panel.querySelector('.zapia-manager-copy-context');
+    const textContentDesc = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(copyBtn), 'textContent');
+    Object.defineProperty(copyBtn, 'textContent', {
+      configurable: true,
+      get() { return textContentDesc.get.call(this); },
+      set(v) {
+        textContentDesc.set.call(this, v);
+        progressLabels.push(String(v));
+      },
+    });
+
+    copyBtn.dispatchEvent({ type: 'click', bubbles: true });
+    await new Promise((resolve) => setTimeout(resolve, 100));
+
+    // Missing Chat counted immediately (1/3), then Single Chat completes (2/3),
+    // then Duplicate Title completes only after both t-dup-2 and t-dup-1 finish (3/3).
+    assert.deepEqual(progressLabels, ['Copying 1/3…', 'Copying 2/3…', 'Copying 3/3…', 'Copy context']);
+    assert.deepEqual(
+      copiedText.split('\n\n---\n\n'),
+      [
+        '# Duplicate Title\n\n**User**\nFrom t-dup-1',
+        '# Duplicate Title\n\n**User**\nFrom t-dup-2',
+        '# Single Chat\n\n**User**\nFrom t-single',
+      ],
+    );
+  } finally {
+    env.sandbox.__zapiaManager.dispose();
+  }
+});
+
+for (const statusCode of [401, 403]) {
+  test(`copySelectedChatsContext fails fast and aborts sibling and queued requests on HTTP ${statusCode}`, async () => {
+    const chats = Array.from({ length: 8 }, (_, i) => ({
+      id: `chat-${i}`,
+      threadId: `thread-${i}`,
+      title: `Chat ${i}`,
+      pinned: false,
+    }));
+    const startedThreads = [];
+    const abortedThreads = [];
+
+    const env = bootUserscriptHarness(chats, {
+      fetchImpl: async (url, init = {}) => {
+        const urlStr = String(url);
+        if (urlStr.includes('/messages')) {
+          const match = urlStr.match(/\/threads\/([^/]+)\/messages/);
+          const threadId = match[1];
+          startedThreads.push(threadId);
+          if (threadId === 'thread-0') {
+            return {
+              ok: false,
+              status: statusCode,
+              json: async () => ({}),
+              clone() { return this; },
+            };
+          }
+          return new Promise((resolve, reject) => {
+            const onAbort = () => {
+              abortedThreads.push(threadId);
+              reject(new DOMException('The operation was aborted.', 'AbortError'));
+            };
+            if (init.signal?.aborted) {
+              onAbort();
+              return;
+            }
+            init.signal?.addEventListener('abort', onAbort, { once: true });
+            setTimeout(() => {
+              init.signal?.removeEventListener('abort', onAbort);
+              resolve({
+                ok: true,
+                status: 200,
+                json: async () => ({ messages: [], has_more: false }),
+                clone() { return this; },
+              });
+            }, 200);
+          });
+        }
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({ threads: [], threads_pinned: [], has_more: false }),
+          clone() { return this; },
+        };
+      },
+    });
+    try {
+      await env.sandbox.fetch('https://app.zapia.com/api/v1/threads?contact_number=1&device_id=2&user_email=a@b.c&auth_token=tok');
+
+      const panel = env.doc.querySelector('[data-zapia-manager-panel]');
+      for (const cb of panel.querySelectorAll('.zapia-manager-chat-option input[type="checkbox"]')) {
+        cb.checked = true;
+        cb.dispatchEvent({ type: 'click', bubbles: true });
+      }
+
+      const copyBtn = panel.querySelector('.zapia-manager-copy-context');
+      copyBtn.dispatchEvent({ type: 'click', bubbles: true });
+      await new Promise((resolve) => setTimeout(resolve, 40));
+
+      // Only the initial 4 workers started; queued threads 4..7 never started.
+      assert.deepEqual(startedThreads, ['thread-0', 'thread-1', 'thread-2', 'thread-3']);
+      assert.deepEqual(abortedThreads.sort(), ['thread-1', 'thread-2', 'thread-3']);
+      assert.equal(copyBtn.textContent, 'Copy context');
+      assert.equal(copyBtn.disabled, false);
+
+      // Session was cleared on auth error: clicking again must not start new /messages fetches.
+      startedThreads.length = 0;
+      copyBtn.dispatchEvent({ type: 'click', bubbles: true });
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      assert.deepEqual(startedThreads, []);
+      assert.equal(copyBtn.disabled, false);
+    } finally {
+      env.sandbox.__zapiaManager.dispose();
+    }
+  });
+}
