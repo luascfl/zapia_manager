@@ -1174,6 +1174,13 @@
       }
     }
     if (options.focusKey) element.dataset.focusKey = options.focusKey;
+    if (typeof options.lang === 'string') {
+      if (typeof element.setAttribute === 'function') {
+        element.setAttribute('lang', options.lang);
+      } else {
+        element.lang = options.lang;
+      }
+    }
     if (options.role) element.setAttribute('role', options.role);
     if (options.tabIndex !== undefined) element.tabIndex = options.tabIndex;
     if (typeof options.pressed === 'boolean') {
@@ -1821,9 +1828,10 @@
     function mount() {
       if (isDisposed() || !doc?.body) return;
       if (!politeRegion || !politeRegion.isConnected) {
-        politeRegion = doc.createElement('div');
-        politeRegion.className = 'zapia-manager-live-region zapia-manager-sr-only';
-        politeRegion.dataset.zapiaManagerControl = 'true';
+        politeRegion = createManagedSurface('div', {
+          className: 'zapia-manager-live-region zapia-manager-sr-only',
+          doc,
+        });
         politeRegion.dataset.zapiaManagerLive = 'polite';
         politeRegion.setAttribute('role', 'status');
         politeRegion.setAttribute('aria-live', 'polite');
@@ -1831,9 +1839,10 @@
         doc.body.append(politeRegion);
       }
       if (!assertiveRegion || !assertiveRegion.isConnected) {
-        assertiveRegion = doc.createElement('div');
-        assertiveRegion.className = 'zapia-manager-live-region zapia-manager-sr-only';
-        assertiveRegion.dataset.zapiaManagerControl = 'true';
+        assertiveRegion = createManagedSurface('div', {
+          className: 'zapia-manager-live-region zapia-manager-sr-only',
+          doc,
+        });
         assertiveRegion.dataset.zapiaManagerLive = 'assertive';
         assertiveRegion.setAttribute('role', 'alert');
         assertiveRegion.setAttribute('aria-live', 'assertive');
@@ -1841,9 +1850,11 @@
         doc.body.append(assertiveRegion);
       }
       if (!toastStack || !toastStack.isConnected) {
-        toastStack = doc.createElement('div');
-        toastStack.className = 'zapia-manager-toast-stack';
-        toastStack.dataset.zapiaManagerControl = 'true';
+        toastStack = createManagedSurface('div', {
+          className: 'zapia-manager-toast-stack',
+          doc,
+        });
+        toastStack.setAttribute('role', 'region');
         toastStack.setAttribute('aria-label', 'Notifications');
         protectSurface(toastStack);
         doc.body.append(toastStack);
@@ -1950,9 +1961,10 @@
       if (activeCopyNoticeId !== null) {
         dismissNotice(activeCopyNoticeId);
       }
-      const notice = doc.createElement('div');
-      notice.className = 'zapia-manager-chat-info-copy-feedback';
-      notice.dataset.zapiaManagerControl = 'true';
+      const notice = createManagedSurface('div', {
+        className: 'zapia-manager-chat-info-copy-feedback',
+        doc,
+      });
       notice.dataset.notificationId = String(record.id);
       notice.dataset.notificationKind = 'info';
       notice.tabIndex = 0;
@@ -2095,11 +2107,12 @@
     function renderDrawer({ focusOnOpen = false } = {}) {
       if (isDisposed() || !doc?.body || !drawerOpen) return;
       if (!drawerElement || !drawerElement.isConnected) {
-        drawerElement = doc.createElement('section');
+        drawerElement = createManagedSurface('section', {
+          className: 'zapia-manager-notification-drawer',
+          doc,
+        });
         drawerElement.id = DRAWER_ID;
-        drawerElement.className = 'zapia-manager-notification-drawer';
         drawerElement.tabIndex = -1;
-        drawerElement.dataset.zapiaManagerControl = 'true';
         drawerElement.setAttribute('aria-label', 'Notification History');
         protectSurface(drawerElement);
         drawerElement.addEventListener('keydown', (event) => {
@@ -3643,6 +3656,7 @@
         {
           className: 'zapia-manager-chat-info-copy-button',
           focusKey: 'chat-info:copy-title',
+          lang: MANAGED_UI_LANG,
         },
       );
       protectManagedSurface(chatInfoTitleCopyButton);
