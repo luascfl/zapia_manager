@@ -593,15 +593,19 @@ Run the full local CI verification suite (matching `.githooks/pre-commit` and `.
 
 ```sh
 node --check zapia-manager.user.js
+node --check scripts/bump-version.mjs
 node --check scripts/cdp-client.mjs
 node --check scripts/check-version.mjs
 node --check scripts/reload-userscript.mjs
 node --check scripts/smoke-zapia.mjs
+node --check test/bump-version.test.mjs
 node --check test/cdp-client.test.mjs
 node --check test/zapia-manager.test.mjs
 node scripts/check-version.mjs
-node --test test/zapia-manager.test.mjs test/cdp-client.test.mjs
+node --test test/zapia-manager.test.mjs test/cdp-client.test.mjs test/bump-version.test.mjs
 ```
 
 `node scripts/check-version.mjs` verifies that `// @version` matches `const SCRIPT_VERSION` in `zapia-manager.user.js` and exits with status `1` on missing or mismatched versions.
+
+On pushes to `main` touching `zapia-manager.user.js`, `.github/workflows/bump-version.yml` runs `node scripts/bump-version.mjs --if-unchanged-since <before>` to increment the patch version in both `// @version` and `const SCRIPT_VERSION` when not already bumped, so Tampermonkey picks up updates automatically.
 
