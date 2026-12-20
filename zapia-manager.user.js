@@ -35,14 +35,6 @@
   const PREFERENCES_STORAGE_KEY = 'zapia_manager_preferences_v1';
   let preferences = structuredClone(DEFAULT_PREFERENCES);
 
-  const CHAT_ROW_SELECTORS = [
-    'a[href*="/chat/"]',
-    '[data-testid*="chat-item" i]',
-    '[data-testid*="conversation-item" i]',
-    '[role="listitem"][data-chat-id]',
-    'flt-semantics[role="button"]',
-  ];
-
   const NAVIGATION_ACTION_LABELS = new Set([
     'Novo Chat',
     'Novo chat',
@@ -2094,6 +2086,7 @@
     let toastStack = null;
     let drawerElement = null;
     let drawerOpen = false;
+    let drawerKeydownBound = false;
     let autoHideInfo = false;
     let history = [];
     let historyVersion = 0;
@@ -2401,9 +2394,30 @@
       drawer.style.top = `${top}px`;
     }
 
+    function handleDrawerDocumentKeydown(event) {
+      if (!drawerOpen || event.key !== 'Escape' || event.defaultPrevented) return;
+      if (doc.querySelector?.('dialog[open]')) return;
+      event.preventDefault?.();
+      event.stopPropagation?.();
+      closeDrawer({ restoreFocus: true });
+    }
+
+    function attachDrawerDocumentKeydown() {
+      if (drawerKeydownBound || typeof doc?.addEventListener !== 'function') return;
+      doc.addEventListener('keydown', handleDrawerDocumentKeydown);
+      drawerKeydownBound = true;
+    }
+
+    function detachDrawerDocumentKeydown() {
+      if (!drawerKeydownBound) return;
+      doc?.removeEventListener?.('keydown', handleDrawerDocumentKeydown);
+      drawerKeydownBound = false;
+    }
+
     function closeDrawer({ restoreFocus = false } = {}) {
       if (!drawerOpen) return;
       drawerOpen = false;
+      detachDrawerDocumentKeydown();
       drawerElement?.remove();
       drawerElement = null;
       emitStateChange();
@@ -2412,17 +2426,19 @@
       }
     }
 
-    function renderDrawer() {
+    function renderDrawer({ focusOnOpen = false } = {}) {
       if (isDisposed() || !doc?.body || !drawerOpen) return;
       if (!drawerElement || !drawerElement.isConnected) {
         drawerElement = doc.createElement('section');
         drawerElement.id = DRAWER_ID;
         drawerElement.className = 'zapia-manager-notification-drawer';
+        drawerElement.tabIndex = -1;
         drawerElement.dataset.zapiaManagerControl = 'true';
         drawerElement.setAttribute('aria-label', 'Notification History');
         protectSurface(drawerElement);
         drawerElement.addEventListener('keydown', (event) => {
-          if (event.key !== 'Escape') return;
+          if (event.key !== 'Escape' || event.defaultPrevented) return;
+          if (doc.querySelector?.('dialog[open]')) return;
           event.preventDefault();
           event.stopPropagation();
           closeDrawer({ restoreFocus: true });
@@ -2431,7 +2447,15 @@
       }
 
       positionDrawer(drawerElement);
-      const wasFocusedOnSwitch = doc.activeElement?.classList?.contains('zapia-manager-auto-hide-switch');
+      const activeElement = doc.activeElement;
+      const focusWasInDrawer = Boolean(
+        activeElement && (activeElement === drawerElement || drawerElement.contains?.(activeElement)),
+      );
+      const focusedControl = !focusWasInDrawer ? null
+        : activeElement.classList?.contains('zapia-manager-drawer-clear') ? 'clear'
+          : activeElement.classList?.contains('zapia-manager-auto-hide-switch') ? 'switch'
+            : activeElement === drawerElement ? 'drawer'
+              : 'other';
       drawerElement.replaceChildren();
 
       const header = doc.createElement('div');
@@ -2498,17 +2522,32 @@
       }
 
       drawerElement.append(header, controls, list);
-      if (wasFocusedOnSwitch) {
-        toggleSwitch.focus?.();
+      const firstEnabledControl = (!clearButton.disabled ? clearButton : null)
+        ?? (!toggleSwitch.disabled ? toggleSwitch : null)
+        ?? drawerElement;
+      if (focusOnOpen) {
+        firstEnabledControl.focus?.();
+      } else if (focusWasInDrawer) {
+        if (focusedControl === 'clear') {
+          (!clearButton.disabled ? clearButton : !toggleSwitch.disabled ? toggleSwitch : drawerElement).focus?.();
+        } else if (focusedControl === 'switch') {
+          (!toggleSwitch.disabled ? toggleSwitch : drawerElement).focus?.();
+        } else if (focusedControl === 'drawer') {
+          drawerElement.focus?.();
+        } else {
+          firstEnabledControl.focus?.();
+        }
       }
     }
 
     function toggleDrawer() {
       if (drawerOpen) {
-        closeDrawer();
+        closeDrawer({ restoreFocus: true });
       } else {
+        if (isDisposed() || !doc?.body) return;
         drawerOpen = true;
-        renderDrawer();
+        attachDrawerDocumentKeydown();
+        renderDrawer({ focusOnOpen: true });
         emitStateChange();
       }
     }
@@ -2522,6 +2561,7 @@
       }
       activeNotices.clear();
       activeCopyNoticeId = null;
+      detachDrawerDocumentKeydown();
       drawerOpen = false;
       drawerElement?.remove();
       drawerElement = null;
@@ -3366,42 +3406,6 @@
       top: Math.max(HEADER_CLIP_TOP, primaryBottom),
       bottom: profileTop,
     };
-  }
-
-  function isFlutterChatRow(row, viewport, clip = true) {
-    if (
-      !viewport?.nav
-      || !row.matches('flt-semantics[role="button"]')
-    ) {
-      return false;
-    }
-
-    if (!viewport.nav.contains(row)) return false;
-
-    const label = normalizeSpace(
-      row.textContent
-      || row.getAttribute('aria-label')
-      || '',
-    );
-
-    if (
-      isNavigationActionLabel(label)
-      || isHoverActionLabel(label)
-    ) {
-      return false;
-    }
-
-    const rowRect = row.getBoundingClientRect();
-
-    if (rowRect.height < 20 || rowRect.height > 100) {
-      return false;
-    }
-
-    return !clip
-      || (
-        rowRect.top >= viewport.top
-        && rowRect.bottom <= viewport.bottom
-      );
   }
 
   function hasChatHoverAction(viewport) {
@@ -4373,10 +4377,6 @@
     }
     chatIdButton.style.right = `${Math.max(8, window.innerWidth - Math.min(right, window.innerWidth - 8))}px`;
     chatIdButton.style.bottom = `${Math.max(8, window.innerHeight - composerTop + 10)}px`;
-  }
-
-  function syncChatIdButton() {
-    applyChatIdButtonPlan(readChatIdButtonPlan());
   }
 
   async function deleteChat(row, expectedOverride = '') {
@@ -7059,11 +7059,6 @@
       threadsVersion += 1;
     }
     scheduleStaleCheck();
-  }
-
-  function unreadSignature() {
-    return [...unreadByThreadId].filter(([, count]) => count > 0)
-      .map(([id, count]) => `${id}:${count}`).join(',');
   }
 
   function pendingSignature() {
