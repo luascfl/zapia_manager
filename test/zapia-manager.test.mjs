@@ -1489,17 +1489,39 @@ function parseHexColor(hex) {
   ];
 }
 
-function relativeLuminance(hex) {
-  const [r, g, b] = parseHexColor(hex).map((channel) => {
+function parseRgbaColor(rgba) {
+  const match = rgba.trim().match(/^rgba\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)\s*,\s*([0-9.]+)\s*\)$/i);
+  assert.ok(match, `Expected rgba() color, got ${rgba}`);
+  return [
+    Number(match[1]),
+    Number(match[2]),
+    Number(match[3]),
+    Number(match[4]),
+  ];
+}
+
+function compositeRgbaOverHex(rgba, bgHex) {
+  const [r, g, b, alpha] = parseRgbaColor(rgba);
+  const [br, bg, bb] = parseHexColor(bgHex);
+  return [
+    r * alpha + br * (1 - alpha),
+    g * alpha + bg * (1 - alpha),
+    b * alpha + bb * (1 - alpha),
+  ];
+}
+
+function relativeLuminance(color) {
+  const rgb = Array.isArray(color) ? color : parseHexColor(color);
+  const [r, g, b] = rgb.map((channel) => {
     const srgb = channel / 255;
     return srgb <= 0.04045 ? srgb / 12.92 : ((srgb + 0.055) / 1.055) ** 2.4;
   });
   return 0.2126 * r + 0.7152 * g + 0.0722 * b;
 }
 
-function contrastRatio(fgHex, bgHex) {
-  const l1 = relativeLuminance(fgHex);
-  const l2 = relativeLuminance(bgHex);
+function contrastRatio(fgColor, bgColor) {
+  const l1 = relativeLuminance(fgColor);
+  const l2 = relativeLuminance(bgColor);
   const lighter = Math.max(l1, l2);
   const darker = Math.min(l1, l2);
   return (lighter + 0.05) / (darker + 0.05);
@@ -1548,7 +1570,7 @@ test('installStyles scopes WCAG color tokens to root containers and meets AA con
   const css = style.textContent;
   const rules = parseCssRules(css);
 
-  // Tokens must be scoped to the four Zapia Manager root containers, never :root.
+  // Tokens must be scoped to all Zapia Manager root containers, never :root.
   assert.equal(
     rules.some((rule) => rule.selector.includes(':root') && rule.body.includes('--zm-')),
     false,
@@ -1560,12 +1582,15 @@ test('installStyles scopes WCAG color tokens to root containers and meets AA con
     '.zapia-manager-row-menu',
     '.zapia-manager-settings',
     '.zapia-manager-chat-id',
+    '.zapia-manager-notification-drawer',
+    '.zapia-manager-toast-stack',
+    '.zapia-manager-chat-info-copy-feedback',
   ];
   const tokenRule = rules.find((rule) => (
     rule.body.includes('--zm-border-control')
     && rootContainers.every((container) => rule.selector.includes(container))
   ));
-  assert.ok(tokenRule, 'Expected --zm-* tokens to be declared on all four Zapia Manager root containers');
+  assert.ok(tokenRule, 'Expected --zm-* tokens to be declared on all Zapia Manager root containers');
 
   const tokens = extractCustomProperties(tokenRule.body);
   for (const requiredToken of [
@@ -1606,12 +1631,38 @@ test('installStyles scopes WCAG color tokens to root containers and meets AA con
     assert.ok(ratio >= 4.5, `${label} contrast ${ratio.toFixed(2)}:1 is below 4.5:1`);
   }
 
+  const drawerTimeRule = rules.find((entry) => entry.selector === '.zapia-manager-drawer-time');
+  assert.ok(drawerTimeRule, 'Missing CSS rule for .zapia-manager-drawer-time');
+  const drawerTimeColor = drawerTimeRule.body.match(/\bcolor\s*:\s*(#[0-9a-f]{3,6})/i)?.[1];
+  assert.equal(drawerTimeColor, '#a4abaa', '.zapia-manager-drawer-time must use #a4abaa');
+
+  const drawerWarnRule = rules.find((entry) => entry.selector === '.zapia-manager-drawer-item.is-warning');
+  const drawerErrorRule = rules.find((entry) => entry.selector === '.zapia-manager-drawer-item.is-error');
+  const drawerInfoRule = rules.find((entry) => entry.selector === '.zapia-manager-drawer-item.is-info');
+  assert.ok(drawerWarnRule && drawerErrorRule && drawerInfoRule, 'Missing drawer item severity rules');
+  const drawerWarnTint = drawerWarnRule.body.match(/\bbackground\s*:\s*(rgba\([^)]+\))/i)?.[1];
+  const drawerErrorTint = drawerErrorRule.body.match(/\bbackground\s*:\s*(rgba\([^)]+\))/i)?.[1];
+  const drawerInfoBg = drawerInfoRule.body.match(/\bbackground\s*:\s*(#[0-9a-f]{3,6})/i)?.[1];
+  assert.ok(drawerWarnTint && drawerErrorTint && drawerInfoBg, 'Expected drawer row backgrounds');
+
+  const drawerTextPairs = [
+    ['drawer timestamp on warning row (composited)', drawerTimeColor, compositeRgbaOverHex(drawerWarnTint, drawerInfoBg)],
+    ['drawer timestamp on error row (composited)', drawerTimeColor, compositeRgbaOverHex(drawerErrorTint, drawerInfoBg)],
+    ['drawer timestamp on info row', drawerTimeColor, drawerInfoBg],
+  ];
+  for (const [label, fg, bg] of drawerTextPairs) {
+    const ratio = contrastRatio(fg, bg);
+    assert.ok(ratio >= 4.5, `${label} contrast ${ratio.toFixed(2)}:1 is below 4.5:1`);
+  }
+
   // WCAG 2.2 SC 1.4.11 Non-text Contrast: >= 3:1 for control borders and focus indicators.
   const surfaces = [
     ['--zm-surface', tokens['--zm-surface']],
     ['--zm-surface-elevated', tokens['--zm-surface-elevated']],
     ['--zm-surface-field', tokens['--zm-surface-field']],
     ['--zm-surface-hover', tokens['--zm-surface-hover']],
+    ['drawer/toast surface (#1f1f23)', '#1f1f23'],
+    ['auto-hide switch OFF track (#121316)', '#121316'],
   ];
   for (const [surfaceName, surfaceHex] of surfaces) {
     const borderRatio = contrastRatio(tokens['--zm-border-control'], surfaceHex);
@@ -1625,8 +1676,50 @@ test('installStyles scopes WCAG color tokens to root containers and meets AA con
       `--zm-focus-ring on ${surfaceName} contrast ${focusRatio.toFixed(2)}:1 is below 3:1`,
     );
   }
+  for (const [surfaceName, surfaceHex] of [
+    ['error toast (#790007)', '#790007'],
+    ['warning toast (#5a3200)', '#5a3200'],
+    ['copy feedback pill (#164f42)', '#164f42'],
+  ]) {
+    const focusRatio = contrastRatio(tokens['--zm-focus-ring'], surfaceHex);
+    assert.ok(
+      focusRatio >= 3,
+      `--zm-focus-ring on ${surfaceName} contrast ${focusRatio.toFixed(2)}:1 is below 3:1`,
+    );
+  }
   const pillFocusRatio = contrastRatio(tokens['--zm-focus-ring-on-accent'], '#1f554e');
   assert.ok(pillFocusRatio >= 3, `Chat ID pill focus ring contrast ${pillFocusRatio.toFixed(2)}:1 is below 3:1`);
+
+  // Notification control borders must use shared border token or opaque >= 3:1 palette colors.
+  const openTriggerRule = rules.find((entry) => entry.selector === '.zapia-manager-notifications-trigger.is-open');
+  assert.ok(openTriggerRule, 'Missing CSS rule for .zapia-manager-notifications-trigger.is-open');
+  assert.match(openTriggerRule.body, /border-color\s*:\s*var\(--zm-border-control\)/);
+
+  const toastDismissRule = rules.find((entry) => entry.selector === '.zapia-manager-toast-dismiss');
+  assert.ok(toastDismissRule, 'Missing CSS rule for .zapia-manager-toast-dismiss');
+  assert.match(toastDismissRule.body, /border-color\s*:\s*var\(--zm-border-control\)/);
+
+  const autoHideSwitchRule = rules.find((entry) => entry.selector === '.zapia-manager-auto-hide-switch');
+  assert.ok(autoHideSwitchRule, 'Missing CSS rule for .zapia-manager-auto-hide-switch');
+  assert.match(autoHideSwitchRule.body, /border\s*:\s*1px solid var\(--zm-border-control\)/);
+
+  const errorToastDismissRule = rules.find((entry) => entry.selector === '.zapia-manager-toast-error .zapia-manager-toast-dismiss');
+  assert.ok(errorToastDismissRule, 'Missing CSS rule for .zapia-manager-toast-error .zapia-manager-toast-dismiss');
+  const errorDismissBorder = errorToastDismissRule.body.match(/border-color\s*:\s*(#[0-9a-f]{3,6})/i)?.[1];
+  assert.equal(errorDismissBorder, '#ff7a6e', 'Error toast dismiss border must be opaque #ff7a6e');
+  assert.ok(
+    contrastRatio(errorDismissBorder, '#790007') >= 3,
+    `Error toast dismiss border contrast ${contrastRatio(errorDismissBorder, '#790007').toFixed(2)}:1 is below 3:1`,
+  );
+
+  const copyDismissRule = rules.find((entry) => entry.selector === '.zapia-manager-copy-feedback-dismiss');
+  assert.ok(copyDismissRule, 'Missing CSS rule for .zapia-manager-copy-feedback-dismiss');
+  const copyDismissBorder = copyDismissRule.body.match(/border-color\s*:\s*(#[0-9a-f]{3,6})/i)?.[1];
+  assert.equal(copyDismissBorder, '#44c29d', 'Copy feedback dismiss border must be opaque #44c29d');
+  assert.ok(
+    contrastRatio(copyDismissBorder, '#164f42') >= 3,
+    `Copy feedback dismiss border contrast ${contrastRatio(copyDismissBorder, '#164f42').toFixed(2)}:1 is below 3:1`,
+  );
 
   // Required selectors must reference the centralized border and badge tokens.
   const borderedSelectors = [
@@ -1650,7 +1743,7 @@ test('installStyles scopes WCAG color tokens to root containers and meets AA con
 
   // Unified :focus-visible rules must exist and no :focus-visible rule may remove outlines (Failure F78).
   const unifiedFocusRule = rules.find((entry) => (
-    entry.selector === ':is(.zapia-manager-sidebar, .zapia-manager-row-menu, .zapia-manager-settings) :is(button, input, textarea, summary):focus-visible'
+    entry.selector === ':is(.zapia-manager-sidebar, .zapia-manager-row-menu, .zapia-manager-settings, .zapia-manager-notification-drawer, .zapia-manager-toast-stack, .zapia-manager-chat-info-copy-feedback) :is(button, input, textarea, summary):focus-visible'
   ));
   assert.ok(unifiedFocusRule, 'Missing unified root-scoped :focus-visible rule');
   assert.match(unifiedFocusRule.body, /outline\s*:\s*2px solid var\(--zm-focus-ring\)/);
@@ -1711,6 +1804,22 @@ test('SIDEBAR_STYLES enforces 24px minimum targets, header action spacing, and 2
     /\.zapia-manager-chat-select\s*\{[^}]*display:\s*inline-flex;[^}]*inline-size:\s*24px;[^}]*block-size:\s*24px;/,
   );
   assert.match(css, /\.zapia-manager-chat-menu\s*\{[^}]*min-inline-size:\s*24px;/);
+  assert.match(
+    css,
+    /\.zapia-manager-copy-feedback-dismiss\s*\{[^}]*min-block-size:\s*24px;[^}]*min-inline-size:\s*24px;/,
+  );
+  assert.match(
+    css,
+    /\.zapia-manager-auto-hide-switch\s*\{[^}]*box-sizing:\s*border-box;[^}]*inline-size:\s*40px;[^}]*block-size:\s*24px;[^}]*min-block-size:\s*24px;[^}]*padding:\s*3px;/,
+  );
+  assert.match(
+    css,
+    /\.zapia-manager-auto-hide-thumb\s*\{[^}]*inline-size:\s*16px;[^}]*block-size:\s*16px;/,
+  );
+  assert.match(
+    css,
+    /\.zapia-manager-auto-hide-switch\.is-checked\s+\.zapia-manager-auto-hide-thumb\s*\{[^}]*transform:\s*translateX\(16px\);/,
+  );
 });
 
 test('SIDEBAR_STYLES stops pending spinner under prefers-reduced-motion and is-animations-paused', () => {
