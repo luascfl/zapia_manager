@@ -4,11 +4,23 @@
 
 The production artifact is `zapia-manager.user.js`, a self-contained userscript. There is no build step or package install.
 
+Enable the repository pre-commit hook once per clone so local checks run automatically before every commit:
+
+```sh
+git config core.hooksPath .githooks
+```
+
+Full local verification (also executed by `.githooks/pre-commit`):
+
 ```sh
 node --check zapia-manager.user.js
 node --check scripts/reload-userscript.mjs
+node --check scripts/smoke-zapia.mjs
+node --check test/zapia-manager.test.mjs
 node --test test/zapia-manager.test.mjs
 ```
+
+GitHub Actions (`.github/workflows/ci.yml`) runs these same syntax checks and unit tests on every pull request and push to `main`, along with a check that `@version` matches `SCRIPT_VERSION` in `zapia-manager.user.js`.
 
 ## Replace only the userscript
 
