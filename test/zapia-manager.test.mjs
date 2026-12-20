@@ -1097,6 +1097,72 @@ test('deletion is offered only when the server answers 404 for the chat', () => 
   assert.equal(manager.shouldOfferChatDeletion(undefined), false);
 });
 
+test('filterChipDefinitions uses explicit Plain and Unread labels and separates Unread from OR type chips', () => {
+  const chips = manager.filterChipDefinitions(['✅', '⭐']);
+  assert.deepEqual(
+    chips.map(({ key, label, group }) => ({ key, label, group })),
+    [
+      { key: 'onlyUnprefixed', label: 'Plain', group: 'type' },
+      { key: 'numbered', label: '[nº]', group: 'type' },
+      { key: 'prefix-0', label: '✅', group: 'type' },
+      { key: 'prefix-1', label: '⭐', group: 'type' },
+      { key: 'unread', label: 'Unread', group: 'unread' },
+    ],
+  );
+  for (const chip of chips) {
+    assert.notEqual(chip.label, '\u00a0');
+    assert.notEqual(chip.label, '●');
+    assert.ok(chip.label.trim().length > 0);
+  }
+});
+
+test('drawerOptionLabels renders neutral emoji-aware copy for default and custom prefixes', () => {
+  assert.deepEqual(manager.drawerOptionLabels(['✔', '🟡']), [
+    ['prioritizeAgents', 'Prioritize 🟡 chats'],
+    ['prioritizeIds', 'Prioritize [id] chats'],
+    ['hideCompleted', 'Hide ✔ chats'],
+  ]);
+  assert.deepEqual(manager.drawerOptionLabels(['🏁', '🔥']), [
+    ['prioritizeAgents', 'Prioritize 🔥 chats'],
+    ['prioritizeIds', 'Prioritize [id] chats'],
+    ['hideCompleted', 'Hide 🏁 chats'],
+  ]);
+});
+
+test('validatePreferencesInput returns inline errors for invalid emojis or shortcuts without throwing', () => {
+  const chord = (code) => ({ altKey: true, shiftKey: false, ctrlKey: false, metaKey: false, code });
+  const validShortcuts = {
+    'prefix-check': chord('KeyC'),
+    'prefix-yellow': chord('KeyY'),
+    delete: chord('KeyX'),
+  };
+
+  assert.equal(manager.validatePreferencesInput(['✔', '🟡'], validShortcuts), null);
+  assert.equal(manager.validatePreferencesInput(['✔', '✔'], validShortcuts), 'Use two different emojis.');
+  assert.equal(manager.validatePreferencesInput(['', '🟡'], validShortcuts), 'Use two different emojis.');
+  assert.equal(manager.validatePreferencesInput(['12345678901234567', '🟡'], validShortcuts), 'Use two different emojis.');
+
+  const duplicateShortcuts = {
+    'prefix-check': chord('KeyC'),
+    'prefix-yellow': chord('KeyC'),
+    delete: chord('KeyX'),
+  };
+  assert.equal(
+    manager.validatePreferencesInput(['✔', '🟡'], duplicateShortcuts),
+    'Use valid shortcuts that differ from one another.',
+  );
+
+  const reservedShortcuts = {
+    'prefix-check': chord('F4'),
+    'prefix-yellow': chord('KeyY'),
+    delete: chord('KeyX'),
+  };
+  assert.equal(
+    manager.validatePreferencesInput(['✔', '🟡'], reservedShortcuts),
+    'Use valid shortcuts that differ from one another.',
+  );
+});
+
 function createMockIdbDatabase(initialEntries = new Map(), { storeName = 'box', hasStore = true } = {}) {
   const data = new Map(initialEntries);
   const transactions = [];
@@ -2394,7 +2460,7 @@ test('sidebar markup uses semantic heading, list, visible Plain filter, and acce
   assert.match(source, /panel\.setAttribute\('aria-labelledby',\s*'zapia-manager-panel-title'\)/);
   assert.match(source, /const title = document\.createElement\('h2'\);[\s\S]*title\.id = 'zapia-manager-panel-title';/);
   assert.doesNotMatch(source, /(?:text|icon)?[Bb]utton\(\s*'\\u00a0'/);
-  assert.match(source, /const unprefixed = textButton\(\s*'Plain',\s*'Show only chats without a prefix while keeping pinned chats'/);
+  assert.match(source, /key:\s*'onlyUnprefixed',\s*label:\s*'Plain',\s*hint:\s*'Show only chats without a prefix while keeping pinned chats'/);
   assert.match(source, /const list = document\.createElement\('ul'\);[\s\S]*list\.setAttribute\('role', 'list'\);/);
   assert.match(source, /const empty = document\.createElement\('li'\);/);
   assert.match(source, /const option = document\.createElement\('li'\);/);
@@ -2407,7 +2473,7 @@ test('sidebar styles include wrapping filter toolbar, non-color active cues, lis
   const source = fs.readFileSync(new URL('../zapia-manager.user.js', import.meta.url), 'utf8');
 
   assert.match(source, /\.zapia-manager-panel-heading-copy h2\s*\{[^}]*margin:\s*0;/);
-  assert.match(source, /\.zapia-manager-filters\s*\{[^}]*flex-wrap:\s*wrap;[^}]*align-items:\s*center;/);
+  assert.match(source, /\.zapia-manager-filter-chips\s*\{[^}]*flex-wrap:\s*wrap;[^}]*align-items:\s*center;/);
   assert.match(source, /\.zapia-manager-filter\.is-active\s*\{[^}]*font-weight:\s*700;[^}]*box-shadow:\s*inset 0 -2px 0 0/);
   assert.match(source, /\.zapia-manager-filter\.is-active::before\s*\{[^}]*content:\s*'\\\\2713';/);
   assert.match(source, /\.zapia-manager-chat-list\s*\{[^}]*margin:\s*0;[^}]*list-style:\s*none;/);
@@ -4360,7 +4426,6 @@ test('keyboard chat info copy button activates on Enter and Space and announces 
   assert.equal(notices[0].getAttribute('role'), 'status');
   assert.equal(notices[0].textContent, '✓ Copied');
 });
-
 test('selectRootChatRows scales linearly via parent pointers without calling contains()', () => {
   let containsCalls = 0;
   const root = { parentElement: null, parentNode: null, contains() { containsCalls += 1; return false; } };
@@ -5374,10 +5439,10 @@ test('persistent panel shell reconciles keyed rows without replaceChildren or pe
     // (dropping hidden selected chats on search intentionally creates an Undo warning toast).
     panel.querySelector('[data-focus-key="batch:clear"]').dispatchEvent({ type: 'click', bubbles: true });
 
-    // Open search, type in the middle of query: input stays mounted, focus/caret never reset, NFD runs <= 1 time
-    panel.querySelector('.zapia-manager-search').dispatchEvent({ type: 'click', bubbles: true });
+    // Focus persistent search input and type in the middle of query: input stays mounted, focus/caret never reset, NFD runs <= 1 time
     const searchInput = panel.querySelector('.zapia-manager-search-input');
     assert.ok(searchInput);
+    searchInput.focus();
     assert.equal(env.doc.activeElement, searchInput);
 
     env.resetMetrics();
@@ -5408,11 +5473,12 @@ test('persistent panel shell reconciles keyed rows without replaceChildren or pe
     assert.equal(env.metrics.listenersAttached, 0);
     assert.equal(env.metrics.nfdCalls, 1);
 
-    // Escape clears search without replaceChildren
+    // Escape clears search without replaceChildren while keeping the persistent search input mounted
     env.resetMetrics();
     searchInput.dispatchEvent({ type: 'keydown', key: 'Escape', bubbles: true });
     assert.equal(env.metrics.replaceChildrenCalls, 0);
-    assert.equal(panel.querySelector('.zapia-manager-search-input'), null);
+    assert.equal(panel.querySelector('.zapia-manager-search-input'), searchInput);
+    assert.equal(searchInput.value, '');
     assert.equal(panel.querySelectorAll('.zapia-manager-chat-option').length, 500);
 
     // Filter toggle and view option toggle do not call replaceChildren and preserve matching row nodes
@@ -5890,7 +5956,6 @@ test('pruneHiddenSelection shows warning toast with working Undo across filter, 
     assert.equal(panel.querySelector('.zapia-manager-selection-count').textContent, '3 selected');
 
     // 3. Search query drops 2 hidden chats and Undo restores query + selection
-    panel.querySelector('.zapia-manager-search').dispatchEvent({ type: 'click', bubbles: true });
     const searchInput = panel.querySelector('.zapia-manager-search-input');
     searchInput.value = 'Agent B';
     searchInput.dispatchEvent({ type: 'input', bubbles: true });
