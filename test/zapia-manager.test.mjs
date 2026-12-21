@@ -3,6 +3,10 @@ import fs, { readFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import test from 'node:test';
 import vm from 'node:vm';
+import {
+  createFakeDocumentEnv,
+  createUserscriptVmHarness,
+} from './helpers/fake-dom-harness.mjs';
 
 const require = createRequire(import.meta.url);
 const manager = require('../zapia-manager.user.js');
@@ -1644,322 +1648,10 @@ function createGeometryRuntimeHarness({
     fltSemanticsScans: 0,
   };
   const copiedTexts = [];
-  const observers = [];
-
-  class MockElement {
-    constructor(tagName, { attrs = {}, textContent = '', rect = null, parent = null } = {}) {
-      this.tagName = tagName.toUpperCase();
-      this.attrs = new Map(Object.entries(attrs));
-      this.textContent = textContent;
-      this._rect = rect ?? { left: 0, top: 0, right: 0, bottom: 0, width: 0, height: 0 };
-      this.parentElement = parent;
-      this.children = [];
-      this.dataset = {};
-      this.style = {};
-      this._classes = new Set();
-      this.isConnected = true;
-      this.classList = {
-        add: (...names) => names.forEach((n) => this._classes.add(n)),
-        remove: (...names) => names.forEach((n) => this._classes.delete(n)),
-        contains: (name) => this._classes.has(name),
-        toggle: (name, force) => {
-          const next = force === undefined ? !this._classes.has(name) : Boolean(force);
-          if (next) this._classes.add(name);
-          else this._classes.delete(name);
-          return next;
-        },
-      };
-      this._listeners = new Map();
-    }
-
-    get className() {
-      return [...this._classes].join(' ');
-    }
-
-    set className(value) {
-      this._classes = new Set(String(value ?? '').split(/\s+/).filter(Boolean));
-    }
-
-    get parentNode() {
-      return this.parentElement;
-    }
-
-    get firstChild() {
-      return this.children[0] ?? null;
-    }
-
-    get nextSibling() {
-      if (!this.parentElement) return null;
-      const idx = this.parentElement.children.indexOf(this);
-      return idx >= 0 ? (this.parentElement.children[idx + 1] ?? null) : null;
-    }
-
-    append(...nodes) {
-      for (const node of nodes) {
-        if (node && typeof node === 'object') {
-          if (node.parentElement && typeof node.remove === 'function') node.remove();
-          node.parentElement = this;
-          node.isConnected = this.isConnected;
-          this.children.push(node);
-        }
-      }
-    }
-
-    insertBefore(node, ref) {
-      if (!node || typeof node !== 'object') return node;
-      if (node.parentElement && typeof node.remove === 'function') node.remove();
-      node.parentElement = this;
-      node.isConnected = this.isConnected;
-      if (!ref) {
-        this.children.push(node);
-      } else {
-        const idx = this.children.indexOf(ref);
-        if (idx >= 0) this.children.splice(idx, 0, node);
-        else this.children.push(node);
-      }
-      return node;
-    }
-
-    replaceChildren(...nodes) {
-      this.children = [];
-      this.append(...nodes);
-    }
-
-    remove() {
-      if (this.parentElement) {
-        const idx = this.parentElement.children.indexOf(this);
-        if (idx >= 0) this.parentElement.children.splice(idx, 1);
-      }
-      this.parentElement = null;
-      this.isConnected = false;
-    }
-
-    getAttribute(name) {
-      if (name === 'data-zapia-manager-control' && this.dataset.zapiaManagerControl) {
-        return this.dataset.zapiaManagerControl;
-      }
-      if (name === 'data-zapia-manager-panel' && this.dataset.zapiaManagerPanel) {
-        return this.dataset.zapiaManagerPanel;
-      }
-      return this.attrs.has(name) ? this.attrs.get(name) : null;
-    }
-
-    setAttribute(name, value) {
-      this.attrs.set(name, String(value));
-    }
-
-    removeAttribute(name) {
-      this.attrs.delete(name);
-    }
-
-    hasAttribute(name) {
-      return this.attrs.has(name);
-    }
-
-    contains(other) {
-      let cur = other;
-      while (cur) {
-        if (cur === this) return true;
-        cur = cur.parentElement;
-      }
-      return false;
-    }
-
-    matches(selector) {
-      return selector.split(',').some((part) => {
-        const s = part.trim();
-        if (s === 'flt-semantics') return this.tagName === 'FLT-SEMANTICS';
-        if (s === 'flt-semantics-scroll-overflow') return this.tagName === 'FLT-SEMANTICS-SCROLL-OVERFLOW';
-        if (s === 'flt-semantics[role="button"]') {
-          return this.tagName === 'FLT-SEMANTICS' && this.getAttribute('role') === 'button';
-        }
-        if (s === '[data-zapia-manager-control]') {
-          return Boolean(this.dataset.zapiaManagerControl || this.attrs.has('data-zapia-manager-control'));
-        }
-        if (s === '[data-zapia-manager-panel]') {
-          return Boolean(this.dataset.zapiaManagerPanel || this.attrs.has('data-zapia-manager-panel'));
-        }
-        if (s === 'h1' || s === 'h2' || s === 'h3') return this.tagName === s.toUpperCase();
-        if (s === '.zapia-manager-sidebar:not(.is-sidebar-hidden):not(.is-minimized)') {
-          return this._classes.has('zapia-manager-sidebar')
-            && !this._classes.has('is-sidebar-hidden')
-            && !this._classes.has('is-minimized');
-        }
-        if (s === 'flt-semantics[aria-label="Menu de navegação"]') {
-          return this.tagName === 'FLT-SEMANTICS' && this.getAttribute('aria-label') === 'Menu de navegação';
-        }
-        if (s === '.zapia-manager-minimize-trigger') {
-          return this.className.split(/\s+/).includes('zapia-manager-minimize-trigger')
-            || this._classes.has('zapia-manager-minimize-trigger');
-        }
-        return false;
-      });
-    }
-
-    closest(selector) {
-      let cur = this;
-      while (cur) {
-        if (typeof cur.matches === 'function' && cur.matches(selector)) return cur;
-        cur = cur.parentElement;
-      }
-      return null;
-    }
-
-    getBoundingClientRect() {
-      counters.getBoundingClientRect += 1;
-      return { ...this._rect };
-    }
-
-    getClientRects() {
-      counters.getClientRects += 1;
-      return this._rect.width > 0 && this._rect.height > 0 ? [{ ...this._rect }] : [];
-    }
-
-    querySelectorAll(selector) {
-      counters.querySelectorAll += 1;
-      if (selector.includes('flt-semantics')) counters.fltSemanticsScans += 1;
-      const out = [];
-      const walk = (node) => {
-        for (const child of node.children ?? []) {
-          if (typeof child.matches === 'function') {
-            if (child.matches(selector)) out.push(child);
-            walk(child);
-          }
-        }
-      };
-      walk(this);
-      return out;
-    }
-
-    querySelector(selector) {
-      counters.querySelector += 1;
-      return this.querySelectorAll(selector)[0] ?? null;
-    }
-
-    addEventListener(type, fn, opts) {
-      if (!this._listeners.has(type)) this._listeners.set(type, []);
-      this._listeners.get(type).push({ fn, opts });
-    }
-
-    removeEventListener(type, fn) {
-      const list = this._listeners.get(type);
-      if (!list) return;
-      this._listeners.set(type, list.filter((entry) => entry.fn !== fn));
-    }
-
-    focus() {}
-    select() {}
-  }
-
-  function makeEventTarget() {
-    const listeners = [];
-    return {
-      listeners,
-      addEventListener(type, fn, opts = {}) {
-        const capture = typeof opts === 'boolean' ? opts : Boolean(opts?.capture);
-        const passive = typeof opts === 'object' && opts !== null ? opts.passive : undefined;
-        const entry = { type, fn, capture, passive, opts };
-        listeners.push(entry);
-        if (opts && typeof opts === 'object' && opts.signal) {
-          opts.signal.addEventListener('abort', () => {
-            const idx = listeners.indexOf(entry);
-            if (idx >= 0) listeners.splice(idx, 1);
-          }, { once: true });
-        }
-      },
-      removeEventListener(type, fn, opts = {}) {
-        const capture = typeof opts === 'boolean' ? opts : Boolean(opts?.capture);
-        for (let i = listeners.length - 1; i >= 0; i -= 1) {
-          const e = listeners[i];
-          if (e.type === type && e.fn === fn && e.capture === capture) {
-            listeners.splice(i, 1);
-          }
-        }
-      },
-      dispatch(type, event) {
-        const matching = listeners.filter((e) => e.type === type);
-        const ordered = [
-          ...matching.filter((e) => e.capture),
-          ...matching.filter((e) => !e.capture),
-        ];
-        for (const entry of ordered) {
-          if (event._stoppedImmediate) break;
-          entry.fn(event);
-        }
-      },
-    };
-  }
-
-  const docTarget = makeEventTarget();
-  const winTarget = makeEventTarget();
-
-  const html = new MockElement('html');
-  const head = new MockElement('head');
-  const body = new MockElement('body');
-  html.append(head, body);
-
-  const nav = new MockElement('flt-semantics', {
-    attrs: { 'aria-label': 'Menu de navegação' },
-    rect: { left: 0, top: 0, right: 280, bottom: 900, width: 280, height: 900 },
-  });
-  body.append(nav);
-
-  const primaryLabels = ['Novo Chat', 'Artefatos', 'Rotinas', 'Radar', 'Conectar'];
-  primaryLabels.forEach((label, i) => {
-    nav.append(new MockElement('flt-semantics', {
-      attrs: { role: 'button', 'aria-label': label },
-      textContent: label,
-      rect: { left: 10, top: 50 + i * 40, right: 260, bottom: 86 + i * 40, width: 250, height: 36 },
-    }));
-  });
-
-  const chatCount = Math.max(0, sidebarButtons - primaryLabels.length - 1);
-  for (let i = 0; i < chatCount; i += 1) {
-    nav.append(new MockElement('flt-semantics', {
-      attrs: { role: 'button', 'aria-label': `Chat ${i}` },
-      textContent: `Chat ${i}`,
-      rect: { left: 10, top: 300 + i * 36, right: 260, bottom: 332 + i * 36, width: 250, height: 32 },
-    }));
-  }
-
-  nav.append(new MockElement('flt-semantics', {
-    attrs: { role: 'button', 'aria-label': 'user@example.com' },
-    textContent: 'user@example.com',
-    rect: { left: 12, top: 840, right: 260, bottom: 880, width: 248, height: 40 },
-  }));
-
-  const remaining = Math.max(4, totalNodes - sidebarButtons - 1);
+  let nav = null;
   let composerNode = null;
   let titleNode = null;
   let messageNode = null;
-  for (let i = 0; i < remaining; i += 1) {
-    let textContent = `Message node ${i}`;
-    let rect = { left: 320, top: 100 + (i % 20) * 30, right: 1100, bottom: 125 + (i % 20) * 30, width: 780, height: 25 };
-    if (i === remaining - 2) {
-      textContent = 'Adicionar anexo';
-      rect = { left: 320, top: 800, right: 360, bottom: 840, width: 40, height: 40 };
-    }
-    if (pathname === '/chat-info' && i === remaining - 1) {
-      textContent = 'My Chat Info Title';
-      rect = { left: 340, top: 12, right: 620, bottom: 44, width: 280, height: 32 };
-    }
-    const node = new MockElement('flt-semantics', { textContent, rect });
-    if (i === 0) messageNode = node;
-    if (i === remaining - 2) composerNode = node;
-    if (pathname === '/chat-info' && i === remaining - 1) titleNode = node;
-    body.append(node);
-  }
-
-  const storage = new Map();
-  if (minimized) {
-    storage.set('zapia_manager_preferences_v1', JSON.stringify({ panel: { minimized: true } }));
-  }
-  const mockStorage = {
-    getItem: (k) => (storage.has(k) ? storage.get(k) : null),
-    setItem: (k, v) => storage.set(k, String(v)),
-    removeItem: (k) => storage.delete(k),
-  };
-
   let currentSelection = {
     rangeCount: 0,
     toString: () => '',
@@ -1968,99 +1660,89 @@ function createGeometryRuntimeHarness({
     }),
   };
 
-  const document = {
-    documentElement: html,
-    head,
-    body,
-    title: 'Zapia',
-    activeElement: null,
-    createElement: (tag) => new MockElement(tag),
-    createElementNS: (_ns, tag) => new MockElement(tag),
-    createTextNode: (text) => ({ nodeType: 3, textContent: String(text), remove() {} }),
-    querySelector: (sel) => html.querySelector(sel),
-    querySelectorAll: (sel) => html.querySelectorAll(sel),
-    addEventListener: docTarget.addEventListener,
-    removeEventListener: docTarget.removeEventListener,
-    execCommand: () => true,
-  };
+  const localStorageEntries = minimized
+    ? { zapia_manager_preferences_v1: JSON.stringify({ panel: { minimized: true } }) }
+    : null;
 
-  const location = {
-    href: `https://app.zapia.com${pathname}`,
-    pathname,
-    origin: 'https://app.zapia.com',
-    search: '',
-  };
-
-  const windowObj = {
+  const harness = createUserscriptVmHarness({
+    source: USERSCRIPT_SOURCE,
+    vmMode: 'runInNewContext',
+    location: {
+      href: `https://app.zapia.com${pathname}`,
+      pathname,
+      origin: 'https://app.zapia.com',
+      search: '',
+    },
     innerWidth: 1400,
     innerHeight: 900,
-    location,
-    document,
-    localStorage: mockStorage,
-    sessionStorage: mockStorage,
-    navigator: {
-      clipboard: {
-        writeText: async (text) => { copiedTexts.push(text); },
+    localStorageEntries,
+    sharedStorage: true,
+    geometryCounters: counters,
+    trackConnectedFlag: true,
+    copyRect: true,
+    separateWindowAndSandbox: true,
+    setupDom({ body, MockElement }) {
+      nav = new MockElement('flt-semantics', {
+        attrs: { 'aria-label': 'Menu de navegação' },
+        rect: { left: 0, top: 0, right: 280, bottom: 900, width: 280, height: 900 },
+      });
+      body.append(nav);
+
+      const primaryLabels = ['Novo Chat', 'Artefatos', 'Rotinas', 'Radar', 'Conectar'];
+      primaryLabels.forEach((label, i) => {
+        nav.append(new MockElement('flt-semantics', {
+          attrs: { role: 'button', 'aria-label': label },
+          textContent: label,
+          rect: { left: 10, top: 50 + i * 40, right: 260, bottom: 86 + i * 40, width: 250, height: 36 },
+        }));
+      });
+
+      const chatCount = Math.max(0, sidebarButtons - primaryLabels.length - 1);
+      for (let i = 0; i < chatCount; i += 1) {
+        nav.append(new MockElement('flt-semantics', {
+          attrs: { role: 'button', 'aria-label': `Chat ${i}` },
+          textContent: `Chat ${i}`,
+          rect: { left: 10, top: 300 + i * 36, right: 260, bottom: 332 + i * 36, width: 250, height: 32 },
+        }));
+      }
+
+      nav.append(new MockElement('flt-semantics', {
+        attrs: { role: 'button', 'aria-label': 'user@example.com' },
+        textContent: 'user@example.com',
+        rect: { left: 12, top: 840, right: 260, bottom: 880, width: 248, height: 40 },
+      }));
+
+      const remaining = Math.max(4, totalNodes - sidebarButtons - 1);
+      for (let i = 0; i < remaining; i += 1) {
+        let textContent = `Message node ${i}`;
+        let rect = { left: 320, top: 100 + (i % 20) * 30, right: 1100, bottom: 125 + (i % 20) * 30, width: 780, height: 25 };
+        if (i === remaining - 2) {
+          textContent = 'Adicionar anexo';
+          rect = { left: 320, top: 800, right: 360, bottom: 840, width: 40, height: 40 };
+        }
+        if (pathname === '/chat-info' && i === remaining - 1) {
+          textContent = 'My Chat Info Title';
+          rect = { left: 340, top: 12, right: 620, bottom: 44, width: 280, height: 32 };
+        }
+        const node = new MockElement('flt-semantics', { textContent, rect });
+        if (i === 0) messageNode = node;
+        if (i === remaining - 2) composerNode = node;
+        if (pathname === '/chat-info' && i === remaining - 1) titleNode = node;
+        body.append(node);
+      }
+    },
+    windowOverrides: {
+      navigator: {
+        clipboard: {
+          writeText: async (text) => { copiedTexts.push(text); },
+        },
       },
+      getSelection: () => currentSelection,
     },
-    addEventListener: winTarget.addEventListener,
-    removeEventListener: winTarget.removeEventListener,
-    getComputedStyle: () => {
-      counters.getComputedStyle += 1;
-      return { display: 'block', visibility: 'visible' };
+    sandboxOverrides: {
+      queueMicrotask: () => {},
     },
-    getSelection: () => currentSelection,
-    setTimeout: () => 1,
-    clearTimeout: () => {},
-    setInterval: () => 1,
-    clearInterval: () => {},
-    requestAnimationFrame: () => 1,
-    cancelAnimationFrame: () => {},
-  };
-
-  class MockMutationObserver {
-    constructor(cb) {
-      this.cb = cb;
-      this.connected = false;
-      observers.push(this);
-    }
-
-    observe() { this.connected = true; }
-    disconnect() { this.connected = false; }
-  }
-
-  const sandbox = {
-    window: windowObj,
-    document,
-    location,
-    localStorage: mockStorage,
-    sessionStorage: mockStorage,
-    navigator: windowObj.navigator,
-    Element: MockElement,
-    MutationObserver: MockMutationObserver,
-    AbortController,
-    DOMException,
-    URL,
-    Event: class {},
-    PopStateEvent: class {},
-    KeyboardEvent: class {},
-    console: { info() {}, warn() {}, error() {}, log() {} },
-    innerWidth: 1400,
-    innerHeight: 900,
-    structuredClone,
-    queueMicrotask: () => {},
-    setTimeout: windowObj.setTimeout,
-    clearTimeout: windowObj.clearTimeout,
-    setInterval: windowObj.setInterval,
-    clearInterval: windowObj.clearInterval,
-    requestAnimationFrame: windowObj.requestAnimationFrame,
-    cancelAnimationFrame: windowObj.cancelAnimationFrame,
-    performance,
-    Date,
-  };
-  windowObj.window = windowObj;
-
-  vm.runInNewContext(USERSCRIPT_SOURCE, sandbox);
+  });
 
   const resetCounters = () => {
     for (const key of Object.keys(counters)) counters[key] = 0;
@@ -2076,29 +1758,29 @@ function createGeometryRuntimeHarness({
     ...overrides,
   });
 
-  const nonPassiveWheelListeners = () => docTarget.listeners.filter(
+  const nonPassiveWheelListeners = () => harness.docTarget.listeners.filter(
     (l) => l.type === 'wheel' && l.passive === false,
   );
 
   return {
-    MockElement,
+    MockElement: harness.MockElement,
     counters,
     resetCounters,
     copiedTexts,
-    observers,
-    docTarget,
-    winTarget,
-    location,
-    body,
+    observers: harness.observers,
+    docTarget: harness.docTarget,
+    winTarget: harness.winTarget,
+    location: harness.location,
+    body: harness.body,
     nav,
-    panel: document.querySelector('[data-zapia-manager-panel]'),
+    panel: harness.document.querySelector('[data-zapia-manager-panel]'),
     composerNode,
     titleNode,
     messageNode,
     setSelection: (sel) => { currentSelection = sel; },
     makeEvent,
     nonPassiveWheelListeners,
-    dispose: () => windowObj.__zapiaManager?.dispose(),
+    dispose: harness.dispose,
   };
 }
 
@@ -3160,290 +2842,13 @@ test('SIDEBAR_STYLES stops pending spinner under prefers-reduced-motion and is-a
 });
 
 function createFakeDom() {
-  class FakeClassList {
-    constructor(owner) {
-      this.owner = owner;
-      this.set = new Set();
-    }
-    add(...names) {
-      for (const name of names) if (name) this.set.add(name);
-      this.owner._className = [...this.set].join(' ');
-    }
-    remove(...names) {
-      for (const name of names) this.set.delete(name);
-      this.owner._className = [...this.set].join(' ');
-    }
-    toggle(name, force) {
-      const next = force === undefined ? !this.set.has(name) : Boolean(force);
-      if (next) this.add(name);
-      else this.remove(name);
-      return next;
-    }
-    contains(name) {
-      return this.set.has(name);
-    }
-  }
-
-  class FakeElement {
-    constructor(tagName, ownerDocument) {
-      this.tagName = String(tagName).toUpperCase();
-      this.ownerDocument = ownerDocument;
-      this.children = [];
-      this.parentNode = null;
-      this.attributes = new Map();
-      this.listeners = new Map();
-      this.style = {};
-      this.disabled = false;
-      this._textContent = '';
-      this.title = '';
-      this.type = '';
-      this.value = '';
-      this.id = '';
-      this.tabIndex = 0;
-      this.open = false;
-      this.focused = false;
-      this.focusCount = 0;
-      this._className = '';
-      this.classList = new FakeClassList(this);
-      this.focusCalls = [];
-      this.selectionCalls = [];
-      this.dataset = new Proxy({}, {
-        get: (_, prop) => this.attributes.get(`data-${String(prop).replace(/[A-Z]/g, (m) => `-${m.toLowerCase()}`)}`),
-        set: (_, prop, value) => {
-          this.attributes.set(`data-${String(prop).replace(/[A-Z]/g, (m) => `-${m.toLowerCase()}`)}`, String(value));
-          return true;
-        },
-      });
-    }
-    get className() {
-      return this._className;
-    }
-    set className(value) {
-      this.classList.set = new Set(String(value).split(/\s+/).filter(Boolean));
-      this._className = [...this.classList.set].join(' ');
-    }
-    get textContent() {
-      if (this.children.length === 0) return this._textContent;
-      return this.children.map((child) => child.textContent).join('');
-    }
-    set textContent(value) {
-      this.children = [];
-      this._textContent = String(value ?? '');
-    }
-    get isConnected() {
-      let current = this;
-      while (current) {
-        if (current === this.ownerDocument.body) return true;
-        current = current.parentNode;
-      }
-      return false;
-    }
-    append(...nodes) {
-      for (const node of nodes) {
-        if (!node) continue;
-        if (node.parentNode) node.remove();
-        node.parentNode = this;
-        this.children.push(node);
-      }
-    }
-    replaceChildren(...nodes) {
-      for (const child of this.children) child.parentNode = null;
-      this.children = [];
-      this._textContent = '';
-      this.append(...nodes);
-    }
-    remove() {
-      if (!this.parentNode) return;
-      const idx = this.parentNode.children.indexOf(this);
-      if (idx >= 0) this.parentNode.children.splice(idx, 1);
-      if (this.ownerDocument.activeElement === this || this.contains(this.ownerDocument.activeElement)) {
-        this.ownerDocument.activeElement = this.ownerDocument.body;
-      }
-      this.parentNode = null;
-    }
-    contains(node) {
-      let current = node;
-      while (current) {
-        if (current === this) return true;
-        current = current.parentNode;
-      }
-      return false;
-    }
-    setAttribute(name, value) {
-      const str = String(value);
-      if (name === 'id') this.id = str;
-      if (name === 'class') this.className = str;
-      if (name === 'open') this.open = true;
-      this.attributes.set(name, str);
-    }
-    getAttribute(name) {
-      if (name === 'id' && this.id) return this.id;
-      if (name === 'class') return this.className || null;
-      return this.attributes.has(name) ? this.attributes.get(name) : null;
-    }
-    removeAttribute(name) {
-      this.attributes.delete(name);
-      if (name === 'open') this.open = false;
-    }
-    showModal() {
-      this.open = true;
-      this.attributes.set('open', '');
-    }
-    close() {
-      this.open = false;
-      this.attributes.delete('open');
-      this.dispatchEvent({ type: 'close' });
-    }
-    matches(selector) {
-      if (selector === '[data-focus-key]') return this.attributes.has('data-focus-key');
-      if (selector === '[data-zapia-manager-live-status]') {
-        return this.attributes.has('data-zapia-manager-live-status');
-      }
-      if (selector === '[data-zapia-manager-live-alert]') {
-        return this.attributes.has('data-zapia-manager-live-alert');
-      }
-      if (selector === '[data-zapia-manager-toast-region]') {
-        return this.attributes.has('data-zapia-manager-toast-region');
-      }
-      if (selector === 'dialog[open]') {
-        return this.tagName === 'DIALOG' && this.open;
-      }
-      if (selector === 'dialog[open].zapia-manager-settings') {
-        return this.tagName === 'DIALOG' && this.open && this.classList.contains('zapia-manager-settings');
-      }
-      if (selector.startsWith('.')) return this.classList.contains(selector.slice(1));
-      return false;
-    }
-    closest(selector) {
-      let current = this;
-      while (current) {
-        if (current.matches(selector)) return current;
-        current = current.parentNode;
-      }
-      return null;
-    }
-    querySelectorAll(selector) {
-      const results = [];
-      const walk = (node) => {
-        for (const child of node.children) {
-          if (child.matches(selector)) results.push(child);
-          walk(child);
-        }
-      };
-      walk(this);
-      return results;
-    }
-    findAll(predicate, results = []) {
-      for (const child of this.children) {
-        if (predicate(child)) results.push(child);
-        child.findAll(predicate, results);
-      }
-      return results;
-    }
-    querySelector(selector) {
-      return this.querySelectorAll(selector)[0] ?? null;
-    }
-    addEventListener(type, listener, options = {}) {
-      if (!this.listeners.has(type)) this.listeners.set(type, []);
-      this.listeners.get(type).push({ listener, once: Boolean(options?.once) });
-    }
-    dispatch(type, event = {}) {
-      return this.dispatchEvent({ type, ...event });
-    }
-    dispatchEvent(event) {
-      event.target = event.target ?? this;
-      event.preventDefault = event.preventDefault ?? (() => { event.defaultPrevented = true; });
-      event.stopPropagation = event.stopPropagation ?? (() => { event.propagationStopped = true; });
-      const list = [...(this.listeners.get(event.type) ?? [])];
-      for (const entry of list) {
-        if (entry.once) {
-          const cur = this.listeners.get(event.type) ?? [];
-          const i = cur.indexOf(entry);
-          if (i >= 0) cur.splice(i, 1);
-        }
-        entry.listener(event);
-      }
-      if (!event.propagationStopped && this.parentNode) {
-        this.parentNode.dispatchEvent(event);
-      } else if (!event.propagationStopped && !this.parentNode && this === this.ownerDocument.body) {
-        this.ownerDocument.dispatchEvent?.(event);
-      }
-      return !event.defaultPrevented;
-    }
-    focus(options) {
-      if (this.disabled) return;
-      this.focused = true;
-      this.focusCount += 1;
-      this.focusCalls.push(options ?? null);
-      this.ownerDocument.activeElement = this;
-    }
-    click() {
-      if (this.disabled) return;
-      this.dispatchEvent({ type: 'click' });
-    }
-    setSelectionRange(start, end, direction = 'none') {
-      this.selectionStart = start;
-      this.selectionEnd = end;
-      this.selectionDirection = direction;
-      this.selectionCalls.push([start, end, direction]);
-    }
-    getBoundingClientRect() {
-      return { left: 20, top: 40, right: 240, bottom: 72, width: 220, height: 32 };
-    }
-  }
-
-  const docListeners = new Map();
-  const doc = {
-    body: null,
-    activeElement: null,
-    listeners: docListeners,
-    createElement(tag) {
-      return new FakeElement(tag, doc);
-    },
-    querySelector(selector) {
-      return doc.body.querySelector(selector);
-    },
-    querySelectorAll(selector) {
-      return doc.body.querySelectorAll(selector);
-    },
-    addEventListener(type, listener, options = false) {
-      const capture = typeof options === 'boolean' ? options : Boolean(options?.capture);
-      const once = typeof options === 'object' && options !== null ? Boolean(options.once) : false;
-      if (!docListeners.has(type)) docListeners.set(type, []);
-      docListeners.get(type).push({ listener, capture, once });
-    },
-    removeEventListener(type, listener, options = false) {
-      const capture = typeof options === 'boolean' ? options : Boolean(options?.capture);
-      const list = docListeners.get(type);
-      if (!list) return;
-      const idx = list.findIndex((entry) => entry.listener === listener && entry.capture === capture);
-      if (idx >= 0) list.splice(idx, 1);
-    },
-    dispatch(type, event = {}) {
-      return doc.dispatchEvent({ type, ...event });
-    },
-    dispatchEvent(event) {
-      event.target = event.target ?? doc;
-      event.preventDefault = event.preventDefault ?? (() => { event.defaultPrevented = true; });
-      event.stopPropagation = event.stopPropagation ?? (() => { event.propagationStopped = true; });
-      const list = [...(docListeners.get(event.type) ?? [])];
-      for (const entry of list) {
-        if (entry.once) {
-          const cur = docListeners.get(event.type) ?? [];
-          const i = cur.indexOf(entry);
-          if (i >= 0) cur.splice(i, 1);
-        }
-        entry.listener(event);
-      }
-      return !event.defaultPrevented;
-    },
-    listenerCount(type) {
-      return (docListeners.get(type) ?? []).length;
-    },
-  };
-  doc.body = new FakeElement('body', doc);
-  doc.activeElement = doc.body;
-  return doc;
+  return createFakeDocumentEnv({
+    defaultRect: { left: 20, top: 40, right: 240, bottom: 72, width: 220, height: 32 },
+    bubbleToDocument: true,
+    includeDocumentElement: false,
+    queryRoot: 'body',
+    activeElementIsBody: true,
+  }).document;
 }
 
 test('createPausableTimer pauses, preserves remaining duration, resumes, and cancels cleanly', () => {
@@ -4603,13 +4008,6 @@ test('hasExternalMutation ignores managed control mutations and accepts external
 });
 
 function createRuntimeHarness() {
-  let now = 1000;
-  let nextTimerId = 1;
-  const timeouts = new Map();
-  const intervals = new Map();
-  const observers = [];
-  const docListeners = new Map();
-  const winListeners = new Map();
   const metrics = {
     rectCalls: 0,
     styleCalls: 0,
@@ -4618,7 +4016,6 @@ function createRuntimeHarness() {
     dirty: false,
     titleSets: 0,
   };
-
   const markRead = () => {
     if (metrics.dirty) {
       metrics.forcedLayouts += 1;
@@ -4629,419 +4026,113 @@ function createRuntimeHarness() {
     metrics.dirty = true;
   };
 
-  class MockClassList {
-    constructor(el) {
-      this._el = el;
-      this._set = new Set();
-    }
-    add(...names) {
-      markWrite();
-      for (const n of names) this._set.add(n);
-    }
-    remove(...names) {
-      markWrite();
-      for (const n of names) this._set.delete(n);
-    }
-    toggle(name, force) {
-      markWrite();
-      const next = force !== undefined ? Boolean(force) : !this._set.has(name);
-      if (next) this._set.add(name);
-      else this._set.delete(name);
-      return next;
-    }
-    contains(name) {
-      return this._set.has(name);
-    }
-  }
-
-  class MockElement {
-    constructor(tagName, { attrs = {}, text = '', rect = null } = {}) {
-      this.nodeType = 1;
-      this.tagName = tagName.toUpperCase();
-      this._attrs = new Map(Object.entries(attrs));
-      this._text = text;
-      this._rect = rect ?? { left: 0, top: 0, right: 0, bottom: 0, width: 0, height: 0 };
-      this.children = [];
-      this.parentElement = null;
-      this.parentNode = null;
-      this.dataset = {};
-      this.classList = new MockClassList(this);
-      this.scrollTop = 0;
-      this.disabled = false;
-      this.style = new Proxy({}, {
-        get: (target, prop) => target[prop] ?? '',
-        set: (target, prop, value) => {
-          markWrite();
-          target[prop] = value;
-          return true;
-        },
-      });
-    }
-    get textContent() { return this._text; }
-    set textContent(v) { this._text = String(v); }
-    get className() { return [...this.classList._set].join(' '); }
-    set className(v) {
-      markWrite();
-      this.classList._set = new Set(String(v).split(/\s+/).filter(Boolean));
-    }
-    get firstChild() { return this.children[0] ?? null; }
-    get nextSibling() {
-      if (!this.parentElement) return null;
-      const idx = this.parentElement.children.indexOf(this);
-      return idx >= 0 ? (this.parentElement.children[idx + 1] ?? null) : null;
-    }
-    insertBefore(node, ref) {
-      markWrite();
-      if (node.parentElement) node.remove();
-      node.parentElement = this;
-      node.parentNode = this;
-      const idx = ref ? this.children.indexOf(ref) : -1;
-      if (idx >= 0) this.children.splice(idx, 0, node);
-      else this.children.push(node);
-      return node;
-    }
-    append(...nodes) {
-      markWrite();
-      for (const n of nodes) {
-        if (n && typeof n === 'object') {
-          n.parentElement = this;
-          n.parentNode = this;
-          this.children.push(n);
-        }
-      }
-    }
-    replaceChildren(...nodes) {
-      markWrite();
-      this.children = [];
-      this.append(...nodes);
-    }
-    remove() {
-      markWrite();
-      if (this.parentElement) {
-        this.parentElement.children = this.parentElement.children.filter((c) => c !== this);
-        this.parentElement = null;
-        this.parentNode = null;
-      }
-    }
-    getAttribute(name) { return this._attrs.has(name) ? this._attrs.get(name) : null; }
-    setAttribute(name, value) { this._attrs.set(name, String(value)); }
-    removeAttribute(name) { this._attrs.delete(name); }
-    hasAttribute(name) { return this._attrs.has(name); }
-    addEventListener() {}
-    removeEventListener() {}
-    contains(other) {
-      metrics.containsCalls += 1;
-      let cur = other;
-      while (cur) {
-        if (cur === this) return true;
-        cur = cur.parentElement;
-      }
-      return false;
-    }
-    matches(selector) {
-      return selector.split(',').some((part) => {
-        const s = part.trim();
-        if (s === 'flt-semantics') return this.tagName === 'FLT-SEMANTICS';
-        if (s === 'flt-semantics[role="button"]') {
-          return this.tagName === 'FLT-SEMANTICS' && this.getAttribute('role') === 'button';
-        }
-        if (s === 'flt-semantics[aria-label="Menu de navegação"]') {
-          return this.tagName === 'FLT-SEMANTICS' && this.getAttribute('aria-label') === 'Menu de navegação';
-        }
-        if (s === 'flt-semantics[role="button"][aria-expanded]') {
-          return this.tagName === 'FLT-SEMANTICS' && this.getAttribute('role') === 'button' && this.hasAttribute('aria-expanded');
-        }
-        if (s === 'flt-semantics-host') return this.tagName === 'FLT-SEMANTICS-HOST';
-        if (s === '[data-zapia-manager-control]') return Boolean(this.dataset.zapiaManagerControl);
-        if (s === '[data-zapia-manager-panel]') return Boolean(this.dataset.zapiaManagerPanel);
-        if (s === '[data-zapia-manager-style]') return Boolean(this.dataset.zapiaManagerStyle);
-        if (s === '.zapia-manager-chat-list') return this.classList.contains('zapia-manager-chat-list');
-        if (s === '.zapia-manager-chat-id-apply') return this.classList.contains('zapia-manager-chat-id-apply');
-        if (s === 'h1' || s === 'h2' || s === 'h3') return this.tagName === s.toUpperCase();
-        return false;
-      });
-    }
-    closest(selector) {
-      let cur = this;
-      while (cur) {
-        if (cur.matches(selector)) return cur;
-        cur = cur.parentElement;
-      }
-      return null;
-    }
-    querySelectorAll(selector) {
-      const result = [];
-      const walk = (el) => {
-        for (const child of el.children) {
-          if (child instanceof MockElement) {
-            if (selector === 'flt-semantics-host > flt-semantics > flt-semantics[flt-tappable]') {
-              if (
-                child.tagName === 'FLT-SEMANTICS'
-                && child.hasAttribute('flt-tappable')
-                && child.parentElement?.tagName === 'FLT-SEMANTICS'
-                && child.parentElement?.parentElement?.tagName === 'FLT-SEMANTICS-HOST'
-              ) {
-                result.push(child);
-              }
-            } else if (selector === '[data-zapia-manager-panel] .zapia-manager-chat-list') {
-              if (child.classList.contains('zapia-manager-chat-list') && child.closest('[data-zapia-manager-panel]')) {
-                result.push(child);
-              }
-            } else if (child.matches(selector)) {
-              result.push(child);
-            }
-            walk(child);
-          }
-        }
-      };
-      walk(this);
-      return result;
-    }
-    querySelector(selector) {
-      return this.querySelectorAll(selector)[0] ?? null;
-    }
-    getBoundingClientRect() {
-      metrics.rectCalls += 1;
-      markRead();
-      return this._rect;
-    }
-    getClientRects() {
-      markRead();
-      return this._rect.width > 0 && this._rect.height > 0 ? [this._rect] : [];
-    }
-  }
-
-  const body = new MockElement('body');
-  const host = new MockElement('flt-semantics-host');
-  const rootSem = new MockElement('flt-semantics');
-  const tapOverlay = new MockElement('flt-semantics', {
-    attrs: { 'flt-tappable': 'true' },
-    rect: { left: 0, top: 0, right: 1280, bottom: 900, width: 1280, height: 900 },
-  });
-  const nav = new MockElement('flt-semantics', {
-    attrs: { role: 'navigation', 'aria-label': 'Menu de navegação' },
-    rect: { left: 0, top: 0, right: 280, bottom: 900, width: 280, height: 900 },
-  });
-  const newChatBtn = new MockElement('flt-semantics', {
-    attrs: { role: 'button' },
-    text: 'Novo Chat',
-    rect: { left: 12, top: 64, right: 260, bottom: 96, width: 248, height: 32 },
-  });
-  const profileBtn = new MockElement('flt-semantics', {
-    attrs: { role: 'button' },
-    text: 'user@example.com',
-    rect: { left: 16, top: 840, right: 260, bottom: 880, width: 244, height: 40 },
-  });
-  const chatGroup = new MockElement('flt-semantics', {
-    attrs: { role: 'group' },
-    rect: { left: 0, top: 100, right: 280, bottom: 820, width: 280, height: 720 },
-  });
-  for (let i = 0; i < 10; i += 1) {
-    chatGroup.append(new MockElement('flt-semantics', {
-      attrs: { role: 'button' },
-      text: `Conversa ${i + 1}`,
-      rect: { left: 8, top: 120 + i * 40, right: 270, bottom: 156 + i * 40, width: 262, height: 36 },
-    }));
-  }
-  nav.append(newChatBtn, chatGroup, profileBtn);
-
-  const headerBtn = new MockElement('flt-semantics', {
-    attrs: { role: 'button', 'aria-description': 'Informações do chat' },
-    text: 'Projeto Alpha',
-    rect: { left: 320, top: 12, right: 600, bottom: 48, width: 280, height: 36 },
-  });
-  const attachBtn = new MockElement('flt-semantics', {
-    attrs: { role: 'button', 'aria-label': 'Adicionar anexo' },
-    text: 'Adicionar anexo',
-    rect: { left: 320, top: 820, right: 360, bottom: 860, width: 40, height: 40 },
-  });
-  const msgNode = new MockElement('flt-semantics', {
-    attrs: { 'aria-label': 'Mensagem de Zapia: Atualizei para [42]' },
-    rect: { left: 320, top: 120, right: 900, bottom: 160, width: 580, height: 40 },
-  });
-  rootSem.append(tapOverlay, nav, headerBtn, attachBtn, msgNode);
-  host.append(rootSem);
-  body.append(host);
-
-  let hidden = false;
-  let docTitle = 'Zapia';
-  const document = {
-    body,
-    head: new MockElement('head'),
-    documentElement: body,
-    activeElement: body,
-    get hidden() { return hidden; },
-    get title() { return docTitle; },
-    set title(v) {
-      metrics.titleSets += 1;
-      docTitle = String(v);
-    },
-    createElement: (tag) => new MockElement(tag),
-    createTextNode: (text) => ({ nodeType: 3, textContent: String(text) }),
-    querySelector: (s) => body.querySelector(s),
-    querySelectorAll: (s) => body.querySelectorAll(s),
-    addEventListener(type, fn, opts) {
-      if (!docListeners.has(type)) docListeners.set(type, new Set());
-      docListeners.get(type).add(fn);
-      opts?.signal?.addEventListener('abort', () => docListeners.get(type)?.delete(fn), { once: true });
-    },
-    dispatchEvent(event) {
-      for (const fn of [...(docListeners.get(event.type) ?? [])]) fn(event);
-    },
-  };
-
-  class MockMutationObserver {
-    constructor(cb) {
-      this.cb = cb;
-      this.disconnected = false;
-      this.target = null;
-      this.options = null;
-      observers.push(this);
-    }
-    observe(target, options) {
-      this.target = target;
-      this.options = options;
-    }
-    disconnect() {
-      this.disconnected = true;
-    }
-  }
-
-  const storage = () => {
-    const map = new Map();
-    return {
-      getItem: (k) => (map.has(k) ? map.get(k) : null),
-      setItem: (k, v) => map.set(k, String(v)),
-      removeItem: (k) => map.delete(k),
-    };
-  };
-
-  const windowObj = {
-    document,
-    location: new URL('https://app.zapia.com/chat?pulsusNumber=thread-1'),
+  let headerBtn = null;
+  const pageUrl = 'https://app.zapia.com/chat?pulsusNumber=thread-1';
+  const harness = createUserscriptVmHarness({
+    vmMode: 'runInNewContext',
+    url: pageUrl,
     innerWidth: 1280,
     innerHeight: 900,
-    localStorage: storage(),
-    sessionStorage: storage(),
-    history: { pushState() {}, replaceState() {} },
-    console: { info() {}, warn() {}, error() {}, log() {} },
-    Element: MockElement,
-    HTMLInputElement: class {},
-    HTMLTextAreaElement: class {},
-    HTMLSelectElement: class {},
-    MutationObserver: MockMutationObserver,
-    AbortController,
-    DOMException,
-    URL,
-    Event,
-    CustomEvent: Event,
-    WheelEvent: Event,
-    structuredClone,
-    queueMicrotask,
-    TextDecoder,
-    Date: { now: () => now, parse: Date.parse },
-    performance: { now: () => now },
+    virtualTimers: { startTime: 1000 },
+    dateMode: 'now-only',
+    trackStyleWrites: true,
+    includeDocumentElement: false,
+    queryRoot: 'body',
+    activeElementIsBody: true,
+    hooks: {
+      onRead: markRead,
+      onWrite: markWrite,
+      onRect: () => { metrics.rectCalls += 1; },
+      onContains: () => { metrics.containsCalls += 1; },
+    },
+    onTitleSet: () => { metrics.titleSets += 1; },
     getComputedStyle() {
       metrics.styleCalls += 1;
       markRead();
       return { display: 'block', visibility: 'visible' };
     },
-    setTimeout(fn, delay = 0) {
-      const id = nextTimerId++;
-      timeouts.set(id, { fn, delay, runAt: now + delay });
-      return id;
-    },
-    clearTimeout(id) {
-      timeouts.delete(id);
-    },
-    setInterval(fn, delay = 0) {
-      const id = nextTimerId++;
-      intervals.set(id, { fn, delay, nextAt: now + delay });
-      return id;
-    },
-    clearInterval(id) {
-      intervals.delete(id);
-    },
-    requestAnimationFrame(fn) {
-      return windowObj.setTimeout(() => fn(now), 16);
-    },
-    cancelAnimationFrame(id) {
-      timeouts.delete(id);
-    },
-    addEventListener(type, fn, opts) {
-      if (!winListeners.has(type)) winListeners.set(type, new Set());
-      winListeners.get(type).add(fn);
-      opts?.signal?.addEventListener('abort', () => winListeners.get(type)?.delete(fn), { once: true });
+    sessionStorageEntries: {
+      zapia_manager_dev_snapshot: JSON.stringify({
+        chats: Array.from({ length: 10 }, (_, i) => ({
+          id: `text:Conversa ${i + 1}`,
+          title: `Conversa ${i + 1}`,
+          pinned: false,
+          threadId: `thread-${i + 1}`,
+        })),
+        filters: [],
+        selection: [],
+        sidebarTopOffset: 100,
+        activeCatalogueId: 'text:Conversa 1',
+        activeCatalogueUrl: pageUrl,
+        listScroll: 0,
+        complete: true,
+      }),
     },
     fetch: async () => ({ ok: false, status: 500, json: async () => ({}) }),
-  };
-  windowObj.window = windowObj;
-  windowObj.globalThis = windowObj;
-
-  // Seed dev snapshot so panel renders immediately without starting a scroll scan
-  windowObj.sessionStorage.setItem('zapia_manager_dev_snapshot', JSON.stringify({
-    chats: Array.from({ length: 10 }, (_, i) => ({
-      id: `text:Conversa ${i + 1}`,
-      title: `Conversa ${i + 1}`,
-      pinned: false,
-      threadId: `thread-${i + 1}`,
-    })),
-    filters: [],
-    selection: [],
-    sidebarTopOffset: 100,
-    activeCatalogueId: 'text:Conversa 1',
-    activeCatalogueUrl: windowObj.location.href,
-    listScroll: 0,
-    complete: true,
-  }));
-
-  const scriptSource = readFileSync(new URL('../zapia-manager.user.js', import.meta.url), 'utf8');
-  vm.runInNewContext(scriptSource, windowObj);
-
-  const advance = (ms) => {
-    const target = now + ms;
-    while (true) {
-      let nextDue = Infinity;
-      let kind = null;
-      let entryId = null;
-      for (const [id, t] of timeouts) {
-        if (t.runAt <= target && t.runAt < nextDue) {
-          nextDue = t.runAt;
-          kind = 'timeout';
-          entryId = id;
-        }
+    setupDom({ document, body, MockElement }) {
+      document.head = new MockElement('head');
+      const host = new MockElement('flt-semantics-host');
+      const rootSem = new MockElement('flt-semantics');
+      const tapOverlay = new MockElement('flt-semantics', {
+        attrs: { 'flt-tappable': 'true' },
+        rect: { left: 0, top: 0, right: 1280, bottom: 900, width: 1280, height: 900 },
+      });
+      const nav = new MockElement('flt-semantics', {
+        attrs: { role: 'navigation', 'aria-label': 'Menu de navegação' },
+        rect: { left: 0, top: 0, right: 280, bottom: 900, width: 280, height: 900 },
+      });
+      const newChatBtn = new MockElement('flt-semantics', {
+        attrs: { role: 'button' },
+        text: 'Novo Chat',
+        rect: { left: 12, top: 64, right: 260, bottom: 96, width: 248, height: 32 },
+      });
+      const profileBtn = new MockElement('flt-semantics', {
+        attrs: { role: 'button' },
+        text: 'user@example.com',
+        rect: { left: 16, top: 840, right: 260, bottom: 880, width: 244, height: 40 },
+      });
+      const chatGroup = new MockElement('flt-semantics', {
+        attrs: { role: 'group' },
+        rect: { left: 0, top: 100, right: 280, bottom: 820, width: 280, height: 720 },
+      });
+      for (let i = 0; i < 10; i += 1) {
+        chatGroup.append(new MockElement('flt-semantics', {
+          attrs: { role: 'button' },
+          text: `Conversa ${i + 1}`,
+          rect: { left: 8, top: 120 + i * 40, right: 270, bottom: 156 + i * 40, width: 262, height: 36 },
+        }));
       }
-      for (const [id, iv] of intervals) {
-        if (iv.nextAt <= target && iv.nextAt < nextDue) {
-          nextDue = iv.nextAt;
-          kind = 'interval';
-          entryId = id;
-        }
-      }
-      if (!kind) break;
-      now = nextDue;
-      if (kind === 'timeout') {
-        const t = timeouts.get(entryId);
-        timeouts.delete(entryId);
-        t.fn();
-      } else {
-        const iv = intervals.get(entryId);
-        iv.nextAt = now + iv.delay;
-        iv.fn();
-      }
-    }
-    now = target;
-  };
+      nav.append(newChatBtn, chatGroup, profileBtn);
+
+      headerBtn = new MockElement('flt-semantics', {
+        attrs: { role: 'button', 'aria-description': 'Informações do chat' },
+        text: 'Projeto Alpha',
+        rect: { left: 320, top: 12, right: 600, bottom: 48, width: 280, height: 36 },
+      });
+      const attachBtn = new MockElement('flt-semantics', {
+        attrs: { role: 'button', 'aria-label': 'Adicionar anexo' },
+        text: 'Adicionar anexo',
+        rect: { left: 320, top: 820, right: 360, bottom: 860, width: 40, height: 40 },
+      });
+      const msgNode = new MockElement('flt-semantics', {
+        attrs: { 'aria-label': 'Mensagem de Zapia: Atualizei para [42]' },
+        rect: { left: 320, top: 120, right: 900, bottom: 160, width: 580, height: 40 },
+      });
+      rootSem.append(tapOverlay, nav, headerBtn, attachBtn, msgNode);
+      host.append(rootSem);
+      body.append(host);
+    },
+  });
 
   return {
-    window: windowObj,
-    document,
+    window: harness.window,
+    document: harness.document,
     headerBtn,
-    observers,
-    timeouts,
-    intervals,
+    observers: harness.observers,
+    timeouts: harness.timers.timeouts,
+    intervals: harness.timers.intervals,
     metrics,
-    advance,
+    advance: harness.timers.advanceSync,
     resetMetrics() {
       metrics.rectCalls = 0;
       metrics.styleCalls = 0;
@@ -5051,8 +4142,8 @@ function createRuntimeHarness() {
       metrics.titleSets = 0;
     },
     setHidden(value) {
-      hidden = value;
-      document.dispatchEvent(new Event('visibilitychange'));
+      harness.setHidden(value);
+      harness.document.dispatchEvent(new Event('visibilitychange'));
     },
   };
 }
@@ -5128,7 +4219,6 @@ test('60Hz streaming mutations through the tab-title observer trigger at most 4 
 });
 
 function bootUserscriptHarness(chats, { listScroll = 0, fetchImpl = null, pathname = '/chat', setupDom = null } = {}) {
-  const source = fs.readFileSync(new URL('../zapia-manager.user.js', import.meta.url), 'utf8');
   const metrics = {
     createdElements: 0,
     removedElements: 0,
@@ -5142,370 +4232,45 @@ function bootUserscriptHarness(chats, { listScroll = 0, fetchImpl = null, pathna
     for (const key of Object.keys(metrics)) metrics[key] = 0;
   };
 
-  class MockClassList {
-    constructor() { this._set = new Set(); }
-    _sync(str) { this._set = new Set(String(str || '').split(/\s+/).filter(Boolean)); }
-    add(...names) { for (const n of names) if (n) this._set.add(n); }
-    remove(...names) { for (const n of names) this._set.delete(n); }
-    toggle(name, force) {
-      if (force === undefined) {
-        if (this._set.has(name)) { this._set.delete(name); return false; }
-        this._set.add(name); return true;
-      }
-      if (force) { this._set.add(name); return true; }
-      this._set.delete(name); return false;
-    }
-    contains(name) { return this._set.has(name); }
-    toString() { return [...this._set].join(' '); }
-  }
-
-  class MockNode {
-    constructor(nodeType) {
-      this.nodeType = nodeType;
-      this.parentNode = null;
-      this.childNodes = [];
-    }
-    get parentElement() {
-      return this.parentNode && this.parentNode.nodeType === 1 ? this.parentNode : null;
-    }
-    get isConnected() {
-      let cur = this;
-      while (cur) {
-        if (cur === doc.documentElement || cur === doc.body || cur === doc.head) return true;
-        cur = cur.parentNode;
-      }
-      return false;
-    }
-    get firstChild() { return this.childNodes[0] ?? null; }
-    get nextSibling() {
-      if (!this.parentNode) return null;
-      const idx = this.parentNode.childNodes.indexOf(this);
-      return idx >= 0 ? (this.parentNode.childNodes[idx + 1] ?? null) : null;
-    }
-    remove() {
-      if (!this.parentNode) return;
-      const idx = this.parentNode.childNodes.indexOf(this);
-      if (idx >= 0) {
-        this.parentNode.childNodes.splice(idx, 1);
-        this.parentNode = null;
-        if (this.nodeType === 1) metrics.removedElements += 1;
-      }
-    }
-  }
-
-  class MockText extends MockNode {
-    constructor(text) { super(3); this.nodeValue = String(text); }
-    get textContent() { return this.nodeValue; }
-    set textContent(v) { this.nodeValue = String(v); }
-  }
-
-  function matchesSimple(el, sel) {
-    sel = sel.trim();
-    if (!sel) return false;
-    if (sel.includes(':not(')) {
-      const [base, ...nots] = sel.split(':not(');
-      if (base && !matchesSimple(el, base)) return false;
-      for (const n of nots) {
-        if (matchesSimple(el, n.replace(/\)$/, ''))) return false;
-      }
-      return true;
-    }
-    const tokens = sel.match(/([a-zA-Z0-9_-]+|\.[a-zA-Z0-9_-]+|\[[^\]]+\])/g) ?? [];
-    if (!tokens.length) return false;
-    for (const tok of tokens) {
-      if (tok.startsWith('.')) {
-        if (!el.classList.contains(tok.slice(1))) return false;
-      } else if (tok.startsWith('[')) {
-        const m = tok.match(/^\[([^=\]]+)(?:=["']?([^"'\]]+)["']?)?\]$/);
-        if (!m) return false;
-        const [, attr, val] = m;
-        const actual = el.getAttribute(attr);
-        if (actual === null) return false;
-        if (val !== undefined && actual !== val) return false;
-      } else if (el.tagName !== tok.toUpperCase()) {
-        return false;
-      }
-    }
-    return true;
-  }
-
-  function matchesSelector(el, selector) {
-    return selector.split(',').some((part) => {
-      const parts = part.trim().split(/\s+/);
-      if (parts.length === 1) return matchesSimple(el, parts[0]);
-      if (!matchesSimple(el, parts[parts.length - 1])) return false;
-      let cur = el.parentElement;
-      for (let i = parts.length - 2; i >= 0; i -= 1) {
-        while (cur && !matchesSimple(cur, parts[i])) cur = cur.parentElement;
-        if (!cur) return false;
-        cur = cur.parentElement;
-      }
-      return true;
-    });
-  }
-
-  class MockElement extends MockNode {
-    constructor(tagName) {
-      super(1);
-      this.tagName = String(tagName).toUpperCase();
-      this.attributes = new Map();
-      this.dataset = {};
-      this.style = {};
-      this.classList = new MockClassList();
-      this._listeners = new Map();
-      this._textContent = '';
-      this.value = '';
-      this.checked = false;
-      this.disabled = false;
-      this.type = '';
-      this.title = '';
-      this.open = false;
-      this.scrollTop = 0;
-      this.selectionStart = 0;
-      this.selectionEnd = 0;
-    }
-    get className() { return this.classList.toString(); }
-    set className(v) { this.classList._sync(v); }
-    get children() { return this.childNodes.filter((n) => n.nodeType === 1); }
-    get textContent() {
-      if (!this.childNodes.length) return this._textContent;
-      return this.childNodes.map((n) => n.textContent).join('');
-    }
-    set textContent(v) {
-      for (const c of this.childNodes) {
-        c.parentNode = null;
-        if (c.nodeType === 1) metrics.removedElements += 1;
-      }
-      this.childNodes = [];
-      this._textContent = String(v ?? '');
-    }
-    setAttribute(name, value) {
-      this.attributes.set(name, String(value));
-      if (name === 'class') this.className = value;
-      if (name === 'title') this.title = String(value);
-      if (name.startsWith('data-')) {
-        const camel = name.slice(5).replace(/-([a-z])/g, (_, c) => c.toUpperCase());
-        this.dataset[camel] = String(value);
-      }
-    }
-    getAttribute(name) {
-      if (name === 'type' && this.type) return this.type;
-      if (name.startsWith('data-')) {
-        const camel = name.slice(5).replace(/-([a-z])/g, (_, c) => c.toUpperCase());
-        if (camel in this.dataset) return this.dataset[camel];
-      }
-      return this.attributes.has(name) ? this.attributes.get(name) : null;
-    }
-    removeAttribute(name) {
-      this.attributes.delete(name);
-      if (name === 'title') this.title = '';
-      if (name === 'open') this.open = false;
-    }
-    showModal() {
-      this.open = true;
-      this.attributes.set('open', '');
-    }
-    close() {
-      this.open = false;
-      this.attributes.delete('open');
-      this.dispatchEvent({ type: 'close' });
-    }
-    append(...nodes) {
-      for (const node of nodes) {
-        const child = typeof node === 'string' ? new MockText(node) : node;
-        if (child.parentNode) child.remove();
-        child.parentNode = this;
-        this.childNodes.push(child);
-      }
-    }
-    insertBefore(node, ref) {
-      if (node.parentNode) {
-        const oldIdx = node.parentNode.childNodes.indexOf(node);
-        if (oldIdx >= 0) node.parentNode.childNodes.splice(oldIdx, 1);
-      }
-      node.parentNode = this;
-      if (!ref) {
-        this.childNodes.push(node);
-        return node;
-      }
-      const idx = this.childNodes.indexOf(ref);
-      if (idx < 0) this.childNodes.push(node);
-      else this.childNodes.splice(idx, 0, node);
-      return node;
-    }
-    replaceChildren(...nodes) {
-      metrics.replaceChildrenCalls += 1;
-      for (const c of this.childNodes) {
-        c.parentNode = null;
-        if (c.nodeType === 1) metrics.removedElements += 1;
-      }
-      this.childNodes = [];
-      this.append(...nodes);
-    }
-    addEventListener(type, fn, opts) {
-      metrics.listenersAttached += 1;
-      if (!this._listeners.has(type)) this._listeners.set(type, []);
-      this._listeners.get(type).push({ fn, capture: Boolean(typeof opts === 'boolean' ? opts : opts?.capture) });
-    }
-    dispatchEvent(event) {
-      event.target = event.target ?? this;
-      event.preventDefault = event.preventDefault ?? (() => { event.defaultPrevented = true; });
-      event.stopPropagation = event.stopPropagation ?? (() => { event._stopped = true; });
-      event.stopImmediatePropagation = event.stopImmediatePropagation ?? (() => { event._stopped = true; event._immediateStopped = true; });
-      const path = [];
-      let cur = this;
-      while (cur) { path.push(cur); cur = cur.parentNode; }
-      for (let i = path.length - 1; i >= 0 && !event._stopped; i -= 1) {
-        for (const item of path[i]._listeners?.get(event.type) ?? []) {
-          if (item.capture) item.fn.call(path[i], event);
-          if (event._immediateStopped) break;
-        }
-      }
-      for (let i = 0; i < path.length && !event._stopped; i += 1) {
-        for (const item of path[i]._listeners?.get(event.type) ?? []) {
-          if (!item.capture) item.fn.call(path[i], event);
-          if (event._immediateStopped) break;
-        }
-        if (event.bubbles === false) break;
-      }
-      return !event.defaultPrevented;
-    }
-    focus() {
-      metrics.focusCalls += 1;
-      doc.activeElement = this;
-    }
-    setSelectionRange(start, end) {
-      metrics.setSelectionRangeCalls += 1;
-      this.selectionStart = start;
-      this.selectionEnd = end;
-    }
-    contains(other) {
-      let cur = other;
-      while (cur) {
-        if (cur === this) return true;
-        cur = cur.parentNode;
-      }
-      return false;
-    }
-    matches(selector) { return matchesSelector(this, selector); }
-    closest(selector) {
-      let cur = this;
-      while (cur && cur.nodeType === 1) {
-        if (matchesSelector(cur, selector)) return cur;
-        cur = cur.parentNode;
-      }
-      return null;
-    }
-    querySelector(selector) { return this.querySelectorAll(selector)[0] ?? null; }
-    querySelectorAll(selector) {
-      const results = [];
-      const walk = (node) => {
-        for (const child of node.childNodes) {
-          if (child.nodeType === 1) {
-            if (matchesSelector(child, selector)) results.push(child);
-            walk(child);
-          }
-        }
-      };
-      walk(this);
-      return results;
-    }
-    getBoundingClientRect() { return { left: 0, top: 0, right: 280, bottom: 768, width: 280, height: 768 }; }
-    getClientRects() { return [this.getBoundingClientRect()]; }
-  }
-
-  const docListeners = new Map();
-  const doc = {
-    documentElement: new MockElement('html'),
-    head: new MockElement('head'),
-    body: new MockElement('body'),
-    activeElement: null,
-    title: 'Zapia',
-    _listeners: docListeners,
-    createElement(tag) { metrics.createdElements += 1; return new MockElement(tag); },
-    createTextNode(text) { return new MockText(text); },
-    querySelector(sel) { return this.documentElement.querySelector(sel); },
-    querySelectorAll(sel) { return this.documentElement.querySelectorAll(sel); },
-    addEventListener(type, fn) {
-      if (!docListeners.has(type)) docListeners.set(type, []);
-      docListeners.get(type).push(fn);
+  const harness = createUserscriptVmHarness({
+    vmMode: 'createContext',
+    pathname,
+    defaultRect: { left: 0, top: 0, right: 280, bottom: 768, width: 280, height: 768 },
+    initSelection: true,
+    hooks: {
+      onCreateElement: () => { metrics.createdElements += 1; },
+      onRemoveElement: () => { metrics.removedElements += 1; },
+      onAddEventListener: () => { metrics.listenersAttached += 1; },
+      onReplaceChildren: () => { metrics.replaceChildrenCalls += 1; },
+      onFocus: () => { metrics.focusCalls += 1; },
+      onSetSelectionRange: () => { metrics.setSelectionRangeCalls += 1; },
     },
-  };
-  doc.documentElement.append(doc.head, doc.body);
-  if (typeof setupDom === 'function') setupDom(doc);
-
-  const storageMap = new Map();
-  const sessionMap = new Map([
-    ['zapia_manager_dev_snapshot', JSON.stringify({
-      chats,
-      filters: [],
-      selection: [],
-      sidebarTopOffset: 200,
-      activeCatalogueId: null,
-      activeCatalogueUrl: 'https://app.zapia.com/chat',
-      listScroll,
-      complete: true,
-    })],
-  ]);
-  const makeStorage = (map) => ({
-    getItem: (k) => (map.has(k) ? map.get(k) : null),
-    setItem: (k, v) => { map.set(k, String(v)); },
-    removeItem: (k) => { map.delete(k); },
+    setupDom: typeof setupDom === 'function' ? ({ document }) => setupDom(document) : null,
+    sessionStorageEntries: {
+      zapia_manager_dev_snapshot: JSON.stringify({
+        chats,
+        filters: [],
+        selection: [],
+        sidebarTopOffset: 200,
+        activeCatalogueId: null,
+        activeCatalogueUrl: 'https://app.zapia.com/chat',
+        listScroll,
+        complete: true,
+      }),
+    },
+    fetch: fetchImpl ?? (async () => ({ ok: true, status: 200, json: async () => ({}), clone() { return this; } })),
+    beforeRun(ctx) {
+      vm.runInContext(`
+        const __origNormalize = String.prototype.normalize;
+        String.prototype.normalize = function(form) {
+          if (form === 'NFD') __onNfd();
+          return __origNormalize.call(this, form);
+        };
+      `, Object.assign(ctx, { __onNfd: () => { metrics.nfdCalls += 1; } }));
+    },
   });
 
-  const sandbox = {
-    window: null,
-    document: doc,
-    Element: MockElement,
-    HTMLElement: MockElement,
-    HTMLInputElement: class {},
-    HTMLTextAreaElement: class {},
-    HTMLSelectElement: class {},
-    Node: MockNode,
-    location: new URL(`https://app.zapia.com${pathname}`),
-    localStorage: makeStorage(storageMap),
-    sessionStorage: makeStorage(sessionMap),
-    innerWidth: 1366,
-    innerHeight: 768,
-    performance,
-    structuredClone,
-    URL,
-    AbortController,
-    DOMException,
-    MutationObserver: class { observe() {} disconnect() {} },
-    WheelEvent: class { constructor(t, o) { this.type = t; Object.assign(this, o); } },
-    PopStateEvent: class { constructor(t, o) { this.type = t; Object.assign(this, o); } },
-    setTimeout: () => 1,
-    clearTimeout: () => {},
-    setInterval: () => 1,
-    clearInterval: () => {},
-    requestAnimationFrame: () => 1,
-    cancelAnimationFrame: () => {},
-    queueMicrotask,
-    getComputedStyle: () => ({ display: 'block', visibility: 'visible' }),
-    fetch: fetchImpl ?? (async () => ({ ok: true, status: 200, json: async () => ({}), clone() { return this; } })),
-    indexedDB: { open: () => ({}) },
-    console: { info() {}, warn() {}, error() {}, log() {} },
-    navigator: { clipboard: { writeText: async () => {} } },
-    history: { pushState() {} },
-    addEventListener() {},
-    removeEventListener() {},
-    dispatchEvent() {},
-  };
-  sandbox.window = sandbox;
-  sandbox.globalThis = sandbox;
-
-  const ctx = vm.createContext(sandbox);
-  vm.runInContext(`
-    const __origNormalize = String.prototype.normalize;
-    String.prototype.normalize = function(form) {
-      if (form === 'NFD') __onNfd();
-      return __origNormalize.call(this, form);
-    };
-  `, Object.assign(ctx, { __onNfd: () => { metrics.nfdCalls += 1; } }));
-
-  vm.runInContext(source, ctx);
-  return { doc, sandbox, metrics, resetMetrics };
+  return { doc: harness.document, sandbox: harness.sandbox, metrics, resetMetrics };
 }
 
 test('persistent panel shell reconciles keyed rows without replaceChildren or per-row listeners', async () => {
@@ -6167,78 +4932,7 @@ function createThreadSyncSimHarness({
   generatedTitle = 'Generated Title',
   pendingIds = [],
 } = {}) {
-  const source = fs.readFileSync(new URL('../zapia-manager.user.js', import.meta.url), 'utf8');
-  const hookedSource = source.replace(
-    'installThreadListObserver();',
-    `window.__testThreadSync = {
-      fetchThreadChain,
-      requestThreadChain,
-      refreshAfterAction,
-      reconcileCatalogue,
-      scheduleStaleCheck,
-      refreshPendingReplies,
-      scanAllChats,
-      threadPages,
-      titleIndex,
-      getTitleIndexCache: () => titleIndexCache,
-      getThreadsVersion: () => threadsVersion,
-      getUnreadVersion: () => unreadVersion,
-      getStaleCheckScheduled: () => staleCheckScheduled,
-      getKnownChats: () => knownChats,
-      getUnreadByThreadId: () => unreadByThreadId,
-    };
-    installThreadListObserver();`,
-  );
-
-  // Virtual discrete-event clock
-  let now = startTime;
-  let nextTimerId = 1;
-  const timers = new Map();
   const scheduledTimeouts = [];
-
-  const vSetTimeout = (fn, delay = 0) => {
-    const id = nextTimerId++;
-    const safeDelay = Math.max(0, Number(delay) || 0);
-    scheduledTimeouts.push({ id, delay: safeDelay, scheduledAt: now });
-    timers.set(id, { id, fn, time: now + safeDelay, interval: null });
-    return id;
-  };
-  const vClearTimeout = (id) => { timers.delete(id); };
-  const vSetInterval = (fn, delay = 0) => {
-    const id = nextTimerId++;
-    const safeDelay = Math.max(1, Number(delay) || 1);
-    timers.set(id, { id, fn, time: now + safeDelay, interval: safeDelay });
-    return id;
-  };
-  const vClearInterval = (id) => { timers.delete(id); };
-
-  const flushMicrotasks = async () => {
-    for (let i = 0; i < 8; i += 1) await Promise.resolve();
-  };
-
-  const advance = async (ms) => {
-    const target = now + ms;
-    await flushMicrotasks();
-    for (;;) {
-      let next = null;
-      for (const timer of timers.values()) {
-        if (timer.time <= target && (!next || timer.time < next.time || (timer.time === next.time && timer.id < next.id))) {
-          next = timer;
-        }
-      }
-      if (!next) break;
-      now = next.time;
-      if (next.interval !== null) {
-        next.time += next.interval;
-      } else {
-        timers.delete(next.id);
-      }
-      next.fn();
-      await flushMicrotasks();
-    }
-    now = target;
-    await flushMicrotasks();
-  };
 
   // Build mutable server dataset (P pages x threadsPerPage)
   const buildPages = (count, cursorPrefix = 'cur') => {
@@ -6289,163 +4983,18 @@ function createThreadSyncSimHarness({
     stats.abortedRequests = 0;
   };
 
-  const makeResponse = (body) => {
-    const resp = {
-      ok: true,
-      status: 200,
-      async json() {
-        stats.jsonParses += 1;
-        return structuredClone(body);
-      },
-      clone() {
-        stats.cloneCalls += 1;
-        return makeResponse(body);
-      },
-    };
-    return resp;
-  };
-
-  const rawFetchImpl = (input, init = {}) => {
-    const url = new URL(String(input), 'https://app.zapia.com');
-    const before = url.searchParams.get('before');
-    const unreadOnly = url.searchParams.get('has_unread') === 'true';
-    const isThreads = /\/api\/v1\/threads$/u.test(url.pathname);
-
-    if (isThreads && !unreadOnly) {
-      if (stats.inFlight > 0) stats.overlaps += 1;
-      stats.inFlight += 1;
-      if (stats.inFlight > stats.maxConcurrent) stats.maxConcurrent = stats.inFlight;
-      stats.requests.push({ time: now - startTime, before });
-    }
-
-    return new Promise((resolve, reject) => {
-      const signal = init?.signal;
-      if (signal?.aborted) {
-        if (isThreads && !unreadOnly) stats.inFlight -= 1;
-        stats.abortedRequests += 1;
-        reject(new DOMException('Aborted', 'AbortError'));
-        return;
-      }
-      const onAbort = () => {
-        vClearTimeout(tid);
-        if (isThreads && !unreadOnly) stats.inFlight -= 1;
-        stats.abortedRequests += 1;
-        reject(new DOMException('Aborted', 'AbortError'));
-      };
-      signal?.addEventListener('abort', onAbort, { once: true });
-
-      const tid = vSetTimeout(() => {
-        signal?.removeEventListener('abort', onAbort);
-        if (isThreads && !unreadOnly) stats.inFlight -= 1;
-        const page = serverPages.get(before) ?? {
-          threads: [],
-          threads_pinned: [],
-          has_more: false,
-          next_cursor: null,
-        };
-        const body = structuredClone(page);
-        if (
-          titleAppearsAtMs !== null
-          && untitledOnPage !== null
-          && now - startTime >= titleAppearsAtMs
-        ) {
-          const targetId = `ape@thread_${untitledOnPage * threadsPerPage}`;
-          const t = body.threads.find((item) => item.id === targetId);
-          if (t && !t.label) t.label = generatedTitle;
-        }
-        resolve(makeResponse(body));
-      }, rttMs);
-    });
-  };
-
-  // Minimal DOM + storage + IDB stubs
-  class SimpleNode {
-    constructor(tag = 'div') {
-      this.nodeType = 1;
-      this.tagName = tag.toUpperCase();
-      this.childNodes = [];
-      this.parentNode = null;
-      this.style = { setProperty() {}, removeProperty() {} };
-      this.dataset = {};
-      this.attributes = new Map();
-      this.classList = {
-        _s: new Set(),
-        add(...a) { a.forEach((x) => x && this._s.add(x)); },
-        remove(...a) { a.forEach((x) => this._s.delete(x)); },
-        toggle(x, f) { if (f === undefined ? !this._s.has(x) : f) { this._s.add(x); return true; } this._s.delete(x); return false; },
-        contains(x) { return this._s.has(x); },
-      };
-      this.textContent = '';
-    }
-    get isConnected() { return true; }
-    get firstChild() { return this.childNodes[0] ?? null; }
-    get children() { return this.childNodes.filter((n) => n?.nodeType === 1); }
-    get nextSibling() {
-      if (!this.parentNode) return null;
-      const idx = this.parentNode.childNodes.indexOf(this);
-      return idx >= 0 ? (this.parentNode.childNodes[idx + 1] ?? null) : null;
-    }
-    setAttribute(k, v) { this.attributes.set(k, String(v)); }
-    getAttribute(k) { return this.attributes.get(k) ?? null; }
-    removeAttribute(k) { this.attributes.delete(k); }
-    append(...nodes) { for (const n of nodes) { if (n && typeof n === 'object') { n.parentNode = this; this.childNodes.push(n); } } }
-    appendChild(n) { this.append(n); return n; }
-    insertBefore(n, ref) {
-      if (!n || typeof n !== 'object') return n;
-      if (n.parentNode) n.remove?.();
-      n.parentNode = this;
-      const idx = ref ? this.childNodes.indexOf(ref) : -1;
-      if (idx >= 0) this.childNodes.splice(idx, 0, n);
-      else this.childNodes.push(n);
-      return n;
-    }
-    replaceChildren(...nodes) {
-      for (const c of this.childNodes) { if (c && typeof c === 'object') c.parentNode = null; }
-      this.childNodes = [];
-      this.append(...nodes);
-    }
-    contains(other) {
-      let cur = other;
-      while (cur) { if (cur === this) return true; cur = cur.parentNode; }
-      return false;
-    }
-    remove() {
-      if (!this.parentNode) return;
-      const idx = this.parentNode.childNodes.indexOf(this);
-      if (idx >= 0) this.parentNode.childNodes.splice(idx, 1);
-      this.parentNode = null;
-    }
-    addEventListener() {}
-    removeEventListener() {}
-    querySelector() { return null; }
-    querySelectorAll() { return []; }
-    getBoundingClientRect() { return { left: 0, top: 0, right: 0, bottom: 0, width: 0, height: 0 }; }
-    getClientRects() { return []; }
-  }
-
-  const doc = {
-    hidden: false,
-    readyState: 'complete',
-    documentElement: new SimpleNode('html'),
-    head: new SimpleNode('head'),
-    body: new SimpleNode('body'),
-    title: 'Zapia',
-    createElement: (tag) => new SimpleNode(tag),
-    createTextNode: (text) => ({ nodeType: 3, textContent: String(text) }),
-    querySelector: () => null,
-    querySelectorAll: () => [],
-    addEventListener() {},
-    removeEventListener() {},
-  };
-
-  const makeStorage = () => {
-    const m = new Map();
-    return {
-      getItem: (k) => (m.has(k) ? m.get(k) : null),
-      setItem: (k, v) => { m.set(k, String(v)); },
-      removeItem: (k) => { m.delete(k); },
-    };
-  };
+  const makeResponse = (body) => ({
+    ok: true,
+    status: 200,
+    async json() {
+      stats.jsonParses += 1;
+      return structuredClone(body);
+    },
+    clone() {
+      stats.cloneCalls += 1;
+      return makeResponse(body);
+    },
+  });
 
   const makeIdb = () => ({
     open(name) {
@@ -6484,67 +5033,110 @@ function createThreadSyncSimHarness({
     },
   });
 
-  class VirtualDate extends Date {
-    constructor(...args) {
-      if (args.length === 0) super(now);
-      else super(...args);
+  let harness = null;
+  const rawFetchImpl = (input, init = {}) => {
+    const url = new URL(String(input), 'https://app.zapia.com');
+    const before = url.searchParams.get('before');
+    const unreadOnly = url.searchParams.get('has_unread') === 'true';
+    const isThreads = /\/api\/v1\/threads$/u.test(url.pathname);
+
+    if (isThreads && !unreadOnly) {
+      if (stats.inFlight > 0) stats.overlaps += 1;
+      stats.inFlight += 1;
+      if (stats.inFlight > stats.maxConcurrent) stats.maxConcurrent = stats.inFlight;
+      stats.requests.push({ time: harness.timers.getNow() - startTime, before });
     }
-    static now() { return now; }
-  }
 
-  const sandbox = {
-    window: null,
-    document: doc,
-    Element: SimpleNode,
-    HTMLElement: SimpleNode,
-    Node: SimpleNode,
-    Date: VirtualDate,
-    location: new URL('https://app.zapia.com/chat'),
-    localStorage: makeStorage(),
-    sessionStorage: makeStorage(),
-    innerWidth: 1366,
-    innerHeight: 768,
-    performance: { now: () => now - startTime },
-    structuredClone,
-    URL,
-    AbortController,
-    DOMException,
-    MutationObserver: class { observe() {} disconnect() {} },
-    WheelEvent: class { constructor(t, o) { this.type = t; Object.assign(this, o); } },
-    PopStateEvent: class { constructor(t, o) { this.type = t; Object.assign(this, o); } },
-    setTimeout: vSetTimeout,
-    clearTimeout: vClearTimeout,
-    setInterval: vSetInterval,
-    clearInterval: vClearInterval,
-    requestAnimationFrame: () => 1,
-    cancelAnimationFrame: () => {},
-    queueMicrotask,
-    getComputedStyle: () => ({ display: 'block', visibility: 'visible' }),
-    fetch: rawFetchImpl,
-    indexedDB: makeIdb(),
-    console: { info() {}, warn() {}, error() {}, log() {} },
-    navigator: { clipboard: { writeText: async () => {} } },
-    history: { pushState() {} },
-    addEventListener() {},
-    removeEventListener() {},
-    dispatchEvent() {},
+    return new Promise((resolve, reject) => {
+      const signal = init?.signal;
+      if (signal?.aborted) {
+        if (isThreads && !unreadOnly) stats.inFlight -= 1;
+        stats.abortedRequests += 1;
+        reject(new DOMException('Aborted', 'AbortError'));
+        return;
+      }
+      const onAbort = () => {
+        harness.timers.clearTimeout(tid);
+        if (isThreads && !unreadOnly) stats.inFlight -= 1;
+        stats.abortedRequests += 1;
+        reject(new DOMException('Aborted', 'AbortError'));
+      };
+      signal?.addEventListener('abort', onAbort, { once: true });
+
+      const tid = harness.timers.setTimeout(() => {
+        signal?.removeEventListener('abort', onAbort);
+        if (isThreads && !unreadOnly) stats.inFlight -= 1;
+        const page = serverPages.get(before) ?? {
+          threads: [],
+          threads_pinned: [],
+          has_more: false,
+          next_cursor: null,
+        };
+        const body = structuredClone(page);
+        if (
+          titleAppearsAtMs !== null
+          && untitledOnPage !== null
+          && harness.timers.getNow() - startTime >= titleAppearsAtMs
+        ) {
+          const targetId = `ape@thread_${untitledOnPage * threadsPerPage}`;
+          const t = body.threads.find((item) => item.id === targetId);
+          if (t && !t.label) t.label = generatedTitle;
+        }
+        resolve(makeResponse(body));
+      }, rttMs);
+    });
   };
-  sandbox.window = sandbox;
-  sandbox.globalThis = sandbox;
 
-  const ctx = vm.createContext(sandbox);
-  vm.runInContext(hookedSource, ctx);
+  harness = createUserscriptVmHarness({
+    vmMode: 'createContext',
+    transformSource: (source) => source.replace(
+      'installThreadListObserver();',
+      `window.__testThreadSync = {
+        fetchThreadChain,
+        requestThreadChain,
+        refreshAfterAction,
+        reconcileCatalogue,
+        scheduleStaleCheck,
+        refreshPendingReplies,
+        scanAllChats,
+        threadPages,
+        titleIndex,
+        getTitleIndexCache: () => titleIndexCache,
+        getThreadsVersion: () => threadsVersion,
+        getUnreadVersion: () => unreadVersion,
+        getStaleCheckScheduled: () => staleCheckScheduled,
+        getKnownChats: () => knownChats,
+        getUnreadByThreadId: () => unreadByThreadId,
+      };
+      installThreadListObserver();`,
+    ),
+    alwaysConnected: true,
+    disableQueries: true,
+    virtualTimers: {
+      startTime,
+      onScheduleTimeout: (entry) => scheduledTimeouts.push(entry),
+    },
+    dateMode: 'virtual',
+    performanceNow: () => harness.timers.getNow() - startTime,
+    fetch: rawFetchImpl,
+    sandboxOverrides: {
+      indexedDB: makeIdb(),
+      requestAnimationFrame: () => 1,
+      cancelAnimationFrame: () => {},
+    },
+  });
 
+  const advance = harness.timers.advanceAsync;
   const sessionUrl = 'https://app.zapia.com/api/v1/threads?contact_number=1&device_id=2&user_email=a@b.c&auth_token=tok&limit=50';
 
   // Seed apiSession and populate all P cached pages cleanly.
   const seedCompleteChain = async () => {
-    const p1 = sandbox.fetch(sessionUrl);
+    const p1 = harness.sandbox.fetch(sessionUrl);
     await advance(rttMs);
     await p1;
     // Complete remaining pages if pageCount > 1
     if (pageCount > 1) {
-      const pChain = sandbox.__testThreadSync.fetchThreadChain();
+      const pChain = harness.sandbox.__testThreadSync.fetchThreadChain();
       await advance(pageCount * rttMs + 10);
       await pChain;
     }
@@ -6555,8 +5147,8 @@ function createThreadSyncSimHarness({
   };
 
   return {
-    sandbox,
-    api: sandbox.__testThreadSync,
+    sandbox: harness.sandbox,
+    api: harness.sandbox.__testThreadSync,
     stats,
     resetStats,
     scheduledTimeouts,
@@ -6566,7 +5158,7 @@ function createThreadSyncSimHarness({
     setServerPages: (next) => { serverPages = next; },
     buildPages,
     sessionUrl,
-    dispose: () => sandbox.__zapiaManager.dispose(),
+    dispose: harness.dispose,
   };
 }
 

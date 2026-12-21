@@ -36,6 +36,7 @@ jobs:
           node --check scripts/smoke-zapia.mjs
           node --check test/bump-version.test.mjs
           node --check test/cdp-client.test.mjs
+          node --check test/helpers/fake-dom-harness.mjs
           node --check test/zapia-manager.test.mjs
 
       - name: Verify userscript version consistency
