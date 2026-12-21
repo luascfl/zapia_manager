@@ -3490,8 +3490,8 @@
       .zapia-manager-progress-banner { flex: 0 0 auto; display: flex; flex-direction: column; gap: 6px; padding: 8px 12px; background: #19312d; border-bottom: 1px solid #294641; color: #e3f5f1; font-size: 12px; }
       .zapia-manager-progress-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; min-inline-size: 0; }
       .zapia-manager-progress-text { flex: 1 1 auto; min-inline-size: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 500; }
-      .zapia-manager-progress-cancel { flex: 0 0 auto; min-block-size: 22px; padding: 2px 8px; border-radius: 5px; border: 1px solid #3c5d57; background: #181919; color: #cbd4dc; font-size: 11px; line-height: 1.2; }
-      .zapia-manager-progress-cancel:hover:not(:disabled) { background: #262b2b; color: #f2f3f3; border-color: #5b7f78; }
+      .zapia-manager-progress-cancel { flex: 0 0 auto; min-block-size: 22px; padding: 2px 8px; border-radius: 5px; border: 1px solid var(--zm-border-control); background: #181919; color: #cbd4dc; font-size: 11px; line-height: 1.2; }
+      .zapia-manager-progress-cancel:hover:not(:disabled) { background: #262b2b; color: #f2f3f3; border-color: var(--zm-border-hover, var(--zm-border-control)); }
       .zapia-manager-progress-track { inline-size: 100%; block-size: 3px; border-radius: 999px; background: #293635; overflow: hidden; }
       .zapia-manager-progress-bar { block-size: 100%; inline-size: 40%; border-radius: 999px; background: #14b8a6; transition: width 160ms ease; }
       .zapia-manager-progress-bar.is-indeterminate { inline-size: 42%; animation: zapia-manager-progress-slide 1.2s ease-in-out infinite; }
@@ -3655,12 +3655,8 @@
       .zapia-manager-toast-warning { background: #5a3200; border-color: #ffb77d; color: #ffdcc3; }
       .zapia-manager-toast-info { background: #1f1f23; border-color: #46464c; color: #e3e2e6; }
       .zapia-manager-toast-body { display: flex; align-items: flex-start; gap: 8px; min-inline-size: 0; flex: 1 1 auto; }
-      .zapia-manager-toast-content { display: flex; flex-direction: column; gap: 8px; min-inline-size: 0; flex: 1 1 auto; }
       .zapia-manager-toast-message { margin: 0; overflow-wrap: anywhere; }
-      .zapia-manager-toast-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
-      .zapia-manager-toast-action { padding: 4px 10px; min-block-size: 26px; border-radius: 6px; font-size: 11px; font-weight: 500; background: #292a2c; border: 1px solid #3c4947; color: #e3e2e4; }
-      .zapia-manager-toast-action:hover:not(:disabled) { background: #343537; }
-      .zapia-manager-toast-action.is-warning { background: rgba(217, 119, 7, 0.25); border-color: rgba(255, 183, 125, 0.55); color: #ffdcc3; }
+      .zapia-manager-toast-action.is-warning { background: rgba(217, 119, 7, 0.25); border-color: #ffb77d; color: #ffdcc3; }
       .zapia-manager-toast-action.is-warning:hover:not(:disabled) { background: rgba(217, 119, 7, 0.38); }
       .zapia-manager-toast-action.is-danger { background: rgba(147, 0, 10, 0.45); border-color: #ff7a6e; color: #ffdad6; }
       .zapia-manager-notification-icon { flex: 0 0 auto; margin-top: 2px; }
