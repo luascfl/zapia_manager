@@ -8900,3 +8900,541 @@ test('Settings dialog exposes Auto-hide info notices opt-out, cancels active inf
     env1.sandbox.__ZAPIA_MANAGER_DISPOSE__?.();
   }
 });
+
+test('dedupeSemanticLabel matches exact linear deduplication without regex backtracking', () => {
+  const source = readFileSync(new URL('../zapia-manager.user.js', import.meta.url), 'utf8');
+  assert.equal(
+    source.includes('/^(.+?)\\s+\\1$/u'),
+    false,
+    'zapia-manager.user.js must not use the backtracking regex /^(.+?)\\s+\\1$/u',
+  );
+
+  const legacyDedupe = (value) => String(value ?? '').replace(/\s+/gu, ' ').trim().replace(/^(.+?)\s+\1$/u, '$1');
+  const cases = [
+    ['', ''],
+    ['   \n\t  ', ''],
+    ['a', 'a'],
+    ['a a', 'a'],
+    ['a b', 'a b'],
+    ['Adicionar anexo Adicionar anexo', 'Adicionar anexo'],
+    ['  Adicionar\n  anexo\tAdicionar anexo  ', 'Adicionar anexo'],
+    ['a a a', 'a a a'],
+    ['a a a a', 'a a'],
+    ['Projeto Alpha Projeto Alpha', 'Projeto Alpha'],
+    ['🟡 Projeto Alpha 🟡 Projeto Alpha', '🟡 Projeto Alpha'],
+    ['Mensagem de Zapia: [42]', 'Mensagem de Zapia: [42]'],
+    ['ab cd ef ab cd eg', 'ab cd ef ab cd eg'],
+    ['foo  bar', 'foo bar'],
+  ];
+
+  for (const [input, expected] of cases) {
+    assert.equal(manager.dedupeSemanticLabel(input), expected, `mismatch for ${JSON.stringify(input)}`);
+    assert.equal(manager.dedupeSemanticLabel(input), legacyDedupe(input), `legacy parity mismatch for ${JSON.stringify(input)}`);
+  }
+
+  // Repeated-prefix long string must stay linear (sub-millisecond) with zero backtracking.
+  const longRepeatedPrefix = Array.from(
+    { length: 500 },
+    (_, i) => `Mensagem de Zapia: resumo detalhado da tarefa numero ${i}`,
+  ).join(' ');
+  const start = performance.now();
+  const deduped = manager.dedupeSemanticLabel(longRepeatedPrefix);
+  const elapsedMs = performance.now() - start;
+  assert.equal(deduped, longRepeatedPrefix);
+  assert.ok(elapsedMs < 20, `expected linear dedupeSemanticLabel < 20ms, got ${elapsedMs.toFixed(2)}ms`);
+});
+
+function createChatIdPlanHarness({ messageCount = 3, repeatedPrefix = false, composerUsesAriaLabel = false } = {}) {
+  const counters = {
+    ancestorTextReads: 0,
+    messageRectCalls: 0,
+    composerRectCalls: 0,
+  };
+  const resetCounters = () => {
+    counters.ancestorTextReads = 0;
+    counters.messageRectCalls = 0;
+    counters.composerRectCalls = 0;
+  };
+
+  class MockElement {
+    constructor(tagName, { attrs = {}, text = '', rect = null, kind = 'other' } = {}) {
+      this.tagName = tagName.toUpperCase();
+      this.nodeType = 1;
+      this.attributes = new Map(Object.entries(attrs));
+      this._text = text;
+      this._rect = rect ?? { left: 0, top: 0, right: 0, bottom: 0, width: 0, height: 0 };
+      this._kind = kind;
+      this.children = [];
+      this.parentElement = null;
+      this.parentNode = null;
+      this.style = {};
+      this.dataset = {};
+      this.classList = {
+        _set: new Set(),
+        add(...names) { for (const n of names) if (n) this._set.add(n); },
+        remove(...names) { for (const n of names) this._set.delete(n); },
+        toggle(name, force) {
+          if (force === undefined) {
+            if (this._set.has(name)) { this._set.delete(name); return false; }
+            this._set.add(name); return true;
+          }
+          if (force) { this._set.add(name); return true; }
+          this._set.delete(name); return false;
+        },
+        contains(name) { return this._set.has(name); },
+      };
+      this.isConnected = true;
+    }
+    addEventListener() {}
+    removeEventListener() {}
+    replaceChildren(...nodes) {
+      this.children = [];
+      this.append(...nodes);
+    }
+    get textContent() {
+      if (this._kind === 'ancestor') {
+        counters.ancestorTextReads += 1;
+      }
+      if (this.children.length > 0) {
+        return this.children.map((child) => child.textContent).join(' ');
+      }
+      return this._text;
+    }
+    set textContent(value) {
+      this._text = String(value);
+    }
+    getAttribute(name) {
+      return this.attributes.has(name) ? this.attributes.get(name) : null;
+    }
+    setAttribute(name, value) {
+      this.attributes.set(name, String(value));
+    }
+    removeAttribute(name) {
+      this.attributes.delete(name);
+    }
+    hasAttribute(name) {
+      return this.attributes.has(name);
+    }
+    append(...nodes) {
+      for (const node of nodes) {
+        node.parentElement = this;
+        node.parentNode = this;
+        this.children.push(node);
+      }
+    }
+    remove() {
+      this.isConnected = false;
+      if (!this.parentElement) return;
+      const idx = this.parentElement.children.indexOf(this);
+      if (idx >= 0) this.parentElement.children.splice(idx, 1);
+      this.parentElement = null;
+      this.parentNode = null;
+    }
+    matches(selector) {
+      return selector.split(',').map((s) => s.trim()).some((s) => {
+        if (s === 'flt-semantics') return this.tagName === 'FLT-SEMANTICS';
+        if (s === 'h1' || s === 'h2' || s === 'h3') return this.tagName === s.toUpperCase();
+        if (s === '[data-zapia-manager-control]') return this.hasAttribute('data-zapia-manager-control');
+        if (s === 'flt-semantics[aria-label="Menu de navegação"]') {
+          return this.tagName === 'FLT-SEMANTICS' && this.getAttribute('aria-label') === 'Menu de navegação';
+        }
+        return false;
+      });
+    }
+    closest(selector) {
+      let cur = this;
+      while (cur) {
+        if (cur.matches(selector)) return cur;
+        cur = cur.parentElement;
+      }
+      return null;
+    }
+    querySelectorAll(selector) {
+      const result = [];
+      const walk = (el) => {
+        for (const child of el.children) {
+          if (child.matches(selector)) result.push(child);
+          walk(child);
+        }
+      };
+      walk(this);
+      return result;
+    }
+    querySelector(selector) {
+      const walk = (el) => {
+        for (const child of el.children) {
+          if (child.matches(selector)) return child;
+          const nested = walk(child);
+          if (nested) return nested;
+        }
+        return null;
+      };
+      return walk(this);
+    }
+    getBoundingClientRect() {
+      if (this._kind === 'message') counters.messageRectCalls += 1;
+      if (this._kind === 'composer') counters.composerRectCalls += 1;
+      return this._rect;
+    }
+    getClientRects() {
+      return this._rect.width > 0 && this._rect.height > 0 ? [this._rect] : [];
+    }
+  }
+
+  const body = new MockElement('body');
+  const host = new MockElement('flt-semantics-host');
+  const rootSem = new MockElement('flt-semantics', { kind: 'ancestor' });
+  const conversationWrapper = new MockElement('flt-semantics', { kind: 'ancestor' });
+  const nav = new MockElement('flt-semantics', {
+    attrs: { role: 'navigation', 'aria-label': 'Menu de navegação' },
+    rect: { left: 0, top: 0, right: 280, bottom: 900, width: 280, height: 900 },
+  });
+  const composerAttrs = composerUsesAriaLabel
+    ? { role: 'button', 'aria-label': 'Adicionar anexo' }
+    : { role: 'button' };
+  const composerNode = new MockElement('flt-semantics', {
+    attrs: composerAttrs,
+    text: 'Adicionar anexo',
+    rect: { left: 320, top: 820, right: 360, bottom: 860, width: 40, height: 40 },
+    kind: 'composer',
+  });
+
+  const messageNodes = [];
+  for (let i = 0; i < messageCount; i += 1) {
+    const label = repeatedPrefix
+      ? `Mensagem de Zapia: Atualizacao recorrente do projeto com prefixo repetido item ${i}${i === messageCount - 1 ? ' [42]' : ''}`
+      : `Mensagem de Zapia: Mensagem ${i}${i === messageCount - 1 ? ' [42]' : ''}`;
+    const useLeafTextOnly = !repeatedPrefix && i === messageCount - 1;
+    const top = repeatedPrefix ? 80 + i * 1.4 : 100 + i * 20;
+    const msg = new MockElement('flt-semantics', {
+      attrs: useLeafTextOnly ? {} : { 'aria-label': label },
+      text: label,
+      rect: { left: 320, top, right: 900, bottom: top + 18, width: 580, height: 18 },
+      kind: 'message',
+    });
+    messageNodes.push(msg);
+    conversationWrapper.append(msg);
+  }
+
+  rootSem.append(nav, conversationWrapper, composerNode);
+  host.append(rootSem);
+  body.append(host);
+
+  const observers = [];
+  class MockMutationObserver {
+    constructor(cb) {
+      this.cb = cb;
+      this.target = null;
+      this.options = null;
+      this.disconnected = false;
+      observers.push(this);
+    }
+    observe(target, options) {
+      this.target = target;
+      this.options = options;
+    }
+    disconnect() {
+      this.disconnected = true;
+    }
+  }
+
+  const document = {
+    body,
+    head: new MockElement('head'),
+    documentElement: body,
+    activeElement: body,
+    hidden: false,
+    title: 'Zapia',
+    createElement: (tag) => new MockElement(tag),
+    createTextNode: (text) => ({ nodeType: 3, textContent: String(text) }),
+    querySelector: (s) => body.querySelector(s),
+    querySelectorAll: (s) => body.querySelectorAll(s),
+    addEventListener() {},
+    removeEventListener() {},
+    dispatchEvent() {},
+  };
+
+  const storage = () => {
+    const map = new Map();
+    return {
+      getItem: (k) => (map.has(k) ? map.get(k) : null),
+      setItem: (k, v) => map.set(k, String(v)),
+      removeItem: (k) => map.delete(k),
+    };
+  };
+
+  const sandbox = {
+    document,
+    location: new URL('https://app.zapia.com/chat?pulsusNumber=thread-1'),
+    innerWidth: 1280,
+    innerHeight: 900,
+    localStorage: storage(),
+    sessionStorage: storage(),
+    history: { pushState() {}, replaceState() {} },
+    console: { info() {}, warn() {}, error() {}, log() {} },
+    Element: MockElement,
+    HTMLInputElement: class {},
+    HTMLTextAreaElement: class {},
+    HTMLSelectElement: class {},
+    MutationObserver: MockMutationObserver,
+    AbortController,
+    DOMException,
+    URL,
+    Event,
+    CustomEvent: Event,
+    WheelEvent: Event,
+    structuredClone,
+    queueMicrotask,
+    TextDecoder,
+    Date,
+    performance,
+    getComputedStyle: () => ({ display: 'block', visibility: 'visible' }),
+    setTimeout: () => 1,
+    clearTimeout() {},
+    setInterval: () => 1,
+    clearInterval() {},
+    requestAnimationFrame: () => 1,
+    cancelAnimationFrame() {},
+    addEventListener() {},
+    removeEventListener() {},
+    fetch: async () => ({ ok: false, status: 500, json: async () => ({}) }),
+  };
+  sandbox.window = sandbox;
+  sandbox.globalThis = sandbox;
+
+  const rawSource = readFileSync(new URL('../zapia-manager.user.js', import.meta.url), 'utf8');
+  const injected = rawSource.replace(
+    'window.__zapiaManager = Object.freeze({',
+    `window.__testChatIdPlan = {
+      semanticLabel,
+      getCachedComposerTop,
+      readChatIdButtonPlan,
+      invalidateLayoutGeometryCache,
+    };
+    window.__zapiaManager = Object.freeze({`,
+  );
+  vm.runInNewContext(injected, sandbox);
+
+  const geometryObserver = observers.find((obs) => obs.target === body);
+  return {
+    sandbox,
+    document,
+    rootSem,
+    conversationWrapper,
+    nav,
+    composerNode,
+    messageNodes,
+    geometryObserver,
+    counters,
+    resetCounters,
+    api: sandbox.__testChatIdPlan,
+    dispose: () => sandbox.__zapiaManager.dispose(),
+  };
+}
+
+test('getCachedComposerTop and readChatIdButtonPlan skip ancestors, reuse cache on idle ticks, and invalidate on mutations and route/state changes', () => {
+  const h = createChatIdPlanHarness({ messageCount: 4, composerUsesAriaLabel: false });
+  try {
+    assert.ok(h.geometryObserver, 'layoutGeometryObserver should be attached');
+    assert.equal(h.geometryObserver.options.characterData, true, 'layoutGeometryObserver must observe characterData');
+
+    const viewport = { nav: h.nav, navRect: h.nav._rect };
+    const allSemantics = h.document.querySelectorAll('flt-semantics');
+
+    // Cold scan: locates Adicionar anexo even when aria-label is omitted (leaf textContent only)
+    // and never reads ancestor flt-semantics textContent.
+    h.resetCounters();
+    const firstPlan = h.api.readChatIdButtonPlan({
+      viewport,
+      allSemantics,
+      title: 'Projeto Alpha',
+      radarOpen: false,
+      hasRenameMenu: false,
+    });
+    assert.equal(firstPlan.remove, false);
+    assert.equal(firstPlan.id, '42');
+    assert.equal(firstPlan.composerTop, 820);
+    assert.equal(h.counters.ancestorTextReads, 0, 'ancestor flt-semantics textContent must never be read');
+    assert.equal(h.counters.composerRectCalls, 1);
+    assert.equal(h.counters.messageRectCalls, 4);
+
+    // Idle tick: exact same inputs & revision -> returns cached plan with 0 rect/text scans.
+    h.resetCounters();
+    const idlePlan = h.api.readChatIdButtonPlan({
+      viewport,
+      allSemantics,
+      title: 'Projeto Alpha',
+      radarOpen: false,
+      hasRenameMenu: false,
+    });
+    assert.strictEqual(idlePlan, firstPlan);
+    assert.equal(h.counters.ancestorTextReads, 0);
+    assert.equal(h.counters.composerRectCalls, 0);
+    assert.equal(h.counters.messageRectCalls, 0);
+
+    // State change (radarOpen = true) invalidates cache hit and returns { remove: true }.
+    h.resetCounters();
+    const radarPlan = h.api.readChatIdButtonPlan({
+      viewport,
+      allSemantics,
+      title: 'Projeto Alpha',
+      radarOpen: true,
+      hasRenameMenu: false,
+    });
+    assert.equal(radarPlan.remove, true);
+    assert.equal(h.counters.messageRectCalls, 0);
+
+    // State change (hasRenameMenu = true) returns { remove: true }.
+    const renamePlan = h.api.readChatIdButtonPlan({
+      viewport,
+      allSemantics,
+      title: 'Projeto Alpha',
+      radarOpen: false,
+      hasRenameMenu: true,
+    });
+    assert.equal(renamePlan.remove, true);
+
+    // Restoring normal state recomputes cleanly using cached composerTop (0 composer rect reads).
+    h.resetCounters();
+    const restoredPlan = h.api.readChatIdButtonPlan({
+      viewport,
+      allSemantics,
+      title: 'Projeto Alpha',
+      radarOpen: false,
+      hasRenameMenu: false,
+    });
+    assert.equal(restoredPlan.id, '42');
+    assert.equal(h.counters.composerRectCalls, 0, 'composerTop should remain cached');
+    assert.equal(h.counters.messageRectCalls, 4);
+
+    // characterData mutation on a leaf message invalidates revision and picks up new [99] ID.
+    const lastMsg = h.messageNodes.at(-1);
+    lastMsg.textContent = 'Mensagem de Zapia: Atualizado para [99]';
+    h.geometryObserver.cb([{
+      type: 'characterData',
+      target: { parentElement: lastMsg },
+      addedNodes: [],
+      removedNodes: [],
+    }]);
+    h.resetCounters();
+    const updatedPlan = h.api.readChatIdButtonPlan({
+      viewport,
+      allSemantics,
+      title: 'Projeto Alpha',
+      radarOpen: false,
+      hasRenameMenu: false,
+    });
+    assert.equal(updatedPlan.id, '99');
+    assert.equal(h.counters.ancestorTextReads, 0);
+    assert.equal(h.counters.messageRectCalls, 4);
+
+    // Even if a message updates its text without firing MutationObserver, the O(1) last-message check catches it.
+    lastMsg.textContent = 'Mensagem de Zapia: Sem observer [105]';
+    h.resetCounters();
+    const unobservedPlan = h.api.readChatIdButtonPlan({
+      viewport,
+      allSemantics,
+      title: 'Projeto Alpha',
+      radarOpen: false,
+      hasRenameMenu: false,
+    });
+    assert.equal(unobservedPlan.id, '105');
+    assert.equal(h.counters.messageRectCalls, 4);
+
+    // Route change invalidates cache and still locates Adicionar anexo via leaf textContent.
+    h.sandbox.location = new URL('https://app.zapia.com/chat?pulsusNumber=thread-2');
+    h.resetCounters();
+    const routePlan = h.api.readChatIdButtonPlan({
+      viewport,
+      allSemantics,
+      title: 'Projeto Beta',
+      radarOpen: false,
+      hasRenameMenu: false,
+    });
+    assert.equal(routePlan.route, 'thread-2');
+    assert.equal(routePlan.title, 'Projeto Beta');
+    assert.equal(routePlan.composerTop, 820);
+    assert.equal(h.counters.composerRectCalls, 1);
+    assert.equal(h.counters.ancestorTextReads, 0);
+  } finally {
+    h.dispose();
+  }
+});
+
+test('before-and-after benchmark confirms sub-millisecond idle readChatIdButtonPlan ticks on 500 repeated-prefix messages', () => {
+  const h = createChatIdPlanHarness({ messageCount: 500, repeatedPrefix: true, composerUsesAriaLabel: true });
+  try {
+    const viewport = { nav: h.nav, navRect: h.nav._rect };
+    const allSemantics = h.document.querySelectorAll('flt-semantics');
+
+    const legacySemanticLabel = (el) => String(el.textContent || el.getAttribute('aria-label') || '')
+      .replace(/\s+/gu, ' ')
+      .trim()
+      .replace(/^(.+?)\s+\1$/u, '$1');
+
+    const runLegacyTick = () => {
+      const composerTops = allSemantics
+        .filter((node) => legacySemanticLabel(node).startsWith('Adicionar anexo'))
+        .map((node) => node.getBoundingClientRect().top);
+      const composerTop = Math.min(...composerTops);
+      const messages = allSemantics
+        .filter((node) => (node.getAttribute('aria-label') || node.textContent || '').trim().startsWith('Mensagem de Zapia'))
+        .map((node) => ({ node, rect: node.getBoundingClientRect() }))
+        .filter(({ rect }) => rect.left >= 280 && rect.bottom > 70 && rect.top < composerTop)
+        .sort((a, b) => a.rect.top - b.rect.top);
+      return messages.length;
+    };
+
+    const measureMedianMs = (fn, runs) => {
+      const samples = [];
+      for (let i = 0; i < runs; i += 1) {
+        const t0 = performance.now();
+        fn();
+        samples.push(performance.now() - t0);
+      }
+      samples.sort((a, b) => a - b);
+      return samples[Math.floor(samples.length / 2)];
+    };
+
+    // Baseline (legacy uncached scan with backtracking regex on ancestor textContent)
+    const legacyMedianMs = measureMedianMs(runLegacyTick, 5);
+
+    // Warm up cache with 1 cold readChatIdButtonPlan tick
+    const coldPlan = h.api.readChatIdButtonPlan({
+      viewport,
+      allSemantics,
+      title: 'Benchmark Chat',
+      radarOpen: false,
+      hasRenameMenu: false,
+    });
+    assert.equal(coldPlan.id, '42');
+
+    // Measure idle ticks after cache is warm
+    h.resetCounters();
+    const idleMedianMs = measureMedianMs(() => {
+      const plan = h.api.readChatIdButtonPlan({
+        viewport,
+        allSemantics,
+        title: 'Benchmark Chat',
+        radarOpen: false,
+        hasRenameMenu: false,
+      });
+      assert.equal(plan.id, '42');
+    }, 25);
+
+    assert.equal(h.counters.ancestorTextReads, 0, 'idle ticks must not read ancestor textContent');
+    assert.equal(h.counters.messageRectCalls, 0, 'idle ticks must not read message bounding rects');
+    assert.equal(h.counters.composerRectCalls, 0, 'idle ticks must not read composer bounding rects');
+    assert.ok(
+      idleMedianMs < 1.0,
+      `expected sub-millisecond idle tick median on 500 repeated-prefix messages, got ${idleMedianMs.toFixed(4)}ms (legacy: ${legacyMedianMs.toFixed(2)}ms)`,
+    );
+    assert.ok(
+      idleMedianMs < legacyMedianMs,
+      `expected idle tick (${idleMedianMs.toFixed(4)}ms) to be faster than legacy (${legacyMedianMs.toFixed(2)}ms)`,
+    );
+  } finally {
+    h.dispose();
+  }
+});
+
