@@ -1127,6 +1127,261 @@ test('deletion is offered only when the server answers 404 for the chat', () => 
   assert.equal(manager.shouldOfferChatDeletion(undefined), false);
 });
 
+test('resolveLocale honors explicit preferences and defaults to pt-BR for Portuguese hosts', () => {
+  assert.equal(manager.resolveLocale('pt-BR', 'en-US', 'en-US'), 'pt-BR');
+  assert.equal(manager.resolveLocale('en', 'pt-BR', 'pt-BR'), 'en');
+  assert.equal(manager.resolveLocale('auto', 'pt-BR', 'en-US'), 'pt-BR');
+  assert.equal(manager.resolveLocale('auto', 'pt', 'en-US'), 'pt-BR');
+  assert.equal(manager.resolveLocale('auto', 'en-US', 'pt-BR'), 'en');
+  assert.equal(manager.resolveLocale('auto', '', 'en-US'), 'en');
+  assert.equal(manager.resolveLocale('auto', '', 'pt-PT'), 'pt-BR');
+  assert.equal(manager.resolveLocale('auto', '', ''), 'pt-BR');
+  assert.equal(manager.resolveLocale('auto', 'es-ES', 'fr-FR'), 'pt-BR');
+  assert.equal(manager.resolveLocale('invalid', 'pt-BR', 'en-US'), 'pt-BR');
+});
+
+test('t formats variables, respects locale, and falls back to pt-BR then key', () => {
+  assert.equal(manager.t('panel.title', {}, 'pt-BR'), 'Conversas');
+  assert.equal(manager.t('panel.title', {}, 'en'), 'Chats');
+  assert.equal(manager.t('panel.filteredCount', { shown: 3, total: 10 }, 'pt-BR'), '3 de 10');
+  assert.equal(manager.t('panel.filteredCount', { shown: 3, total: 10 }, 'en'), '3 of 10');
+  assert.equal(manager.t('panel.title', {}, 'unknown-locale'), 'Conversas');
+  assert.equal(manager.t('nonexistent.translation.key', {}, 'en'), 'nonexistent.translation.key');
+});
+
+test('MESSAGES dictionary maintains full key and placeholder parity between pt-BR and en', () => {
+  const ptKeys = Object.keys(manager.MESSAGES['pt-BR']).sort();
+  const enKeys = Object.keys(manager.MESSAGES.en).sort();
+  assert.deepEqual(ptKeys, enKeys);
+  assert.ok(ptKeys.length > 50);
+
+  const placeholders = (text) => [...text.matchAll(/\{([a-zA-Z0-9_]+)\}/gu)].map((m) => m[1]).sort();
+  for (const key of ptKeys) {
+    const ptVal = manager.MESSAGES['pt-BR'][key];
+    const enVal = manager.MESSAGES.en[key];
+    assert.equal(typeof ptVal, 'string');
+    assert.equal(typeof enVal, 'string');
+    assert.ok(ptVal.trim().length > 0, `pt-BR value empty for ${key}`);
+    assert.ok(enVal.trim().length > 0, `en value empty for ${key}`);
+    assert.deepEqual(
+      placeholders(ptVal),
+      placeholders(enVal),
+      `Placeholder mismatch for ${key}`,
+    );
+  }
+});
+
+test('toastDurationForKind keeps warning and error notices open for 10 seconds and info notices for 4.5 seconds', () => {
+  assert.equal(manager.toastDurationForKind('info'), 4500);
+  assert.equal(manager.toastDurationForKind('warning'), 10000);
+  assert.equal(manager.toastDurationForKind('error'), 10000);
+});
+
+test('deleteConfirmationSpec builds clear single-chat and batch confirmation copy', () => {
+  assert.deepEqual(manager.deleteConfirmationSpec(['Weekly sync']), {
+    title: 'Delete chat?',
+    message: 'This permanently removes this chat from Zapia and cannot be undone.',
+    items: ['Weekly sync'],
+  });
+
+  assert.deepEqual(manager.deleteConfirmationSpec(['Weekly sync', 'Project roadmap', 'Draft notes']), {
+    title: 'Delete 3 selected chats?',
+    message: 'This permanently removes these chats from Zapia and cannot be undone.',
+    items: ['Weekly sync', 'Project roadmap', 'Draft notes'],
+  });
+});
+
+test('writeClipboardText uses navigator.clipboard first and falls back to execCommand copy when clipboard rejects', async () => {
+  const written = [];
+  await manager.writeClipboardText('hello', {
+    clipboard: { writeText: async (value) => { written.push(value); } },
+    doc: null,
+  });
+  assert.deepEqual(written, ['hello']);
+
+  const events = [];
+  const fakeTextarea = {
+    value: '',
+    style: { cssText: '' },
+    setAttribute: (name, value) => events.push(['attr', name, value]),
+    select: () => events.push(['select', fakeTextarea.value]),
+    remove: () => events.push(['remove']),
+  };
+  const openDialog = {
+    append: (el) => events.push(['append-dialog', el === fakeTextarea]),
+  };
+  const fakeDoc = {
+    body: { append: () => events.push(['append-body']) },
+    querySelector: (selector) => (selector === 'dialog[open]' ? openDialog : null),
+    createElement: (tag) => {
+      assert.equal(tag, 'textarea');
+      return fakeTextarea;
+    },
+    execCommand: (cmd) => {
+      events.push(['execCommand', cmd]);
+      return true;
+    },
+  };
+
+  await manager.writeClipboardText('fallback text', {
+    clipboard: { writeText: async () => { throw new Error('NotAllowedError'); } },
+    doc: fakeDoc,
+  });
+
+  assert.deepEqual(events, [
+    ['attr', 'aria-hidden', 'true'],
+    ['append-dialog', true],
+    ['select', 'fallback text'],
+    ['execCommand', 'copy'],
+    ['remove'],
+  ]);
+
+  await assert.rejects(
+    () => manager.writeClipboardText('fail', {
+      clipboard: { writeText: async () => { throw new Error('NotAllowedError'); } },
+      doc: { ...fakeDoc, execCommand: () => false },
+    }),
+    /Clipboard unavailable/,
+  );
+});
+
+test('formatProgressBanner reports scan counts, per-page copy progress, batch progress, and row actions', () => {
+  assert.deepEqual(manager.formatProgressBanner(), {
+    visible: false,
+    text: '',
+    cancelable: false,
+    indeterminate: false,
+    percent: null,
+  });
+
+  const scanning = manager.formatProgressBanner({ scanning: true, scanFound: 42 });
+  assert.equal(scanning.visible, true);
+  assert.equal(scanning.text, 'Scanning chats: 42 found');
+  assert.equal(scanning.cancelable, true);
+  assert.equal(scanning.indeterminate, true);
+
+  const copying = manager.formatProgressBanner({
+    copyState: { chatIndex: 2, totalChats: 5, page: 3 },
+  });
+  assert.equal(copying.visible, true);
+  assert.equal(copying.text, 'Copying 2/5, page 3');
+  assert.equal(copying.cancelable, true);
+  assert.equal(copying.indeterminate, false);
+  assert.equal(copying.percent, 40);
+  assert.equal(manager.formatCopyProgress({ chatIndex: 2, totalChats: 5, page: 3 }), '2/5, page 3');
+
+  const batch = manager.formatProgressBanner({ batchProgress: 'Prefixing 1/4' });
+  assert.equal(batch.visible, true);
+  assert.equal(batch.text, 'Prefixing 1/4…');
+  assert.equal(batch.cancelable, false);
+  assert.equal(batch.percent, 25);
+
+  const singleRow = manager.formatProgressBanner({
+    activeRowAction: { chatId: 'text:Lacan', label: 'Renaming "Lacan"…', rowLabel: 'Working…' },
+  });
+  assert.equal(singleRow.visible, true);
+  assert.equal(singleRow.text, 'Renaming "Lacan"…');
+  assert.equal(singleRow.cancelable, false);
+  assert.equal(singleRow.indeterminate, true);
+});
+
+test('computeControlLocks keeps search, filters, and view options enabled during scans and copies', () => {
+  const duringScan = manager.computeControlLocks({
+    chatScanRunning: true,
+    chatActionDepth: 0,
+    copyRunning: false,
+    onlyUnprefixed: false,
+  });
+  assert.equal(duringScan.searchLocked, false);
+  assert.equal(duringScan.filtersLocked, false);
+  assert.equal(duringScan.viewOptionLocked('prioritizeAgents'), false);
+  assert.equal(duringScan.refreshLocked, true);
+  assert.equal(duringScan.mutatingLocked, true);
+  assert.equal(duringScan.rowActionLocked, true);
+  assert.equal(duringScan.copyLocked, false);
+
+  const duringCopy = manager.computeControlLocks({
+    chatScanRunning: false,
+    chatActionDepth: 0,
+    copyRunning: true,
+    onlyUnprefixed: true,
+  });
+  assert.equal(duringCopy.searchLocked, false);
+  assert.equal(duringCopy.filtersLocked, false);
+  assert.equal(duringCopy.viewOptionLocked('prioritizeAgents'), true);
+  assert.equal(duringCopy.viewOptionLocked('hideCompleted'), false);
+  assert.equal(duringCopy.refreshLocked, true);
+  assert.equal(duringCopy.mutatingLocked, true);
+  assert.equal(duringCopy.rowActionLocked, true);
+  assert.equal(duringCopy.copyLocked, true);
+
+  const duringAction = manager.computeControlLocks({
+    chatScanRunning: false,
+    chatActionDepth: 1,
+    copyRunning: false,
+    onlyUnprefixed: false,
+  });
+  assert.equal(duringAction.searchLocked, false);
+  assert.equal(duringAction.filtersLocked, false);
+  assert.equal(duringAction.mutatingLocked, true);
+  assert.equal(duringAction.rowActionLocked, true);
+  assert.equal(duringAction.copyLocked, true);
+});
+
+test('planRowReconciliation preserves existing row keys and identifies additions and removals', () => {
+  const plan = manager.planRowReconciliation(
+    ['text:A', 'text:B', 'text:C'],
+    ['text:B', 'text:D', 'text:A'],
+  );
+  assert.deepEqual(plan.removed, ['text:C']);
+  assert.deepEqual(plan.added, ['text:D']);
+  assert.deepEqual(plan.kept, ['text:B', 'text:A']);
+  assert.deepEqual(plan.order, ['text:B', 'text:D', 'text:A']);
+});
+
+test('createAbortError produces a standard AbortError for cancellation guards', () => {
+  const error = manager.createAbortError('Chat scan canceled.');
+  assert.equal(error instanceof Error, true);
+  assert.equal(error.name, 'AbortError');
+  assert.equal(error.message, 'Chat scan canceled.');
+});
+
+test('runWithSidebarHomeLock allows only one active scrollSidebarToTop call and clears on settle', async () => {
+  const state = { sidebarHomePending: false };
+  let calls = 0;
+  let releaseFirst;
+  let finallyCount = 0;
+
+  const first = manager.runWithSidebarHomeLock(
+    state,
+    () => new Promise((resolve) => {
+      calls += 1;
+      releaseFirst = resolve;
+    }),
+    () => { finallyCount += 1; },
+  );
+
+  assert.equal(state.sidebarHomePending, true);
+  assert.equal(calls, 1);
+
+  // Repeated ticks while in flight are ignored.
+  const second = manager.runWithSidebarHomeLock(state, () => { calls += 1; });
+  assert.equal(second, null);
+  assert.equal(calls, 1);
+
+  releaseFirst();
+  await first;
+  assert.equal(state.sidebarHomePending, false);
+  assert.equal(finallyCount, 1);
+
+  // Also clears sidebarHomePending when the task rejects.
+  await assert.rejects(
+    manager.runWithSidebarHomeLock(state, () => Promise.reject(new Error('scroll failed'))),
+    /scroll failed/,
+  );
+  assert.equal(state.sidebarHomePending, false);
+});
+
 test('filterChipDefinitions uses explicit Plain and Unread labels and separates Unread from OR type chips', () => {
   const chips = manager.filterChipDefinitions(['✅', '⭐']);
   assert.deepEqual(
@@ -2542,6 +2797,8 @@ test('sidebar markup uses semantic heading, list, visible Plain filter, and acce
   assert.match(source, /const title = document\.createElement\('h2'\);[\s\S]*title\.id = 'zapia-manager-panel-title';/);
   assert.doesNotMatch(source, /(?:text|icon)?[Bb]utton\(\s*'\\u00a0'/);
   assert.match(source, /key:\s*'onlyUnprefixed',\s*label:\s*'Plain',\s*hint:\s*'Show only chats without a prefix while keeping pinned chats'/);
+  assert.equal(manager.MESSAGES.en['panel.filterUnprefixedLabel'], 'Plain');
+  assert.equal(manager.MESSAGES['pt-BR']['panel.filterUnprefixedLabel'], 'Sem prefixo');
   assert.match(source, /const list = document\.createElement\('ul'\);[\s\S]*list\.setAttribute\('role', 'list'\);/);
   assert.match(source, /const empty = document\.createElement\('li'\);/);
   assert.match(source, /const option = document\.createElement\('li'\);/);
@@ -3328,6 +3585,117 @@ test('installStyles scopes WCAG color tokens to root containers and meets AA con
   }
 });
 
+test('loadPreferences defaults missing or invalid locale to auto and preserves valid locales', () => {
+  const base = {
+    prefixes: ['✔', '🟡'],
+    shortcuts: {
+      'prefix-check': { altKey: true, shiftKey: false, ctrlKey: false, metaKey: false, code: 'KeyC' },
+      'prefix-yellow': { altKey: true, shiftKey: false, ctrlKey: false, metaKey: false, code: 'KeyY' },
+      delete: { altKey: true, shiftKey: false, ctrlKey: false, metaKey: false, code: 'KeyX' },
+    },
+  };
+
+  assert.equal(manager.loadPreferences({ getItem: () => JSON.stringify(base) }).locale, 'auto');
+  assert.equal(manager.loadPreferences({ getItem: () => JSON.stringify({ ...base, locale: 'pt-BR' }) }).locale, 'pt-BR');
+  assert.equal(manager.loadPreferences({ getItem: () => JSON.stringify({ ...base, locale: 'en' }) }).locale, 'en');
+  assert.equal(manager.loadPreferences({ getItem: () => JSON.stringify({ ...base, locale: 'es' }) }).locale, 'auto');
+});
+
+test('isUnavailableChatError checks error.code first and keeps legacy English fallback', () => {
+  assert.equal(
+    manager.isUnavailableChatError(manager.createCodedError('CHAT_HEADER_TIMEOUT', 'arbitrary message')),
+    true,
+  );
+  assert.equal(
+    manager.isUnavailableChatError(manager.createCodedError('CHAT_NOT_RENDERED', 'arbitrary message')),
+    true,
+  );
+  assert.equal(
+    manager.isUnavailableChatError(manager.createCodedError('MESSAGES_HTTP_ERROR', 'Zapia answered 500.')),
+    false,
+  );
+  assert.equal(
+    manager.isUnavailableChatError(new Error('Zapia did not expose the selected chat header.')),
+    true,
+  );
+});
+
+test('formatUserError returns plain-language localized messages without HTTP codes, cursors, or DOM jargon', () => {
+  const cases = [
+    manager.createCodedError('CHAT_HEADER_TIMEOUT', 'Zapia did not expose the selected chat header.'),
+    manager.createCodedError('CHAT_NOT_RENDERED', 'Zapia did not render chat text:123.'),
+    manager.createCodedError('RENAME_DIALOG_UNAVAILABLE', 'The native rename dialog does not expose a safe text input and save button.'),
+    manager.createCodedError('MESSAGES_HTTP_ERROR', 'Zapia answered 502 for a selected chat.', { status: 502 }),
+    manager.createCodedError('MESSAGES_CURSOR_LOOP', 'Zapia returned a repeating message cursor.'),
+    manager.createCodedError('SESSION_EXPIRED', 'Zapia rejected the saved session.', { status: 401 }),
+    new Error('Zapia answered 500 with cursor abc and flt-semantics timeout'),
+  ];
+
+  for (const locale of ['pt-BR', 'en']) {
+    for (const error of cases) {
+      const output = manager.formatUserError(error, locale);
+      assert.ok(output.length > 10);
+      assert.doesNotMatch(output, /\b(?:401|403|404|500|502|503)\b/);
+      assert.doesNotMatch(output, /cursor|flt-semantics|semanticMenuButton|Zapia answered|Zapia did not render/i);
+    }
+  }
+
+  assert.equal(
+    manager.formatUserError(manager.createCodedError('CHAT_HEADER_TIMEOUT', 'raw'), 'pt-BR'),
+    'Não foi possível abrir esta conversa agora. Aguarde um instante e tente novamente.',
+  );
+
+  const diagnostic = manager.buildSupportDiagnosticPayload(
+    manager.createCodedError('CHAT_HEADER_TIMEOUT', 'Zapia did not expose the selected chat header.'),
+    { id: 'ape@1', title: 'Teste' },
+  );
+  assert.equal(diagnostic.errorCode, 'CHAT_HEADER_TIMEOUT');
+  assert.equal(diagnostic.error, 'Zapia did not expose the selected chat header.');
+});
+
+test('formatChatContext localizes role, media, and empty labels when locale is provided', () => {
+  const messages = [
+    { message_id: 'a', sequence: 1, role: 'user', message_type: 'TEXT', content: 'Oi', created_at: '2026-10-15T11:46:11Z' },
+    { message_id: 'b', sequence: 2, role: 'user', message_type: 'IMAGE', content: 'foto', file_name: 'a.png', created_at: '2026-10-15T11:47:00Z' },
+    { message_id: 'c', sequence: 3, role: 'assistant', message_type: 'MEDIA', content: '', created_at: '2026-10-15T11:48:00Z' },
+    { message_id: 'd', sequence: 4, role: 'assistant', message_type: 'TEXT', content: 'Olá!', created_at: '' },
+  ];
+
+  const pt = manager.formatChatContext('Teste', messages, false, 'pt-BR');
+  assert.equal(pt.text, [
+    '# Teste',
+    '**Usuário** · 2026-10-15 11:46 UTC\nOi',
+    '**Usuário** · 2026-10-15 11:47 UTC\n[Imagem: a.png]\nfoto',
+    '**Assistente** · 2026-10-15 11:48 UTC\n[Mídia]',
+    '**Assistente**\nOlá!',
+  ].join('\n\n'));
+  assert.equal(manager.formatChatContext('Vazio', [], false, 'pt-BR').text, '# Vazio\n\n(sem mensagens)');
+
+  const en = manager.formatChatContext('Test', messages, false, 'en');
+  assert.match(en.text, /\*\*User\*\*/);
+  assert.match(en.text, /\*\*Assistant\*\*/);
+  assert.match(en.text, /\[Image: a\.png\]/);
+  assert.match(en.text, /\[Media\]/);
+});
+
+test('summarizeBatch supports pt-BR localized summaries', () => {
+  assert.deepEqual(
+    manager.summarizeBatch('Excluídas', 1, 1, [], 'pt-BR'),
+    { kind: 'info', text: 'Excluídas 1 conversa.' },
+  );
+  assert.deepEqual(
+    manager.summarizeBatch('Excluídas', 3, 3, [], 'pt-BR'),
+    { kind: 'info', text: 'Excluídas 3 conversas.' },
+  );
+  const failed = ['a', 'b', 'c', 'd'].map((title) => ({ id: title, title, message: 'Não foi possível abrir esta conversa agora.' }));
+  const partial = manager.summarizeBatch('Prefixadas', 6, 2, failed, 'pt-BR');
+  assert.equal(partial.kind, 'warning');
+  assert.equal(
+    partial.text,
+    'Prefixadas 2 de 6. Falha em: "a", "b", "c" e mais 1. Não foi possível abrir esta conversa agora.',
+  );
+});
+
 test('loadPreferences defaults pauseAnimations to false and persists true across reloads', () => {
   const defaults = manager.loadPreferences({ getItem: () => null });
   assert.equal(defaults.view.pauseAnimations, false);
@@ -3777,6 +4145,55 @@ test('notification center mounts persistent empty polite and assertive live regi
   assert.equal(toastStack.children.length, 1);
   clock.advance(1);
   assert.equal(toastStack.children.length, 0);
+});
+
+test('notification center renders toast action buttons and caps visible cards at MAX_VISIBLE_TOASTS', async () => {
+  const doc = createFakeDom();
+  const clock = createFakeClock();
+  const center = manager.createNotificationCenter({
+    doc,
+    setTimeoutFn: clock.setTimeout,
+    clearTimeoutFn: clock.clearTimeout,
+    now: clock.now,
+  });
+
+  center.mount();
+  let retried = 0;
+  let copied = 0;
+  center.notify('Could not delete chat.', 'warning', {
+    actions: [
+      {
+        label: 'Retry',
+        tone: 'warning',
+        dismissOnClick: true,
+        onClick: () => { retried += 1; },
+      },
+      {
+        label: 'Copy diagnostic',
+        onClick: () => { copied += 1; },
+      },
+    ],
+  });
+
+  const { toastStack } = center.getRegions();
+  const actionButtons = toastStack.children[0].findAll((el) => el.classList.contains('zapia-manager-toast-action'));
+  assert.deepEqual(actionButtons.map((btn) => btn.textContent), ['Retry', 'Copy diagnostic']);
+  assert.equal(actionButtons[0].classList.contains('zapia-manager-toast-action-warning'), true);
+
+  actionButtons[1].click();
+  assert.equal(copied, 1);
+  assert.equal(toastStack.children.length, 1);
+
+  actionButtons[0].click();
+  assert.equal(retried, 1);
+  assert.equal(toastStack.children.length, 0);
+
+  for (let i = 1; i <= 6; i += 1) {
+    center.notify(`Stacked notice ${i}`, 'info');
+  }
+  const visibleToasts = toastStack.children.filter((el) => el.classList.contains('zapia-manager-toast'));
+  assert.equal(visibleToasts.length, manager.MAX_VISIBLE_TOASTS);
+  assert.equal(center.getHistory().length, 7);
 });
 
 test('info and copy notices default to auto-hide, respond immediately to Auto-hide toggle, and pause on hover/focus', () => {
@@ -5768,7 +6185,7 @@ test('persistent panel shell reconciles keyed rows without replaceChildren or pe
     assert.equal(env.metrics.removedElements, 0);
     assert.equal(env.metrics.listenersAttached, 0);
     assert.equal(env.metrics.nfdCalls, 0);
-    assert.equal(panel.querySelector('.zapia-manager-panel-heading-copy span').textContent, '1 selected');
+    assert.equal(panel.querySelector('.zapia-manager-panel-heading-copy span').textContent, '1 selecionada');
     assert.equal(panel.querySelector('.zapia-manager-notifications-trigger'), null);
     assert.ok(panel.querySelector('.zapia-manager-settings-trigger'));
     assert.ok(panel.querySelector('.zapia-manager-minimize-trigger'));
@@ -5782,7 +6199,7 @@ test('persistent panel shell reconciles keyed rows without replaceChildren or pe
     assert.equal(env.metrics.replaceChildrenCalls, 0);
     assert.equal(env.metrics.createdElements, 0);
     assert.equal(env.metrics.listenersAttached, 0);
-    assert.equal(panel.querySelector('.zapia-manager-panel-heading-copy span').textContent, '3 selected');
+    assert.equal(panel.querySelector('.zapia-manager-panel-heading-copy span').textContent, '3 selecionadas');
     assert.equal(initialRows[1].querySelector('input[type="checkbox"]').checked, true);
     assert.equal(thirdRow.querySelector('input[type="checkbox"]').checked, true);
 
@@ -5946,7 +6363,7 @@ test('copySelectedChatsContext updates only the copy button label without rebuil
 
     assert.equal(inFlightSnapshots.length, 3);
     for (const snap of inFlightSnapshots) {
-      assert.equal(snap.label, 'Copying 0/3…');
+      assert.equal(snap.label, 'Copiando 0/3…');
       assert.equal(snap.disabled, true);
       assert.equal(snap.created, 0);
       assert.equal(snap.removed, 0);
@@ -5954,14 +6371,14 @@ test('copySelectedChatsContext updates only the copy button label without rebuil
     }
     assert.deepEqual(
       labelTransitions.map((t) => t.label),
-      ['Copying 0/3…', 'Copying 1/3…', 'Copying 2/3…', 'Copying 3/3…', 'Copy context'],
+      ['Copiando 0/3…', 'Copiando 1/3…', 'Copiando 2/3…', 'Copiando 3/3…', 'Copiar contexto'],
     );
     for (const transition of labelTransitions) {
       assert.equal(transition.created, 0);
       assert.equal(transition.removed, 0);
       assert.equal(transition.replaceChildren, 0);
     }
-    assert.equal(copyBtn.textContent, 'Copy context');
+    assert.equal(copyBtn.textContent, 'Copiar contexto');
     assert.equal(copyBtn.disabled, false);
     assert.equal(capturedPanel.querySelectorAll('.zapia-manager-chat-option')[0], rowBefore);
   } finally {
@@ -6154,7 +6571,7 @@ test('zapia-manager.user.js contains zero window.confirm calls and gates delete/
   assert.equal(/\bwindow\.confirm\s*\(/.test(source), false, 'window.confirm must not be used');
   assert.match(source, /async function deleteSelectedChats\(\)[\s\S]*?confirmChatDeletion/);
   assert.match(source, /async function runCurrentChatShortcut\(action\)[\s\S]*?confirmChatDeletion/);
-  assert.match(source, /const deleteItem = textButton\('Delete'[\s\S]*?confirmChatDeletion/);
+  assert.match(source, /const deleteItem = textButton\(t\('menu\.delete'\)[\s\S]*?confirmChatDeletion/);
   assert.match(source, /async function promptUnavailableChatRecovery\(chatId\)[\s\S]*?showConfirmDialog/);
   assert.match(source, /async function purgeStaleThreads\(\)[\s\S]*?showConfirmDialog/);
   assert.match(source, /function recordUnavailableChatFailure\(error, chat\)[\s\S]*?Copy diagnostic[\s\S]*?writeClipboardText/);
@@ -6214,12 +6631,12 @@ test('batch bar omits single-chat shortcut suffixes and exposes Remove prefix al
     assert.ok(actions);
     const labels = [...actions.querySelectorAll('button')].map((btn) => btn.textContent);
     assert.deepEqual(labels, [
-      'Copy context',
-      '✔ Prefix',
-      '🟡 Prefix',
+      'Copiar contexto',
+      '✔ Prefixar',
+      '🟡 Prefixar',
       'Remove prefix',
-      'Delete',
-      'Clear selection',
+      'Excluir',
+      'Limpar seleção',
     ]);
     for (const label of labels) {
       assert.ok(!label.includes('Alt+'), `Unexpected shortcut hint in batch label: ${label}`);
@@ -7039,7 +7456,7 @@ test('syncChatInfoTitleCopyButton sets lang="en" on the floating Copy title butt
     const copyButton = env.doc.querySelector('.zapia-manager-chat-info-copy-button');
     assert.ok(copyButton);
     assert.equal(copyButton.tagName, 'BUTTON');
-    assert.equal(copyButton.textContent, 'Copy title');
+    assert.equal(copyButton.textContent, 'Copiar título');
     assert.equal(copyButton.dataset.zapiaManagerControl, 'true');
     assert.equal(copyButton.getAttribute('lang'), 'en');
   } finally {
@@ -7087,7 +7504,7 @@ test('openRowMenu exposes Copy context, Remove prefix (disabled when unprefixed)
     let items = [...menu.querySelectorAll('button')];
     assert.deepEqual(
       items.map((item) => item.textContent),
-      ['Rename', 'Copy context', '✔ Prefix', '🟡 Prefix', 'Remove prefix', 'Hide chat', 'Delete'],
+      ['Renomear', 'Copiar contexto', '✔ Prefixar', '🟡 Prefixar', 'Remove prefix', 'Hide chat', 'Excluir'],
     );
     assert.equal(items[4].disabled, false);
 
@@ -7217,7 +7634,7 @@ test('copySelectedChatsContext enforces a concurrency cap of 4 workers', async (
 
     assert.equal(completedFetches, 10);
     assert.equal(maxInFlight, 4);
-    assert.equal(copyBtn.textContent, 'Copy context');
+    assert.equal(copyBtn.textContent, 'Copiar contexto');
     assert.equal(copyBtn.disabled, false);
     assert.equal(copiedText.split('\n\n---\n\n').length, 10);
   } finally {
@@ -7284,10 +7701,10 @@ test('copySelectedChatsContext preserves exact selection order when responses fi
     assert.deepEqual(
       copiedText.split('\n\n---\n\n'),
       [
-        '# Alpha\n\n**User**\nBody of thread-0',
-        '# Beta\n\n**User**\nBody of thread-1',
-        '# Gamma\n\n**User**\nBody of thread-2',
-        '# Delta\n\n**User**\nBody of thread-3',
+        '# Alpha\n\n**Usuário**\nBody of thread-0',
+        '# Beta\n\n**Usuário**\nBody of thread-1',
+        '# Gamma\n\n**Usuário**\nBody of thread-2',
+        '# Delta\n\n**Usuário**\nBody of thread-3',
       ],
     );
   } finally {
@@ -7369,13 +7786,13 @@ test('copySelectedChatsContext preserves order for multi-thread titles and track
 
     // Missing Chat counted immediately (1/3), then Single Chat completes (2/3),
     // then Duplicate Title completes only after both t-dup-2 and t-dup-1 finish (3/3).
-    assert.deepEqual(progressLabels, ['Copying 1/3…', 'Copying 2/3…', 'Copying 3/3…', 'Copy context']);
+    assert.deepEqual(progressLabels, ['Copiando 1/3…', 'Copiando 2/3…', 'Copiando 3/3…', 'Copiar contexto']);
     assert.deepEqual(
       copiedText.split('\n\n---\n\n'),
       [
-        '# Duplicate Title\n\n**User**\nFrom t-dup-1',
-        '# Duplicate Title\n\n**User**\nFrom t-dup-2',
-        '# Single Chat\n\n**User**\nFrom t-single',
+        '# Duplicate Title\n\n**Usuário**\nFrom t-dup-1',
+        '# Duplicate Title\n\n**Usuário**\nFrom t-dup-2',
+        '# Single Chat\n\n**Usuário**\nFrom t-single',
       ],
     );
   } finally {
@@ -7454,7 +7871,7 @@ for (const statusCode of [401, 403]) {
       // Only the initial 4 workers started; queued threads 4..7 never started.
       assert.deepEqual(startedThreads, ['thread-0', 'thread-1', 'thread-2', 'thread-3']);
       assert.deepEqual(abortedThreads.sort(), ['thread-1', 'thread-2', 'thread-3']);
-      assert.equal(copyBtn.textContent, 'Copy context');
+      assert.equal(copyBtn.textContent, 'Copiar contexto');
       assert.equal(copyBtn.disabled, false);
 
       // Session was cleared on auth error: clicking again must not start new /messages fetches.
