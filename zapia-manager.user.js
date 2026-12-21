@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Zapia Manager
 // @namespace    https://github.com/luascfl/userscripts
-// @version      0.5.68
+// @version      0.5.69
 // @description  Enhance Zapia's sidebar with a searchable chat catalogue, filters, selection, native actions and configurable shortcuts.
 // @updateURL    https://raw.githubusercontent.com/luascfl/zapia_manager/main/zapia-manager.user.js
 // @downloadURL  https://raw.githubusercontent.com/luascfl/zapia_manager/main/zapia-manager.user.js
@@ -17,14 +17,14 @@
 (() => {
   'use strict';
 
-  const SCRIPT_VERSION = '0.5.68';
+  const SCRIPT_VERSION = '0.5.69';
 
   const DEFAULT_PREFERENCES = Object.freeze({
     prefixes: ['✔', '🟡'],
     view: { prioritizeAgents: false, prioritizeIds: false, hideCompleted: false, onlyUnprefixed: false, pauseAnimations: false },
     panel: { minimized: false },
     copy: { includeActivity: false },
-    notifications: { autoHideInfo: false },
+    notifications: { autoHideInfo: true },
     hiddenChats: [],
     shortcuts: {
       'prefix-check': { altKey: true, shiftKey: false, ctrlKey: false, metaKey: false, code: 'KeyC' },
@@ -919,7 +919,12 @@
         .map((key) => [key, stored.view?.[key] === true]));
       const panel = { minimized: stored.panel?.minimized === true };
       const copy = { includeActivity: stored.copy?.includeActivity === true };
-      const notifications = { autoHideInfo: stored.notifications?.autoHideInfo === true };
+      const notifications = {
+        autoHideInfo: stored.notifications?.autoHide === false ? false : true,
+        ...(typeof stored.notifications?.autoHide === 'boolean'
+          ? { autoHide: stored.notifications.autoHide }
+          : {}),
+      };
       const hiddenChats = Array.isArray(stored.hiddenChats)
         ? stored.hiddenChats
             .map((item) => (typeof item === 'string' ? { id: item, title: item } : item))
@@ -2192,7 +2197,9 @@
 
   const NOTIFICATION_HISTORY_LIMIT = 50;
   const MAX_VISIBLE_TOASTS = 3;
-  const INFO_TOAST_DURATION_MS = 4500;
+  const INFO_TOAST_DURATION_MS = 4000;
+  const WARNING_TOAST_DURATION_MS = 6000;
+  const ERROR_TOAST_DURATION_MS = 8000;
   const COPY_FEEDBACK_DURATION_MS = 1800;
 
   function notificationSeverityMeta(kind) {
@@ -2339,7 +2346,7 @@
     doc,
     win = null,
     createButton,
-    initialAutoHideInfo = false,
+    initialAutoHideInfo = true,
     onAutoHideInfoChange = () => {},
     onStateChange = () => {},
     protectSurface = () => {},
@@ -2548,7 +2555,7 @@
     }
 
     function startNoticeTimer(record) {
-      if (!record || record.meta.isAssertive || !autoHideInfo) return;
+      if (!record || !autoHideInfo) return;
       record.timer?.cancel();
       record.timer = createPausableTimer(
         () => dismissNotice(record.id),
@@ -2703,8 +2710,14 @@
       history = [entry, ...history].slice(0, NOTIFICATION_HISTORY_LIMIT);
       announce(text, meta);
 
-      const durationMs = options.durationMs
-        ?? (entry.variant === 'copy-feedback' ? COPY_FEEDBACK_DURATION_MS : INFO_TOAST_DURATION_MS);
+      const defaultDurationMs = entry.variant === 'copy-feedback'
+        ? COPY_FEEDBACK_DURATION_MS
+        : meta.kind === 'error'
+          ? ERROR_TOAST_DURATION_MS
+          : meta.kind === 'warning'
+            ? WARNING_TOAST_DURATION_MS
+            : INFO_TOAST_DURATION_MS;
+      const durationMs = options.durationMs ?? defaultDurationMs;
 
       const record = {
         id,
@@ -2728,7 +2741,7 @@
       if (entry.variant !== 'copy-feedback') {
         syncToastStack();
       }
-      if (!meta.isAssertive && autoHideInfo) {
+      if (autoHideInfo) {
         startNoticeTimer(record);
       }
 
@@ -2743,7 +2756,6 @@
       autoHideInfo = next;
       onAutoHideInfoChange(autoHideInfo);
       for (const record of activeNotices.values()) {
-        if (record.meta.isAssertive) continue;
         if (autoHideInfo) {
           startNoticeTimer(record);
         } else {
@@ -3190,21 +3202,20 @@
       .zapia-manager-settings-hidden-list { display: grid; gap: 6px; max-block-size: 140px; overflow: auto; }
       .zapia-manager-settings-hidden-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; font-size: 12px; padding: 3px 0; border-bottom: 1px dashed #2a2e2e; }
       .zapia-manager-settings-hidden-row span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-inline-size: 200px; }
-      .zapia-manager-toast-region { position: fixed; z-index: 2147483647 !important; right: 16px; bottom: 16px; display: grid; gap: 6px; max-inline-size: min(420px, calc(100vw - 32px)); pointer-events: none; }
-      .zapia-manager-toast-container,
-      .zapia-manager-toast-stack {
+      .zapia-manager-toast-region { position: fixed; z-index: 2147483647 !important; right: 16px; bottom: 16px; display: grid; gap: 6px; max-inline-size: min(340px, calc(100vw - 32px)); pointer-events: none; }
+      .zapia-manager-toast-container {
         position: fixed; z-index: 2147483647 !important; right: 16px; bottom: 16px;
-        display: flex; flex-direction: column; gap: 10px;
-        inline-size: min(420px, calc(100vw - 32px));
+        display: flex; flex-direction: column; gap: 6px;
+        inline-size: min(340px, calc(100vw - 32px));
         pointer-events: none;
       }
       .zapia-manager-toast-controls {
         display: flex; align-items: center; justify-content: space-between; gap: 8px;
-        box-sizing: border-box; inline-size: 100%; padding: 8px 12px;
-        border-radius: 10px; border: 1px solid #3c4947;
+        box-sizing: border-box; inline-size: 100%; padding: 6px 10px;
+        border-radius: 8px; border: 1px solid #3c4947;
         background: #1b1b1f; color: #e3e2e6;
         box-shadow: 0 4px 16px rgba(0, 0, 0, 0.28);
-        font: 12px/1.35 Inter, system-ui, sans-serif;
+        font: 11px/1.3 Inter, system-ui, sans-serif;
         pointer-events: auto !important;
       }
       .zapia-manager-toast-overflow {
@@ -3220,17 +3231,17 @@
       .zapia-manager-toast-dismiss-all:hover:not(:disabled) { background: #292a2d; color: #e3e2e6; }
       .zapia-manager-toast-dismiss-all:focus-visible { outline: 2px solid #4fdbc8; outline-offset: 2px; }
       .zapia-manager-toast-stack {
-        display: flex; flex-direction: column; gap: 10px;
+        display: flex; flex-direction: column; gap: 6px;
         inline-size: 100%;
         pointer-events: none;
       }
       .zapia-manager-toast {
-        display: flex; align-items: flex-start; justify-content: space-between; gap: 12px;
-        box-sizing: border-box; inline-size: 100%; padding: 12px 14px;
-        border-radius: 10px; border: 1px solid #46464c;
+        display: flex; align-items: flex-start; justify-content: space-between; gap: 8px;
+        box-sizing: border-box; inline-size: 100%; padding: 8px 10px;
+        border-radius: 8px; border: 1px solid #46464c;
         background: #1f1f23; color: #e3e2e6;
         box-shadow: 0 8px 24px rgba(0, 0, 0, 0.45);
-        font: 13px/1.45 Inter, system-ui, sans-serif;
+        font: 12px/1.35 Inter, system-ui, sans-serif;
         pointer-events: auto !important;
       }
       .zapia-manager-toast:focus-visible { outline: 2px solid #e3e2e6; outline-offset: 2px; }
@@ -3243,8 +3254,8 @@
       .zapia-manager-notification-icon { flex: 0 0 auto; margin-top: 2px; }
       .zapia-manager-toast-actions { display: flex; align-items: center; gap: 6px; flex: 0 0 auto; }
       .zapia-manager-toast-action {
-        flex: 0 0 auto; min-block-size: 28px; padding: 4px 10px; border-radius: 6px;
-        font-size: 12px; font-weight: 600;
+        flex: 0 0 auto; min-block-size: 24px; padding: 2px 8px; border-radius: 6px;
+        font-size: 11px; font-weight: 600;
         border-color: #34a38d; color: #71f8e4; background: rgba(20, 108, 92, 0.25);
       }
       .zapia-manager-toast-action:hover:not(:disabled) { background: rgba(20, 108, 92, 0.45); color: #ffffff; }
@@ -3253,8 +3264,8 @@
       }
       .zapia-manager-toast-warning .zapia-manager-toast-action:hover:not(:disabled) { background: rgba(18, 19, 22, 0.55); }
       .zapia-manager-toast-dismiss {
-        flex: 0 0 auto; min-block-size: 28px; padding: 4px 10px; border-radius: 6px;
-        font-size: 12px; font-weight: 500;
+        flex: 0 0 auto; min-block-size: 24px; padding: 2px 8px; border-radius: 6px;
+        font-size: 11px; font-weight: 500;
         border-color: var(--zm-border-control); color: #c6c6cc; background: transparent;
       }
       .zapia-manager-toast-dismiss:hover:not(:disabled) { background: #292a2d; color: #e3e2e6; }
@@ -4662,12 +4673,16 @@
         ? textButton(label, title, handler)
         : iconButton('', title, handler)
     ),
-    initialAutoHideInfo: preferences.notifications?.autoHideInfo === true,
+    initialAutoHideInfo: preferences.notifications?.autoHideInfo !== false,
     onAutoHideInfoChange: (enabled) => {
       savePreferences(
         {
           ...preferences,
-          notifications: { ...preferences.notifications, autoHideInfo: Boolean(enabled) },
+          notifications: {
+            ...preferences.notifications,
+            autoHideInfo: Boolean(enabled),
+            autoHide: Boolean(enabled),
+          },
         },
         window.localStorage,
       );

@@ -3153,6 +3153,16 @@ test('installStyles scopes WCAG color tokens to root containers and meets AA con
   assert.ok(toastDismissRule, 'Missing CSS rule for .zapia-manager-toast-dismiss');
   assert.match(toastDismissRule.body, /border-color\s*:\s*var\(--zm-border-control\)/);
 
+  const toastContainerRule = rules.find((entry) => entry.selector === '.zapia-manager-toast-container');
+  assert.ok(toastContainerRule, 'Missing CSS rule for .zapia-manager-toast-container');
+  assert.match(toastContainerRule.body, /position\s*:\s*fixed/);
+  assert.match(toastContainerRule.body, /inline-size\s*:\s*min\(340px,\s*calc\(100vw - 32px\)\)/);
+  const toastStackRules = rules.filter((entry) => entry.selector.includes('.zapia-manager-toast-stack') && !entry.selector.includes(':is('));
+  assert.ok(toastStackRules.length > 0, 'Missing CSS rule for .zapia-manager-toast-stack');
+  for (const rule of toastStackRules) {
+    assert.doesNotMatch(rule.body, /position\s*:\s*fixed/, '.zapia-manager-toast-stack must stay in flow inside .zapia-manager-toast-container');
+  }
+
   const autoHideSwitchRule = rules.find((entry) => entry.selector === '.zapia-manager-auto-hide-switch');
   assert.ok(autoHideSwitchRule, 'Missing CSS rule for .zapia-manager-auto-hide-switch');
   assert.match(autoHideSwitchRule.body, /border\s*:\s*1px solid var\(--zm-border-control\)/);
@@ -3637,8 +3647,8 @@ test('notification center mounts persistent empty polite and assertive live regi
   assert.equal(toastContainer.dataset.zapiaManagerControl, 'true');
   assert.deepEqual(protectedSurfaces, [toastContainer]);
 
-  // Enable auto-hide; errors and warnings must STILL stay open indefinitely
-  center.setAutoHideInfo(true);
+  // When auto-hide is disabled, errors and warnings stay open for manual dismissal via button or Escape.
+  center.setAutoHideInfo(false);
   center.notify('Batch failed on 2 chats.', 'error');
   center.notify('Zapia could not delete chat.', 'warning');
   assert.equal(assertiveRegion.textContent, 'Zapia could not delete chat.');
@@ -3656,9 +3666,24 @@ test('notification center mounts persistent empty polite and assertive live regi
   // Dismiss remaining card via Escape key
   toastStack.children[0].dispatch('keydown', { key: 'Escape' });
   assert.equal(toastStack.children.length, 0);
+
+  // With auto-hide enabled, warnings dismiss at 6000ms and errors dismiss at 8000ms.
+  center.setAutoHideInfo(true);
+  center.notify('Transient warning.', 'warning');
+  center.notify('Transient error.', 'error');
+  assert.equal(toastStack.children.length, 2);
+  clock.advance(5999);
+  assert.equal(toastStack.children.length, 2);
+  clock.advance(1);
+  assert.equal(toastStack.children.length, 1);
+  assert.equal(toastStack.children[0].dataset.notificationKind, 'error');
+  clock.advance(1999);
+  assert.equal(toastStack.children.length, 1);
+  clock.advance(1);
+  assert.equal(toastStack.children.length, 0);
 });
 
-test('info and copy notices default to no auto-hide, respond immediately to Auto-hide toggle, and pause on hover/focus', () => {
+test('info and copy notices default to auto-hide, respond immediately to Auto-hide toggle, and pause on hover/focus', () => {
   const doc = createFakeDom();
   const clock = createFakeClock();
   const center = manager.createNotificationCenter({
@@ -3669,7 +3694,7 @@ test('info and copy notices default to no auto-hide, respond immediately to Auto
   });
 
   center.mount();
-  assert.equal(center.getState().autoHideInfo, false);
+  assert.equal(center.getState().autoHideInfo, true);
 
   center.notify('Copied 3 chats, 42 messages.', 'info');
   center.notify('Copied chat title.', 'info', {
@@ -3688,31 +3713,27 @@ test('info and copy notices default to no auto-hide, respond immediately to Auto
   assert.equal(copyFeedback.dataset.zapiaManagerControl, 'true');
   assert.equal(copyFeedback.getAttribute('lang'), 'en');
 
-  // Default OFF: neither info toast nor copy feedback auto-dismisses
-  clock.advance(20_000);
-  assert.equal(toastStack.children.length, 1);
-  assert.equal(copyFeedback.isConnected, true);
-
-  // Hover the info toast, then enable Auto-hide: copy feedback dismisses after 1800ms, hovered info toast stays paused
+  // Hover pauses info toast while copy feedback auto-dismisses at 1800ms.
   const infoCard = toastStack.children[0];
   infoCard.dispatch('pointerenter');
-  center.setAutoHideInfo(true);
-
   clock.advance(1800);
   assert.equal(copyFeedback.isConnected, false);
   assert.equal(infoCard.isConnected, true);
 
-  clock.advance(10_000);
+  // Turning auto-hide OFF cancels pending dismissal even after hover/focus clear.
+  center.setAutoHideInfo(false);
+  infoCard.dispatch('pointerleave');
+  clock.advance(20_000);
   assert.equal(infoCard.isConnected, true);
 
-  // Focus enters while pointer leaves: stays paused until both hover and focus clear
+  // Re-enabling auto-hide restarts timer and pauses when focused/hovered.
   infoCard.dispatch('focusin');
-  infoCard.dispatch('pointerleave');
+  center.setAutoHideInfo(true);
   clock.advance(10_000);
   assert.equal(infoCard.isConnected, true);
 
   infoCard.dispatch('focusout', { relatedTarget: null });
-  clock.advance(4499);
+  clock.advance(3999);
   assert.equal(infoCard.isConnected, true);
   clock.advance(1);
   assert.equal(infoCard.isConnected, false);
@@ -3764,24 +3785,32 @@ test('notification history drawer caps at 50 entries, displays severity labels, 
   assert.equal(center.getState().mounted, false);
 });
 
-test('loadPreferences defaults notifications.autoHideInfo to false and persists true across reloads', () => {
+test('loadPreferences defaults notifications.autoHideInfo to true, migrates legacy false, and persists explicit opt-out', () => {
   const defaults = manager.loadPreferences({ getItem: () => null });
-  assert.equal(defaults.notifications.autoHideInfo, false);
+  assert.equal(defaults.notifications.autoHideInfo, true);
 
-  const stored = {
+  const legacyFalse = {
     ...defaults,
-    notifications: { autoHideInfo: true },
+    notifications: { autoHideInfo: false },
   };
-  const restored = manager.loadPreferences({ getItem: () => JSON.stringify(stored) });
-  assert.equal(restored.notifications.autoHideInfo, true);
+  const migrated = manager.loadPreferences({ getItem: () => JSON.stringify(legacyFalse) });
+  assert.equal(migrated.notifications.autoHideInfo, true);
+
+  const explicitOff = {
+    ...defaults,
+    notifications: { autoHideInfo: false, autoHide: false },
+  };
+  const restoredOff = manager.loadPreferences({ getItem: () => JSON.stringify(explicitOff) });
+  assert.equal(restoredOff.notifications.autoHideInfo, false);
+  assert.equal(restoredOff.notifications.autoHide, false);
 
   const nonBoolean = manager.loadPreferences({
-    getItem: () => JSON.stringify({ ...defaults, notifications: { autoHideInfo: 'yes' } }),
+    getItem: () => JSON.stringify({ ...defaults, notifications: { autoHide: 'no' } }),
   });
-  assert.equal(nonBoolean.notifications.autoHideInfo, false);
+  assert.equal(nonBoolean.notifications.autoHideInfo, true);
 });
 
-test('notification center persists autoHideInfo preference via callback and restores it on reload for info and copy pills', () => {
+test('notification center persists autoHideInfo preference via callback and auto-dismisses all toast severities by default', () => {
   const storageData = new Map();
   const storage = {
     getItem: (key) => storageData.get(key) ?? null,
@@ -3789,7 +3818,7 @@ test('notification center persists autoHideInfo preference via callback and rest
   };
 
   let prefs = manager.loadPreferences(storage);
-  assert.equal(prefs.notifications.autoHideInfo, false);
+  assert.equal(prefs.notifications.autoHideInfo, true);
 
   const doc1 = createFakeDom();
   const clock1 = createFakeClock();
@@ -3797,7 +3826,10 @@ test('notification center persists autoHideInfo preference via callback and rest
     doc: doc1,
     initialAutoHideInfo: prefs.notifications.autoHideInfo,
     onAutoHideInfoChange: (enabled) => {
-      prefs = { ...prefs, notifications: { autoHideInfo: Boolean(enabled) } };
+      prefs = {
+        ...prefs,
+        notifications: { autoHideInfo: Boolean(enabled), autoHide: Boolean(enabled) },
+      };
       storage.setItem('zapia_manager_preferences_v1', JSON.stringify(prefs));
     },
     setTimeoutFn: clock1.setTimeout,
@@ -3810,19 +3842,20 @@ test('notification center persists autoHideInfo preference via callback and rest
   const switchEl = center1.getRegions().drawerElement.findAll(
     (el) => el.classList.contains('zapia-manager-auto-hide-switch'),
   )[0];
-  assert.equal(switchEl.getAttribute('aria-checked'), 'false');
+  assert.equal(switchEl.getAttribute('aria-checked'), 'true');
   switchEl.click();
-  assert.equal(center1.getState().autoHideInfo, true);
+  assert.equal(center1.getState().autoHideInfo, false);
 
-  // Simulate reload from localStorage
+  // Simulate reload from localStorage preserving explicit opt-out
   const reloadedPrefs = manager.loadPreferences(storage);
-  assert.equal(reloadedPrefs.notifications.autoHideInfo, true);
+  assert.equal(reloadedPrefs.notifications.autoHideInfo, false);
+  assert.equal(reloadedPrefs.notifications.autoHide, false);
 
   const doc2 = createFakeDom();
   const clock2 = createFakeClock();
   const center2 = manager.createNotificationCenter({
     doc: doc2,
-    initialAutoHideInfo: reloadedPrefs.notifications.autoHideInfo,
+    initialAutoHideInfo: true,
     setTimeoutFn: clock2.setTimeout,
     clearTimeoutFn: clock2.clearTimeout,
     now: clock2.now,
@@ -3836,17 +3869,22 @@ test('notification center persists autoHideInfo preference via callback and rest
     displayText: '✓ Copied',
     durationMs: 1800,
   });
+  center2.notify('Heads up.', 'warning');
   center2.notify('Critical failure.', 'error');
 
   const copyPill = doc2.body.findAll((el) => el.classList.contains('zapia-manager-chat-info-copy-feedback'))[0];
   assert.ok(copyPill);
-  assert.equal(center2.getRegions().toastStack.children.length, 2);
+  assert.equal(center2.getRegions().toastStack.children.length, 3);
 
   clock2.advance(1800);
   assert.equal(copyPill.isConnected, false);
-  clock2.advance(2700);
+  clock2.advance(2200); // 4000ms total: info gone
+  assert.equal(center2.getRegions().toastStack.children.length, 2);
+  clock2.advance(2000); // 6000ms total: warning gone
   assert.equal(center2.getRegions().toastStack.children.length, 1);
   assert.equal(center2.getRegions().toastStack.children[0].dataset.notificationKind, 'error');
+  clock2.advance(2000); // 8000ms total: error gone
+  assert.equal(center2.getRegions().toastStack.children.length, 0);
 });
 
 test('toast stack caps at 3 cards prioritizing error/warning over info, renders overflow bar, and Dismiss all preserves history', () => {
