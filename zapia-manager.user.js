@@ -92,6 +92,18 @@
     return String(value ?? '').replace(/\s+/gu, ' ').trim();
   }
 
+  function dedupeSemanticLabel(value) {
+    const label = normalizeSpace(value);
+    if (label.length >= 3 && (label.length & 1) === 1) {
+      const mid = (label.length - 1) >>> 1;
+      if (label.charCodeAt(mid) === 32) {
+        const half = label.slice(0, mid);
+        if (label.endsWith(half)) return half;
+      }
+    }
+    return label;
+  }
+
   function isPrimaryNavigationLabel(label) {
     const normalized = normalizeSpace(label);
     return PRIMARY_NAVIGATION_LABELS.has(normalized)
@@ -3342,6 +3354,7 @@
     selectedChatTextForCopy,
     chatMatchesFilter,
     normalizeSearchText,
+    dedupeSemanticLabel,
     filterChatsByQuery,
     mergeChatList,
     catalogueView,
@@ -3497,8 +3510,14 @@
   let pendingChatInfoTitleHit = null;
   let layoutGeometryObserver = null;
   let syncLoopTimer = null;
+  let semanticsRevision = 0;
+  let chatIdButtonPlanCache = null;
 
   function invalidateLayoutGeometryCache(scope = 'all') {
+    semanticsRevision += 1;
+    if (scope === 'all') {
+      chatIdButtonPlanCache = null;
+    }
     if (scope === 'all' || scope === 'sidebar') {
       layoutGeometryCache.viewport = undefined;
       layoutGeometryCache.navRect = undefined;
@@ -3571,7 +3590,26 @@
     return DEFAULT_NAV_RIGHT;
   }
 
-  function getCachedComposerTop() {
+  function hasNestedSemantics(node) {
+    if (!node) return false;
+    const children = node.children;
+    if (children) {
+      if (children.length === 0) return false;
+      for (let i = 0; i < children.length; i += 1) {
+        if (children[i].tagName === 'FLT-SEMANTICS') return true;
+      }
+    }
+    return Boolean(node.querySelector?.('flt-semantics'));
+  }
+
+  function readLeafOrAriaLabel(node) {
+    const ariaLabel = node.getAttribute('aria-label') || '';
+    if (ariaLabel) return ariaLabel;
+    if (hasNestedSemantics(node)) return '';
+    return node.textContent || '';
+  }
+
+  function getCachedComposerTop(allSemantics = null) {
     syncGeometryRoute();
     if (
       layoutGeometryCache.composerTop !== undefined
@@ -3581,8 +3619,11 @@
     }
     let minTop = Infinity;
     let composerNode = null;
-    for (const node of document.querySelectorAll('flt-semantics')) {
-      const raw = node.textContent || node.getAttribute('aria-label') || '';
+    const nodes = allSemantics ?? document.querySelectorAll('flt-semantics');
+    for (const node of nodes) {
+      if (hasNestedSemantics(node)) continue;
+      const ariaLabel = node.getAttribute('aria-label') || '';
+      const raw = ariaLabel || node.textContent || '';
       if (!raw.includes('Adicionar anexo')) continue;
       if (!semanticLabel(node).startsWith('Adicionar anexo')) continue;
       const top = node.getBoundingClientRect().top;
@@ -3603,8 +3644,22 @@
     if (mutation.type === 'attributes') {
       return mutation.target instanceof Element && mutation.target.tagName === 'FLT-SEMANTICS';
     }
+    if (mutation.type === 'characterData') {
+      const parent = mutation.target instanceof Element
+        ? mutation.target
+        : mutation.target?.parentElement;
+      if (!parent || parent.closest('[data-zapia-manager-control]')) return false;
+      return Boolean(parent.closest('flt-semantics, h1, h2, h3'));
+    }
     if (mutation.type === 'childList') {
-      for (const node of [...mutation.addedNodes, ...mutation.removedNodes]) {
+      if (
+        mutation.target instanceof Element
+        && mutation.target.tagName === 'FLT-SEMANTICS'
+        && (mutation.addedNodes?.length || mutation.removedNodes?.length)
+      ) {
+        return true;
+      }
+      for (const node of [...(mutation.addedNodes ?? []), ...(mutation.removedNodes ?? [])]) {
         if (!(node instanceof Element)) continue;
         if (node.closest('[data-zapia-manager-control]')) continue;
         if (
@@ -3660,6 +3715,7 @@
       subtree: true,
       attributes: true,
       attributeFilter: ['aria-label'],
+      characterData: true,
     });
   }
 
@@ -4101,12 +4157,10 @@
   }
 
   function semanticLabel(element) {
-    const label = normalizeSpace(
+    return dedupeSemanticLabel(
       element.textContent
       || element.getAttribute('aria-label'),
     );
-
-    return label.replace(/^(.+?)\s+\1$/u, '$1');
   }
 
   function semanticButtons() {
@@ -4150,13 +4204,7 @@
     const buttons = buttonNodes ?? [...document.querySelectorAll('flt-semantics[role="button"]')];
 
     const candidates = buttons
-      .map((node) =>
-        normalizeSpace(
-          node.textContent
-          || node.getAttribute('aria-label')
-          || '',
-        ).replace(/^(.+?)\s+\1$/u, '$1'),
-      )
+      .map((node) => semanticLabel(node))
       .filter((label) =>
         label.startsWith(prefix)
         && label.slice(prefix.length).trim(),
@@ -4965,39 +5013,88 @@
     buttonNodes = null,
   } = {}) {
     if (lifetime.signal.aborted) return null;
+    syncGeometryRoute();
+    const href = location.href;
     const navRight = viewport?.navRect?.right ?? 280;
-    const nodes = allSemantics ?? [...document.querySelectorAll('flt-semantics')];
-    const composerTops = nodes
-      .filter((node) => semanticLabel(node).startsWith('Adicionar anexo'))
-      .map((node) => node.getBoundingClientRect().top);
     const activeTitle = title !== undefined ? title : currentChatHeaderTitle(buttonNodes);
     const renameMenuOpen = hasRenameMenu !== undefined
       ? hasRenameMenu
       : Boolean(visibleMenuAction(MENU_RENAME_ACTION, buttonNodes));
-    if (!composerTops.length || !activeTitle || radarOpen || renameMenuOpen) {
-      return { remove: true };
+    const isRadarOpen = Boolean(radarOpen);
+    const nodeCount = allSemantics ? allSemantics.length : null;
+    if (
+      chatIdButtonPlanCache
+      && chatIdButtonPlanCache.revision === semanticsRevision
+      && chatIdButtonPlanCache.href === href
+      && chatIdButtonPlanCache.navRight === navRight
+      && chatIdButtonPlanCache.title === activeTitle
+      && chatIdButtonPlanCache.radarOpen === isRadarOpen
+      && chatIdButtonPlanCache.hasRenameMenu === renameMenuOpen
+      && (nodeCount === null || chatIdButtonPlanCache.nodeCount === null || chatIdButtonPlanCache.nodeCount === nodeCount)
+      && (!layoutGeometryCache.composerNode || layoutGeometryCache.composerNode.isConnected)
+      && (!chatIdButtonPlanCache.lastMessageNode || (
+        chatIdButtonPlanCache.lastMessageNode.isConnected
+        && readLeafOrAriaLabel(chatIdButtonPlanCache.lastMessageNode) === chatIdButtonPlanCache.lastMessageLabel
+      ))
+    ) {
+      return chatIdButtonPlanCache.plan;
     }
-    const composerTop = Math.min(...composerTops);
-    const messages = nodes
-      .filter((node) => (node.getAttribute('aria-label') || node.textContent || '').trim().startsWith('Mensagem de Zapia'))
-      .map((node) => ({ node, rect: node.getBoundingClientRect() }))
-      .filter(({ rect }) => rect.left >= navRight && rect.bottom > CHAT_HEADER_BOTTOM && rect.top < composerTop)
-      .sort((a, b) => a.rect.top - b.rect.top);
-    const labels = messages.map(({ node }) => node.getAttribute('aria-label') || node.textContent || '');
+
+    const cachePlan = (plan, lastMessageNode = null, lastMessageLabel = '', resolvedNodeCount = nodeCount) => {
+      chatIdButtonPlanCache = {
+        revision: semanticsRevision,
+        href,
+        navRight,
+        title: activeTitle,
+        radarOpen: isRadarOpen,
+        hasRenameMenu: renameMenuOpen,
+        nodeCount: resolvedNodeCount,
+        lastMessageNode,
+        lastMessageLabel,
+        plan,
+      };
+      return plan;
+    };
+
+    if (!activeTitle || isRadarOpen || renameMenuOpen) {
+      return cachePlan({ remove: true });
+    }
+    const composerTop = getCachedComposerTop(allSemantics);
+    if (composerTop === null) {
+      return cachePlan({ remove: true });
+    }
+    const nodes = allSemantics ?? [...document.querySelectorAll('flt-semantics')];
+    const messages = [];
+    for (const node of nodes) {
+      const label = readLeafOrAriaLabel(node);
+      if (!label || !label.trim().startsWith('Mensagem de Zapia')) continue;
+      const rect = node.getBoundingClientRect();
+      if (rect.left >= navRight && rect.bottom > CHAT_HEADER_BOTTOM && rect.top < composerTop) {
+        messages.push({ node, rect, label });
+      }
+    }
+    messages.sort((a, b) => a.rect.top - b.rect.top);
+    const labels = messages.map(({ label }) => label);
     const id = latestChatIdMention(labels);
-    const rawRoute = new URL(location.href).searchParams.get('pulsusNumber');
+    const rawRoute = new URL(href).searchParams.get('pulsusNumber');
     const route = isValidThreadId(rawRoute) ? rawRoute : null;
     const signature = labels.map((label) => `${label.length}:${label.slice(-60)}`).join('|');
     const right = messages.length ? Math.max(...messages.map(({ rect }) => rect.right)) : window.innerWidth - 24;
-    return {
-      remove: false,
-      title: activeTitle,
-      id,
-      route,
-      signature,
-      composerTop,
-      right,
-    };
+    const lastMessage = messages.at(-1);
+    return cachePlan(
+      {
+        remove: false,
+        title: activeTitle,
+        id,
+        route,
+        signature,
+        composerTop,
+        right,
+      },
+      lastMessage?.node ?? null,
+      lastMessage?.label ?? '',
+      nodes.length,
+    );
   }
 
   function applyChatIdButtonPlan(plan) {
