@@ -3098,11 +3098,47 @@ function contrastRatio(fgColor, bgColor) {
   return (lighter + 0.05) / (darker + 0.05);
 }
 
+function stripCssAtRules(css) {
+  let result = '';
+  let i = 0;
+  while (i < css.length) {
+    if (css[i] === '@') {
+      const braceIdx = css.indexOf('{', i);
+      const semiIdx = css.indexOf(';', i);
+      if (semiIdx !== -1 && (braceIdx === -1 || semiIdx < braceIdx)) {
+        i = semiIdx + 1;
+        continue;
+      }
+      if (braceIdx !== -1) {
+        let depth = 0;
+        let j = braceIdx;
+        while (j < css.length) {
+          if (css[j] === '{') depth += 1;
+          else if (css[j] === '}') {
+            depth -= 1;
+            if (depth === 0) {
+              j += 1;
+              break;
+            }
+          }
+          j += 1;
+        }
+        i = j;
+        continue;
+      }
+    }
+    result += css[i];
+    i += 1;
+  }
+  return result;
+}
+
 function parseCssRules(css) {
   const rules = [];
+  const topLevelCss = stripCssAtRules(css);
   const pattern = /([^{}]+)\{([^{}]+)\}/g;
   let match;
-  while ((match = pattern.exec(css)) !== null) {
+  while ((match = pattern.exec(topLevelCss)) !== null) {
     const selector = match[1].trim().replace(/\s+/g, ' ');
     const body = match[2].trim();
     if (!selector.startsWith('@')) {
@@ -3110,6 +3146,54 @@ function parseCssRules(css) {
     }
   }
   return rules;
+}
+
+function parseCssDeclarations(body) {
+  const declarations = {};
+  for (const rawDecl of body.split(';')) {
+    const colonIdx = rawDecl.indexOf(':');
+    if (colonIdx === -1) continue;
+    const prop = rawDecl.slice(0, colonIdx).trim().toLowerCase();
+    const val = rawDecl.slice(colonIdx + 1).replace(/!important\s*$/i, '').trim();
+    if (prop && val) {
+      declarations[prop] = val;
+    }
+  }
+  return declarations;
+}
+
+function resolveCssColor(rawValue, tokens, parentHex) {
+  let value = rawValue.trim();
+  const varMatch = value.match(/^var\(\s*(--zm-[a-z0-9-]+)\s*\)$/i);
+  if (varMatch) {
+    const resolved = tokens[varMatch[1]];
+    assert.ok(resolved, `Unknown CSS custom property ${varMatch[1]}`);
+    value = resolved.trim();
+  }
+  if (value.toLowerCase() === 'transparent') {
+    return parseHexColor(parentHex);
+  }
+  if (value.startsWith('#')) {
+    return parseHexColor(value);
+  }
+  if (/^rgba\(/i.test(value)) {
+    return compositeRgbaOverHex(value, parentHex);
+  }
+  assert.fail(`Unsupported CSS color value "${rawValue}" (resolved: "${value}")`);
+}
+
+function extractBorderColor(declarations) {
+  if (declarations['border-color']) {
+    const bc = declarations['border-color'].trim();
+    return bc.toLowerCase() === 'transparent' ? null : bc;
+  }
+  if (declarations.border) {
+    const borderVal = declarations.border.trim();
+    if (/^(0(?:px)?|none)$/i.test(borderVal)) return null;
+    const colorMatch = borderVal.match(/(var\(\s*--zm-[a-z0-9-]+\s*\)|#[0-9a-f]{3,6}|rgba\(\s*\d+\s*,\s*\d+\s*,\s*\d+\s*,\s*[0-9.]+\s*\))/i);
+    return colorMatch ? colorMatch[1] : null;
+  }
+  return null;
 }
 
 function extractCustomProperties(body) {
@@ -3170,6 +3254,7 @@ test('installStyles scopes WCAG color tokens to root containers and meets AA con
     '--zm-surface-field',
     '--zm-surface-hover',
     '--zm-border-control',
+    '--zm-border-danger',
     '--zm-badge-bg',
     '--zm-badge-fg',
     '--zm-focus-ring',
@@ -3247,6 +3332,11 @@ test('installStyles scopes WCAG color tokens to root containers and meets AA con
       `--zm-focus-ring on ${surfaceName} contrast ${focusRatio.toFixed(2)}:1 is below 3:1`,
     );
   }
+  const dangerBorderRatio = contrastRatio(tokens['--zm-border-danger'], tokens['--zm-surface']);
+  assert.ok(
+    dangerBorderRatio >= 3,
+    `--zm-border-danger on --zm-surface contrast ${dangerBorderRatio.toFixed(2)}:1 is below 3:1`,
+  );
   for (const [surfaceName, surfaceHex] of [
     ['error toast (#790007)', '#790007'],
     ['warning toast (#5a3200)', '#5a3200'],
@@ -3313,12 +3403,155 @@ test('installStyles scopes WCAG color tokens to root containers and meets AA con
     '.zapia-manager-settings',
     '.zapia-manager-settings input',
     '.zapia-manager-context-text',
+    '.zapia-manager-drawer-close',
   ];
   for (const selector of borderedSelectors) {
     const rule = rules.find((entry) => entry.selector === selector);
     assert.ok(rule, `Missing CSS rule for ${selector}`);
     assert.match(rule.body, /border\s*:\s*1px solid var\(--zm-border-control\)/, `${selector} must use var(--zm-border-control)`);
   }
+
+  // Reject duplicate top-level selectors in SIDEBAR_STYLES (prevents silent cascade overrides).
+  const selectorCounts = new Map();
+  for (const rule of rules) {
+    selectorCounts.set(rule.selector, (selectorCounts.get(rule.selector) || 0) + 1);
+  }
+  const duplicateSelectors = [...selectorCounts.entries()].filter(([, count]) => count > 1);
+  assert.deepEqual(
+    duplicateSelectors,
+    [],
+    `SIDEBAR_STYLES must not contain duplicate conflicting selectors: ${duplicateSelectors.map(([s, c]) => `${s} (${c}x)`).join(', ')}`,
+  );
+
+  // Semantic border token requirements on consolidated button variants.
+  const toastActionRule = rules.find((entry) => entry.selector === '.zapia-manager-toast-action');
+  assert.ok(toastActionRule, 'Missing CSS rule for .zapia-manager-toast-action');
+  assert.match(toastActionRule.body, /border-color\s*:\s*var\(--zm-border-control\)/);
+  assert.equal(
+    rules.filter((entry) => entry.selector === '.zapia-manager-toast-actions').length,
+    1,
+    'Expected exactly one .zapia-manager-toast-actions rule',
+  );
+  assert.equal(
+    rules.filter((entry) => entry.selector === '.zapia-manager-toast-action').length,
+    1,
+    'Expected exactly one .zapia-manager-toast-action rule',
+  );
+
+  const buttonCancelRule = rules.find((entry) => entry.selector === '.zapia-manager-button-cancel');
+  assert.ok(buttonCancelRule, 'Missing CSS rule for .zapia-manager-button-cancel');
+  assert.match(buttonCancelRule.body, /border-color\s*:\s*var\(--zm-border-control\)/);
+
+  const panelDangerRule = rules.find((entry) => entry.selector === '.zapia-manager-panel-actions button.is-danger');
+  assert.ok(panelDangerRule, 'Missing CSS rule for .zapia-manager-panel-actions button.is-danger');
+  assert.match(panelDangerRule.body, /border-color\s*:\s*var\(--zm-border-danger\)/);
+
+  const dialogDangerRule = rules.find((entry) => entry.selector === '.zapia-manager-button-danger');
+  assert.ok(dialogDangerRule, 'Missing CSS rule for .zapia-manager-button-danger');
+  assert.match(dialogDangerRule.body, /border-color\s*:\s*var\(--zm-border-danger\)/);
+
+  // Audit every bordered interactive button rule in SIDEBAR_STYLES for WCAG 2.2 SC 1.4.11 (>= 3:1 outer & inner contrast).
+  const nonButtonBorderedSelectors = new Set([
+    '.zapia-manager-search-input',
+    '.zapia-manager-row-menu',
+    '.zapia-manager-settings',
+    '.zapia-manager-settings input',
+    '.zapia-manager-settings input[aria-invalid="true"]',
+    '.zapia-manager-dialog-status:not(:empty)',
+    '.zapia-manager-dialog-status.zapia-manager-toast-warning:not(:empty)',
+    '.zapia-manager-dialog-alert:not(:empty)',
+    '.zapia-manager-toast-controls',
+    '.zapia-manager-toast',
+    '.zapia-manager-toast-error',
+    '.zapia-manager-toast-warning',
+    '.zapia-manager-toast-info',
+    '.zapia-manager-chat-info-copy-feedback',
+    '.zapia-manager-notification-drawer',
+    '.zapia-manager-chat-id',
+    '.zapia-manager-context-text',
+    '.zapia-manager-confirm-list',
+  ]);
+  const baseButtonDecls = parseCssDeclarations(
+    rules.find((entry) => entry.selector === '.zapia-manager-button').body,
+  );
+  const cascadedBySelector = new Map();
+  for (const rule of rules) {
+    const prev = cascadedBySelector.get(rule.selector) || {};
+    cascadedBySelector.set(rule.selector, { ...prev, ...parseCssDeclarations(rule.body) });
+  }
+  const buttonInheritance = new Map([
+    ['.zapia-manager-filter.is-active', ['.zapia-manager-button', '.zapia-manager-filter']],
+    ['.zapia-manager-panel-actions button.is-danger', ['.zapia-manager-button']],
+    ['.zapia-manager-toast-action', ['.zapia-manager-button']],
+    ['.zapia-manager-toast-action-warning', ['.zapia-manager-button', '.zapia-manager-toast-action']],
+    ['.zapia-manager-toast-warning .zapia-manager-toast-action', ['.zapia-manager-button', '.zapia-manager-toast-action']],
+    ['.zapia-manager-toast-dismiss', ['.zapia-manager-button']],
+    ['.zapia-manager-toast-error .zapia-manager-toast-dismiss', ['.zapia-manager-button', '.zapia-manager-toast-dismiss']],
+    ['.zapia-manager-toast-warning .zapia-manager-toast-dismiss', ['.zapia-manager-button', '.zapia-manager-toast-dismiss']],
+    ['.zapia-manager-copy-feedback-dismiss', ['.zapia-manager-button']],
+    ['.zapia-manager-auto-hide-switch.is-checked', ['.zapia-manager-auto-hide-switch']],
+    ['.zapia-manager-button-danger', ['.zapia-manager-button']],
+    ['.zapia-manager-button-cancel', ['.zapia-manager-button']],
+  ]);
+  const buttonParentSurfaces = new Map([
+    ['.zapia-manager-button', [tokens['--zm-surface'], tokens['--zm-surface-elevated'], '#1f1f23']],
+    ['.zapia-manager-filter.is-active', [tokens['--zm-surface']]],
+    ['.zapia-manager-panel-actions button.is-danger', [tokens['--zm-surface']]],
+    ['.zapia-manager-toast-action', ['#1f1f23']],
+    ['.zapia-manager-toast-action-warning', ['#1f1f23', '#5a3200']],
+    ['.zapia-manager-toast-warning .zapia-manager-toast-action', ['#5a3200']],
+    ['.zapia-manager-toast-dismiss', ['#1f1f23']],
+    ['.zapia-manager-toast-error .zapia-manager-toast-dismiss', ['#790007']],
+    ['.zapia-manager-toast-warning .zapia-manager-toast-dismiss', ['#5a3200']],
+    ['.zapia-manager-copy-feedback-dismiss', ['#164f42']],
+    ['.zapia-manager-chat-info-copy-button', [tokens['--zm-surface']]],
+    ['.zapia-manager-drawer-close', ['#1b1b1f']],
+    ['.zapia-manager-auto-hide-switch', ['#1f1f23']],
+    ['.zapia-manager-auto-hide-switch.is-checked', ['#1f1f23']],
+    ['.zapia-manager-button-danger', [tokens['--zm-surface']]],
+    ['.zapia-manager-button-cancel', [tokens['--zm-surface']]],
+  ]);
+
+  let auditedBorderedButtons = 0;
+  for (const [selector, decls] of cascadedBySelector.entries()) {
+    if (selector.includes(':hover') || selector.includes(':focus') || selector.includes(':disabled') || selector.includes(':empty') || selector.includes('[hidden]')) {
+      continue;
+    }
+    if (nonButtonBorderedSelectors.has(selector)) continue;
+    const rawBorderColor = extractBorderColor(decls);
+    if (!rawBorderColor) continue;
+
+    const inheritedSelectors = buttonInheritance.get(selector) || [];
+    let resolvedDecls = {};
+    for (const parentSel of inheritedSelectors) {
+      resolvedDecls = { ...resolvedDecls, ...(cascadedBySelector.get(parentSel) || baseButtonDecls) };
+    }
+    resolvedDecls = { ...resolvedDecls, ...decls };
+
+    const finalBorderColor = extractBorderColor(resolvedDecls);
+    assert.ok(finalBorderColor, `Expected resolvable border color for ${selector}`);
+    const parentSurfaces = buttonParentSurfaces.get(selector) || [tokens['--zm-surface'], '#1f1f23'];
+
+    for (const parentHex of parentSurfaces) {
+      const borderRgb = resolveCssColor(finalBorderColor, tokens, parentHex);
+      const outerRatio = contrastRatio(borderRgb, parentHex);
+      assert.ok(
+        outerRatio >= 3,
+        `${selector} outer border contrast (${finalBorderColor} on ${parentHex}) is ${outerRatio.toFixed(2)}:1 (< 3:1)`,
+      );
+      const fillRgb = resolveCssColor(resolvedDecls.background || 'transparent', tokens, parentHex);
+      const innerRatio = contrastRatio(borderRgb, fillRgb);
+      assert.ok(
+        innerRatio >= 3,
+        `${selector} inner border contrast (${finalBorderColor} on ${resolvedDecls.background || 'transparent'} over ${parentHex}) is ${innerRatio.toFixed(2)}:1 (< 3:1)`,
+      );
+    }
+    auditedBorderedButtons += 1;
+  }
+  assert.ok(
+    auditedBorderedButtons >= 15,
+    `Expected at least 15 bordered interactive button rules to be audited, got ${auditedBorderedButtons}`,
+  );
 
   const unreadRule = rules.find((entry) => entry.selector === '.zapia-manager-unread');
   assert.ok(unreadRule, 'Missing CSS rule for .zapia-manager-unread');
