@@ -1696,6 +1696,20 @@
     return true;
   }
 
+  function focusIfAvailable(element, doc = null) {
+    if (
+      !element
+      || element === doc?.body
+      || !element.isConnected
+      || element.disabled
+      || typeof element.focus !== 'function'
+    ) {
+      return false;
+    }
+    element.focus();
+    return true;
+  }
+
   function createManagedDialog({
     title,
     className = '',
@@ -1747,14 +1761,7 @@
       'close',
       () => {
         dialog.remove();
-        if (
-          trigger
-          && trigger !== doc.body
-          && trigger.isConnected
-          && typeof trigger.focus === 'function'
-        ) {
-          trigger.focus();
-        }
+        focusIfAvailable(trigger, doc);
       },
       { once: true },
     );
@@ -2765,6 +2772,7 @@
     let toastControls = null;
     let toastStack = null;
     let drawerElement = null;
+    let drawerTrigger = null;
     let drawerOpen = false;
     let drawerListenersAttached = false;
     let lastDrawerOpener = null;
@@ -2928,21 +2936,79 @@
       }
     }
 
+    function isFocusInside(container) {
+      const active = doc?.activeElement;
+      if (!active || !container) return false;
+      return active === container || (typeof container.contains === 'function' && container.contains(active));
+    }
+
+    function findPanelFallbackControl() {
+      const panel = doc.querySelector?.('[data-zapia-manager-panel]');
+      if (!panel || !panel.isConnected) return null;
+      const candidates = panel.querySelectorAll?.(
+        'button, input, select, textarea, a[href], [tabindex]',
+      ) ?? [];
+      for (const candidate of candidates) {
+        if (candidate.disabled) continue;
+        if (candidate.hidden || candidate.style?.display === 'none' || candidate.getAttribute?.('aria-hidden') === 'true') {
+          continue;
+        }
+        const tabIndexAttr = candidate.getAttribute?.('tabindex');
+        if (tabIndexAttr !== null && tabIndexAttr !== undefined && Number(tabIndexAttr) < 0) continue;
+        if (typeof candidate.tabIndex === 'number' && candidate.tabIndex < 0) continue;
+        if (candidate.isConnected && typeof candidate.focus === 'function') {
+          return candidate;
+        }
+      }
+      return null;
+    }
+
+    function restoreDrawerFocus(previousTrigger) {
+      if (focusIfAvailable(previousTrigger, doc)) return true;
+      const overflowBtn = toastControls?.querySelector?.('.zapia-manager-toast-overflow')
+        ?? doc.querySelector?.('.zapia-manager-toast-overflow');
+      if (focusIfAvailable(overflowBtn, doc)) return true;
+      const firstVisibleToast = toastStack?.children?.[0] ?? null;
+      if (focusIfAvailable(firstVisibleToast, doc)) return true;
+      if (focusIfAvailable(findPanelFallbackControl(), doc)) return true;
+      return focusIfAvailable(doc.querySelector?.('.zapia-manager-settings-trigger'), doc);
+    }
+
     function dismissNotice(id) {
       const record = activeNotices.get(id);
       if (!record) return;
+      const focusWasInNotice = isFocusInside(record.element);
+      const visibleIndex = toastStack ? [...toastStack.children].indexOf(record.element) : -1;
       record.timer?.cancel();
       record.timer = null;
       record.element.remove();
       activeNotices.delete(id);
       if (activeCopyNoticeId === id) activeCopyNoticeId = null;
       syncToastStack();
+      if (focusWasInNotice) {
+        const visibleToasts = toastStack ? [...toastStack.children] : [];
+        const nextToast = visibleIndex >= 0
+          ? (visibleToasts[visibleIndex] ?? visibleToasts[visibleIndex - 1] ?? visibleToasts[0] ?? null)
+          : (visibleToasts[0] ?? null);
+        if (!focusIfAvailable(nextToast, doc)) {
+          focusIfAvailable(findPanelFallbackControl(), doc);
+        }
+      }
       if (drawerOpen) renderDrawer();
       emitStateChange();
     }
 
     function clearAllActiveNotices() {
       if (!activeNotices.size) return false;
+      let focusWasInNotices = isFocusInside(toastContainer);
+      if (!focusWasInNotices) {
+        for (const record of activeNotices.values()) {
+          if (isFocusInside(record.element)) {
+            focusWasInNotices = true;
+            break;
+          }
+        }
+      }
       for (const record of [...activeNotices.values()]) {
         record.timer?.cancel();
         record.timer = null;
@@ -2951,6 +3017,9 @@
       activeNotices.clear();
       activeCopyNoticeId = null;
       syncToastStack();
+      if (focusWasInNotices && !drawerOpen) {
+        focusIfAvailable(findPanelFallbackControl(), doc);
+      }
       return true;
     }
 
@@ -3204,7 +3273,13 @@
       if (target && drawerElement && typeof drawerElement.contains === 'function' && drawerElement.contains(target)) {
         return;
       }
-      if (target?.closest?.('.zapia-manager-notifications-trigger')) return;
+      if (
+        target
+        && drawerTrigger
+        && (target === drawerTrigger || (typeof drawerTrigger.contains === 'function' && drawerTrigger.contains(target)))
+      ) {
+        return;
+      }
       if (target?.closest?.('.zapia-manager-toast-overflow')) return;
       closeDrawer({ restoreFocus: false });
     }
@@ -3258,6 +3333,8 @@
 
     function closeDrawer({ restoreFocus = false } = {}) {
       detachDrawerDocumentListeners();
+      const previousTrigger = drawerTrigger;
+      drawerTrigger = null;
       if (!drawerOpen) return;
       const opener = lastDrawerOpener;
       lastDrawerOpener = null;
@@ -3266,7 +3343,7 @@
       drawerElement = null;
       emitStateChange();
       if (restoreFocus) {
-        resolveDrawerRestoreTarget(opener)?.focus?.();
+        restoreDrawerFocus(previousTrigger ?? opener);
       }
     }
 
@@ -3280,6 +3357,7 @@
         doc.activeElement && doc.activeElement !== doc.body ? doc.activeElement : null
       );
       lastDrawerOpener = candidateOpener?.isConnected ? candidateOpener : null;
+      drawerTrigger = lastDrawerOpener;
       drawerOpen = true;
       attachDrawerDocumentListeners();
       renderDrawer({ focusOnOpen });
@@ -3433,6 +3511,7 @@
       activeCopyNoticeId = null;
       lastDrawerOpener = null;
       drawerOpen = false;
+      drawerTrigger = null;
       drawerElement?.remove();
       drawerElement = null;
       toastControls?.remove();
