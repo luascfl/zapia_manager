@@ -685,20 +685,31 @@
     return String(value ?? '').replace(/\uFE0F/gu, '');
   }
 
-  function chatMatchesFilter(title, filter, prefixes) {
+  function normalizeFilterPrefixes(prefixes) {
+    const source = Array.isArray(prefixes) ? prefixes : [];
+    return {
+      normalized: source.map(normalizeEmoji),
+      allNormalized: [...DEFAULT_PREFERENCES.prefixes, ...source].map(normalizeEmoji),
+    };
+  }
+
+  function chatMatchesFilter(title, filter, prefixes, preparedPrefixes = null) {
     const plain = normalizeEmoji(title).trimStart();
 
     if (filter === 'numbered') {
-      const prefix = [...DEFAULT_PREFERENCES.prefixes, ...prefixes]
-        .map(normalizeEmoji)
-        .find((emoji) => plain.startsWith(emoji));
+      const candidates = preparedPrefixes?.allNormalized
+        ?? [...DEFAULT_PREFERENCES.prefixes, ...prefixes].map(normalizeEmoji);
+      const prefix = candidates.find((emoji) => plain.startsWith(emoji));
       return /^\[\d+\]/u.test((prefix ? plain.slice(prefix.length) : plain).trimStart());
     }
 
     const index = filter === 'prefix-0' ? 0 : filter === 'prefix-1' ? 1 : -1;
+    if (index < 0) return false;
+    const target = preparedPrefixes?.normalized && index < preparedPrefixes.normalized.length
+      ? preparedPrefixes.normalized[index]
+      : normalizeEmoji(prefixes[index]);
 
-    return index >= 0
-      && plain.startsWith(normalizeEmoji(prefixes[index]));
+    return plain.startsWith(target);
   }
 
   function normalizeSearchText(value) {
@@ -729,10 +740,11 @@
     if (!hasTypeFilters && filters.size > (unreadOnly ? 1 : 0)) {
       hasTypeFilters = true;
     }
+    const preparedPrefixes = normalizeFilterPrefixes(prefixes);
     for (const chat of chats) {
-      const completed = chatMatchesFilter(chat.title, 'prefix-0', prefixes);
-      const agent = chatMatchesFilter(chat.title, 'prefix-1', prefixes);
-      const numbered = chatMatchesFilter(chat.title, 'numbered', prefixes);
+      const completed = chatMatchesFilter(chat.title, 'prefix-0', prefixes, preparedPrefixes);
+      const agent = chatMatchesFilter(chat.title, 'prefix-1', prefixes, preparedPrefixes);
+      const numbered = chatMatchesFilter(chat.title, 'numbered', prefixes, preparedPrefixes);
       const unprefixed = chat.pinned || !(completed || agent || numbered);
       if (hasTypeFilters || view.onlyUnprefixed) {
         const matchesTypeFilter = (hasPrefix0Filter && completed)
@@ -4641,6 +4653,7 @@
     invalidateLayoutGeometryCache('all');
     syncLoopTimer = null;
     actionRefreshTimer = null;
+    cancelSearchDebounce();
     queuedThreadSync = null;
     pendingRenames.clear();
     activeActionCursors = null;
@@ -4656,6 +4669,7 @@
     ownedIntervals.clear();
     ownedFrames.clear();
     ownedObservers.clear();
+    panelShell?.rowPool?.clear();
     panelShell = null;
     document.querySelectorAll('[data-zapia-manager-control], [data-zapia-manager-style]')
       .forEach((element) => element.remove());
@@ -7033,6 +7047,7 @@
   let chatListVersion = 0;
   let normalizedTitleCache = new Map();
   let normalizedTitleCacheVersion = -1;
+  let baseCatalogueCache = { key: null, chats: [] };
   let filteredChatsCache = { key: null, chats: [] };
   let chatScanRunning = false;
   let scanFoundCount = 0;
@@ -7097,6 +7112,7 @@
     knownChats = next;
     chatListVersion += 1;
     rebuildNormalizedTitleCache(knownChats);
+    pruneRowPool();
   }
 
   function pruneSelection() {
@@ -7107,21 +7123,33 @@
     }
   }
 
-  function filteredChatsCacheKey() {
-    return `${chatListVersion}|${preferencesVersion}|${filtersVersion}|${catalogueSearchQuery}|${unreadVersion}|${pendingVersion}|${threadsVersion}`;
+  function baseCatalogueCacheKey() {
+    return `${chatListVersion}|${preferencesVersion}|${filtersVersion}|${unreadVersion}|${pendingVersion}|${threadsVersion}`;
   }
 
-  function filteredChats() {
-    const key = filteredChatsCacheKey();
-    if (filteredChatsCache.key === key) return filteredChatsCache.chats;
+  function filteredChatsCacheKey() {
+    return `${baseCatalogueCacheKey()}|${catalogueSearchQuery}`;
+  }
+
+  function baseCatalogueChats() {
+    const key = baseCatalogueCacheKey();
+    if (baseCatalogueCache.key === key) return baseCatalogueCache.chats;
     const visibleKnownChats = excludeHiddenChats(knownChats, preferences.hiddenChats)
       .map((chat) => ({
         ...chat,
         unread: chat.threadId ? (unreadByThreadId.get(chat.threadId) ?? 0) : unreadCountForTitle(chat.title),
         pending: chat.threadId ? pendingThreadIds.has(chat.threadId) : isReplyPendingForTitle(chat.title),
       }));
+    const chats = catalogueView(visibleKnownChats, activeFilters, preferences.prefixes, preferences.view);
+    baseCatalogueCache = { key, chats };
+    return chats;
+  }
+
+  function filteredChats() {
+    const key = filteredChatsCacheKey();
+    if (filteredChatsCache.key === key) return filteredChatsCache.chats;
     const chats = filterChatsByQuery(
-      catalogueView(visibleKnownChats, activeFilters, preferences.prefixes, preferences.view),
+      baseCatalogueChats(),
       catalogueSearchQuery,
       normalizedSearchKeyForChat,
     );
@@ -7665,6 +7693,7 @@
       );
     }
 
+    cancelSearchDebounce();
     catalogueSearchQuery = snapshot.searchQuery;
 
     const chats = filteredChats();
@@ -7847,8 +7876,44 @@
     renderManagerPanel();
   }
 
+  const SEARCH_DEBOUNCE_MS = 120;
+  let searchDebounceTimer = null;
+
+  function cancelSearchDebounce() {
+    if (searchDebounceTimer === null) return;
+    window.clearTimeout(searchDebounceTimer);
+    ownedTimeouts.delete(searchDebounceTimer);
+    searchDebounceTimer = null;
+  }
+
+  function scheduleCatalogueSearchQuery(query) {
+    if (panelShell) {
+      const hasInput = Boolean(query);
+      if (panelShell.searchClearBtn.hidden === hasInput) {
+        panelShell.searchClearBtn.hidden = !hasInput;
+      }
+    }
+    cancelSearchDebounce();
+    searchDebounceTimer = later(() => {
+      searchDebounceTimer = null;
+      setCatalogueSearchQuery(query);
+    }, SEARCH_DEBOUNCE_MS);
+  }
+
   function clearCatalogueSearch() {
-    if (!catalogueSearchQuery) return;
+    const hadPendingDebounce = searchDebounceTimer !== null;
+    cancelSearchDebounce();
+    const hasInputValue = Boolean(panelShell?.searchInput?.value);
+    if (!catalogueSearchQuery && !hadPendingDebounce && !hasInputValue) return;
+    if (!catalogueSearchQuery) {
+      isSearchComposing = false;
+      if (panelShell) {
+        panelShell.searchInput.value = '';
+        panelShell.searchClearBtn.hidden = true;
+        panelShell.searchInput.focus();
+      }
+      return;
+    }
     const undoSnapshot = captureViewSelectionSnapshot();
     catalogueSearchQuery = '';
     isSearchComposing = false;
@@ -7892,6 +7957,16 @@
   }
 
   function setCatalogueSearchQuery(query) {
+    cancelSearchDebounce();
+    if (catalogueSearchQuery === query) {
+      if (panelShell) {
+        const hasSearchQuery = Boolean(catalogueSearchQuery);
+        if (panelShell.searchClearBtn.hidden === hasSearchQuery) {
+          panelShell.searchClearBtn.hidden = !hasSearchQuery;
+        }
+      }
+      return;
+    }
     const undoSnapshot = captureViewSelectionSnapshot();
     catalogueSearchQuery = query;
     const chats = pruneHiddenSelection(filteredChats(), {
@@ -8294,11 +8369,36 @@
     }
   }
 
+  function pruneRowPool(shell = panelShell) {
+    if (!shell?.rowPool) return;
+    const pruneKey = `${chatListVersion}|${preferencesVersion}`;
+    if (!shell.rowPool.size) {
+      shell.lastRowPoolPruneKey = pruneKey;
+      return;
+    }
+    const hiddenIds = new Set(
+      (preferences.hiddenChats ?? []).map((item) => (typeof item === 'string' ? item : item.id)),
+    );
+    const liveIds = new Set();
+    for (const chat of knownChats) {
+      if (!hiddenIds.has(chat.id)) liveIds.add(chat.id);
+    }
+    for (const id of shell.rowPool.keys()) {
+      if (!liveIds.has(id)) shell.rowPool.delete(id);
+    }
+    shell.lastRowPoolPruneKey = pruneKey;
+  }
+
   function reconcileChatListRows(shell, chats, busy) {
-    const { list, rowsById, emptyEl, emptyTitleEl, emptyDetailEl, emptyActionsEl } = shell;
+    const { list, rowsById, rowPool, emptyEl, emptyTitleEl, emptyDetailEl, emptyActionsEl } = shell;
+    const pruneKey = `${chatListVersion}|${preferencesVersion}`;
     if (!chats.length) {
-      for (const record of rowsById.values()) record.el.remove();
+      for (const [id, record] of rowsById) {
+        record.el.remove();
+        rowPool.set(id, record);
+      }
       rowsById.clear();
+      if (shell.lastRowPoolPruneKey !== pruneKey) pruneRowPool(shell);
       if (activeRowMenu) closeRowMenu({ restoreFocus: false });
       const visibleKnownCount = excludeHiddenChats(knownChats, preferences.hiddenChats).length;
       const hiddenCount = Math.max(0, knownChats.length - visibleKnownCount);
@@ -8378,28 +8478,51 @@
       if (!nextIds.has(id)) {
         record.el.remove();
         rowsById.delete(id);
+        rowPool.set(id, record);
       }
     }
+    if (shell.lastRowPoolPruneKey !== pruneKey) pruneRowPool(shell);
     if (activeRowMenu && !nextIds.has(activeRowMenu.dataset.chatId)) {
       closeRowMenu({ restoreFocus: false });
     }
 
+    const useFragment = typeof document.createDocumentFragment === 'function';
     let cursor = list.firstChild;
+    let fragment = null;
+    const flushFragment = (beforeNode) => {
+      if (!fragment) return;
+      list.insertBefore(fragment, beforeNode);
+      fragment = null;
+    };
+
     for (let rowIndex = 0; rowIndex < chats.length; rowIndex += 1) {
       const chat = chats[rowIndex];
       let record = rowsById.get(chat.id);
       if (!record) {
-        record = createChatRow(chat, busy, rowIndex);
+        record = rowPool.get(chat.id);
+        if (record) {
+          rowPool.delete(chat.id);
+          patchChatRow(record, chat, busy, rowIndex);
+        } else {
+          record = createChatRow(chat, busy, rowIndex);
+        }
         rowsById.set(chat.id, record);
       } else {
         patchChatRow(record, chat, busy, rowIndex);
       }
       if (record.el !== cursor) {
-        list.insertBefore(record.el, cursor);
+        if (useFragment) {
+          if (!fragment) fragment = document.createDocumentFragment();
+          fragment.append(record.el);
+        } else {
+          list.insertBefore(record.el, cursor);
+        }
       } else {
+        flushFragment(cursor);
         cursor = cursor.nextSibling;
       }
     }
+    flushFragment(cursor);
   }
 
   function syncProgressBanner(shell) {
@@ -8498,10 +8621,10 @@
     });
     searchInput.addEventListener('input', () => {
       if (isSearchComposing) return;
-      setCatalogueSearchQuery(searchInput.value);
+      scheduleCatalogueSearchQuery(searchInput.value);
     });
     searchInput.addEventListener('keydown', (event) => {
-      if (event.key !== 'Escape' || !catalogueSearchQuery) return;
+      if (event.key !== 'Escape' || (!catalogueSearchQuery && !searchInput.value && searchDebounceTimer === null)) return;
       event.preventDefault();
       clearCatalogueSearch();
     });
@@ -8729,6 +8852,8 @@
       removeBtn,
       clearBtn,
       rowsById: new Map(),
+      rowPool: new Map(),
+      lastRowPoolPruneKey: null,
       renderedChats: [],
       savedScrollTop: restoredState?.listScroll ?? 0,
       initialScrollPending: Boolean(restoredState?.listScroll),
@@ -9046,10 +9171,10 @@
       }
 
       // Filters / Search bar section
-      if (!isSearchComposing && shell.searchInput.value !== catalogueSearchQuery) {
+      if (!isSearchComposing && searchDebounceTimer === null && shell.searchInput.value !== catalogueSearchQuery) {
         shell.searchInput.value = catalogueSearchQuery;
       }
-      const hasSearchQuery = Boolean(catalogueSearchQuery);
+      const hasSearchQuery = Boolean((isSearchComposing || searchDebounceTimer !== null) ? shell.searchInput.value : catalogueSearchQuery);
       if (shell.searchClearBtn.hidden === hasSearchQuery) {
         shell.searchClearBtn.hidden = !hasSearchQuery;
       }
@@ -9265,7 +9390,9 @@
   }
 
   function removeManagerPanel() {
+    cancelSearchDebounce();
     closeRowMenu();
+    panelShell?.rowPool?.clear();
     panelShell?.panel.remove();
     panelShell = null;
     document.querySelector(
