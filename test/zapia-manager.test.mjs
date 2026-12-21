@@ -3295,7 +3295,13 @@ function createFakeDom() {
       this.dispatchEvent({ type: 'close' });
     }
     matches(selector) {
+      if (selector.includes(',')) {
+        return selector.split(',').some((part) => this.matches(part.trim()));
+      }
       if (selector === '[data-focus-key]') return this.attributes.has('data-focus-key');
+      if (selector === '[data-zapia-manager-panel]') {
+        return this.attributes.has('data-zapia-manager-panel');
+      }
       if (selector === '[data-zapia-manager-live-status]') {
         return this.attributes.has('data-zapia-manager-live-status');
       }
@@ -3305,11 +3311,20 @@ function createFakeDom() {
       if (selector === '[data-zapia-manager-toast-region]') {
         return this.attributes.has('data-zapia-manager-toast-region');
       }
+      if (selector === '[tabindex]') {
+        return this.attributes.has('tabindex');
+      }
+      if (selector === 'a[href]') {
+        return this.tagName === 'A' && this.attributes.has('href');
+      }
       if (selector === 'dialog[open]') {
         return this.tagName === 'DIALOG' && this.open;
       }
       if (selector === 'dialog[open].zapia-manager-settings') {
         return this.tagName === 'DIALOG' && this.open && this.classList.contains('zapia-manager-settings');
+      }
+      if (/^[a-z]+$/i.test(selector)) {
+        return this.tagName === selector.toUpperCase();
       }
       if (selector.startsWith('.')) return this.classList.contains(selector.slice(1));
       return false;
@@ -3830,9 +3845,12 @@ test('toast stack caps at 3 cards prioritizing error/warning over info, renders 
 test('notification drawer supports Close button, outside-click and Escape dismissal with listener cleanup, and Clear dismisses active notices', () => {
   const doc = createFakeDom();
   const clock = createFakeClock();
-  const trigger = doc.createElement('button');
-  trigger.className = 'zapia-manager-notifications-trigger';
-  doc.body.append(trigger);
+  const panel = doc.createElement('section');
+  panel.dataset.zapiaManagerPanel = 'true';
+  const panelSettingsBtn = doc.createElement('button');
+  panelSettingsBtn.className = 'zapia-manager-settings-trigger';
+  panel.append(panelSettingsBtn);
+  doc.body.append(panel);
   const outside = doc.createElement('div');
   outside.className = 'zapia-host-chat-pane';
   doc.body.append(outside);
@@ -3846,64 +3864,86 @@ test('notification drawer supports Close button, outside-click and Escape dismis
 
   center.mount();
   center.notify('Batch failed on 2 chats.', 'error');
+  center.notify('Retry suggested.', 'warning');
   center.notify('Copied chat title.', 'info', {
     variant: 'copy-feedback',
     displayText: '✓ Copied',
     durationMs: 1800,
   });
 
-  // 1. Open drawer -> listeners registered
-  center.toggleDrawer();
+  // 1. Open drawer from live overflow trigger -> listeners registered
+  const overflowBtn = center.getRegions().toastControls.querySelector('.zapia-manager-toast-overflow');
+  assert.ok(overflowBtn);
+  overflowBtn.focus();
+  overflowBtn.click();
   assert.equal(center.getState().drawerOpen, true);
   assert.equal(doc.listenerCount('pointerdown'), 1);
   assert.equal(doc.listenerCount('keydown'), 1);
 
-  // Clicking inside drawer or on bell trigger does NOT close via outside-click listener
+  // Clicking inside drawer or on overflow trigger does NOT close via outside-click listener
   const { drawerElement } = center.getRegions();
   doc.dispatch('pointerdown', { target: drawerElement });
   assert.equal(center.getState().drawerOpen, true);
-  doc.dispatch('pointerdown', { target: trigger });
+  doc.dispatch('pointerdown', { target: overflowBtn });
   assert.equal(center.getState().drawerOpen, true);
 
-  // Clicking header Close button closes drawer, restores focus, and cleans up listeners
+  // Clicking header Close button closes drawer, restores focus to overflow trigger, and cleans up listeners
   const closeBtn = drawerElement.findAll((el) => el.classList.contains('zapia-manager-drawer-close'))[0];
   assert.ok(closeBtn);
   assert.equal(closeBtn.textContent, 'Close');
   closeBtn.click();
   assert.equal(center.getState().drawerOpen, false);
-  assert.equal(doc.activeElement, trigger);
+  assert.equal(doc.activeElement, overflowBtn);
   assert.equal(doc.listenerCount('pointerdown'), 0);
   assert.equal(doc.listenerCount('keydown'), 0);
 
-  // 2. Re-open and close via outside pointerdown
-  center.toggleDrawer();
+  // 2. Re-open and close via outside pointerdown (does not steal focus back to trigger)
+  overflowBtn.focus();
+  overflowBtn.click();
   assert.equal(center.getState().drawerOpen, true);
   doc.dispatch('pointerdown', { target: outside });
   assert.equal(center.getState().drawerOpen, false);
   assert.equal(doc.listenerCount('pointerdown'), 0);
   assert.equal(doc.listenerCount('keydown'), 0);
 
-  // 3. Re-open and close via document-level Escape key
-  center.toggleDrawer();
+  // 3. Re-open from overflow trigger; a background toast recreates toastControls/overflowBtn,
+  //    and Escape still restores focus to the live recreated .zapia-manager-toast-overflow button
+  const currentOverflow = center.getRegions().toastControls.querySelector('.zapia-manager-toast-overflow');
+  currentOverflow.focus();
+  currentOverflow.click();
   assert.equal(center.getState().drawerOpen, true);
+  center.notify('Another update arrived.', 'info');
+  const recreatedOverflow = center.getRegions().toastControls.querySelector('.zapia-manager-toast-overflow');
+  assert.notEqual(recreatedOverflow, currentOverflow);
+  assert.equal(currentOverflow.isConnected, false);
   doc.dispatch('keydown', { key: 'Escape' });
   assert.equal(center.getState().drawerOpen, false);
-  assert.equal(doc.activeElement, trigger);
+  assert.equal(doc.activeElement, recreatedOverflow);
   assert.equal(doc.listenerCount('pointerdown'), 0);
   assert.equal(doc.listenerCount('keydown'), 0);
 
-  // 4. Re-open and click Clear -> empties history AND dismisses active toast cards and copy pills
-  center.toggleDrawer();
+  // 4. Re-open and click Clear -> empties history AND dismisses active toast cards and copy pills,
+  //    retaining focus inside the drawer; closing then falls back to the panel control
+  recreatedOverflow.focus();
+  recreatedOverflow.click();
   const clearBtn = center.getRegions().drawerElement.findAll(
     (el) => el.classList.contains('zapia-manager-drawer-clear'),
   )[0];
+  clearBtn.focus();
   clearBtn.click();
   assert.equal(center.getHistory().length, 0);
   assert.equal(center.getRegions().toastStack.children.length, 0);
   assert.equal(doc.body.findAll((el) => el.classList.contains('zapia-manager-chat-info-copy-feedback')).length, 0);
   assert.equal(center.getState().activeCount, 0);
+  assert.equal(
+    doc.activeElement,
+    center.getRegions().drawerElement.querySelector('.zapia-manager-auto-hide-switch'),
+  );
+  center.closeDrawer({ restoreFocus: true });
+  assert.equal(doc.activeElement, panelSettingsBtn);
 
   // 5. dispose() cleans up document listeners when drawer is open
+  center.openDrawer();
   center.dispose();
   assert.equal(doc.listenerCount('pointerdown'), 0);
   assert.equal(doc.listenerCount('keydown'), 0);
@@ -3912,9 +3952,14 @@ test('notification drawer supports Close button, outside-click and Escape dismis
 test('notification drawer focuses first enabled control on open before onStateChange and closes on Escape from trigger or drawer', () => {
   const doc = createFakeDom();
   const clock = createFakeClock();
+  const panel = doc.createElement('section');
+  panel.dataset.zapiaManagerPanel = 'true';
+  const disabledBtn = doc.createElement('button');
+  disabledBtn.disabled = true;
   const trigger = doc.createElement('button');
-  trigger.className = 'zapia-manager-notifications-trigger';
-  doc.body.append(trigger);
+  trigger.className = 'zapia-manager-settings-trigger';
+  panel.append(disabledBtn, trigger);
+  doc.body.append(panel);
   trigger.focus();
 
   const activeDuringStateChange = [];
@@ -3956,19 +4001,28 @@ test('notification drawer focuses first enabled control on open before onStateCh
   assert.equal(clearBtn.disabled, false);
   assert.equal(doc.activeElement, clearBtn);
 
-  // Escape inside drawer closes drawer and restores focus to trigger
+  // Escape inside drawer closes drawer and restores focus to captured trigger
   clearBtn.dispatch('keydown', { key: 'Escape' });
   assert.equal(center.getState().drawerOpen, false);
   assert.equal(doc.activeElement, trigger);
   assert.equal(doc.listeners.get('keydown')?.length ?? 0, 0);
 
-  // Closing via toggleDrawer() also restores focus to trigger
+  // Closing via toggleDrawer() also restores focus to captured trigger
   center.toggleDrawer();
   assert.equal(center.getState().drawerOpen, true);
   assert.notEqual(doc.activeElement, trigger);
   center.toggleDrawer();
   assert.equal(center.getState().drawerOpen, false);
   assert.equal(doc.activeElement, trigger);
+
+  // When trigger is detached before closing and a visible toast exists, falls back to first visible toast
+  const transientTrigger = doc.createElement('button');
+  doc.body.append(transientTrigger);
+  transientTrigger.focus();
+  center.openDrawer();
+  transientTrigger.remove();
+  center.closeDrawer({ restoreFocus: true });
+  assert.equal(doc.activeElement, center.getRegions().toastStack.children[0]);
 
   // closeDrawer() with default restoreFocus: false does not steal focus
   const externalInput = doc.createElement('input');
@@ -3985,10 +4039,12 @@ test('notification drawer focuses first enabled control on open before onStateCh
 test('notification drawer preserves focus across re-renders, respects modal dialogs and defaultPrevented, and cleans up on dispose', () => {
   const doc = createFakeDom();
   const clock = createFakeClock();
-  const trigger = doc.createElement('button');
-  trigger.className = 'zapia-manager-notifications-trigger';
+  const panel = doc.createElement('section');
+  panel.dataset.zapiaManagerPanel = 'true';
+  const panelBtn = doc.createElement('button');
+  panel.append(panelBtn);
   const externalBtn = doc.createElement('button');
-  doc.body.append(trigger, externalBtn);
+  doc.body.append(panel, externalBtn);
 
   const center = manager.createNotificationCenter({
     doc,
@@ -3999,6 +4055,7 @@ test('notification drawer preserves focus across re-renders, respects modal dial
 
   center.mount();
   center.notify('First notice', 'info');
+  panelBtn.focus();
   center.toggleDrawer();
 
   let { drawerElement } = center.getRegions();
@@ -4039,6 +4096,111 @@ test('notification drawer preserves focus across re-renders, respects modal dial
   center.dispose();
   assert.equal(doc.listeners.get('keydown')?.length ?? 0, 0);
   assert.equal(center.getState().drawerOpen, false);
+});
+
+test('dismissing focused toasts via Escape or Dismiss button transfers focus to adjacent toast then panel fallback', () => {
+  const doc = createFakeDom();
+  const clock = createFakeClock();
+  const panel = doc.createElement('section');
+  panel.dataset.zapiaManagerPanel = 'true';
+  const disabledControl = doc.createElement('button');
+  disabledControl.disabled = true;
+  const fallbackControl = doc.createElement('button');
+  fallbackControl.className = 'zapia-manager-settings-trigger';
+  panel.append(disabledControl, fallbackControl);
+  doc.body.append(panel);
+
+  const center = manager.createNotificationCenter({
+    doc,
+    setTimeoutFn: clock.setTimeout,
+    clearTimeoutFn: clock.clearTimeout,
+    now: clock.now,
+    initialAutoHideInfo: false,
+  });
+
+  center.mount();
+  center.notify('First info', 'info');
+  center.notify('Second info', 'info');
+  center.notify('Third info', 'info');
+
+  const { toastStack } = center.getRegions();
+  const [topToast, middleToast, bottomToast] = [...toastStack.children];
+
+  // Escape on middle toast moves focus to the next visible toast (bottomToast)
+  middleToast.focus();
+  middleToast.dispatch('keydown', { key: 'Escape' });
+  assert.equal(toastStack.children.length, 2);
+  assert.equal(doc.activeElement, bottomToast);
+
+  // Clicking Dismiss on the last visible toast moves focus to the previous visible toast (topToast)
+  const bottomDismiss = bottomToast.querySelector('.zapia-manager-toast-dismiss');
+  bottomDismiss.focus();
+  bottomDismiss.click();
+  assert.equal(toastStack.children.length, 1);
+  assert.equal(doc.activeElement, topToast);
+
+  // Dismissing the final focused toast moves focus to the enabled panel fallback control
+  const topDismiss = topToast.querySelector('.zapia-manager-toast-dismiss');
+  topDismiss.focus();
+  topDismiss.click();
+  assert.equal(toastStack.children.length, 0);
+  assert.equal(doc.activeElement, fallbackControl);
+
+  center.dispose();
+});
+
+test('Dismiss all moves focus to panel fallback when closed, while unfocused auto-hide preserves external focus', () => {
+  const doc = createFakeDom();
+  const clock = createFakeClock();
+  const panel = doc.createElement('section');
+  panel.dataset.zapiaManagerPanel = 'true';
+  const fallbackControl = doc.createElement('button');
+  fallbackControl.className = 'zapia-manager-settings-trigger';
+  panel.append(fallbackControl);
+  const externalInput = doc.createElement('input');
+  doc.body.append(panel, externalInput);
+
+  const center = manager.createNotificationCenter({
+    doc,
+    setTimeoutFn: clock.setTimeout,
+    clearTimeoutFn: clock.clearTimeout,
+    now: clock.now,
+    initialAutoHideInfo: true,
+  });
+
+  center.mount();
+
+  // Unfocused auto-hide timer dismissal preserves external focus
+  externalInput.focus();
+  center.notify('Auto-hiding info', 'info', { durationMs: 2500 });
+  clock.advance(2500);
+  assert.equal(center.getState().activeCount, 0);
+  assert.equal(doc.activeElement, externalInput);
+
+  // Dismiss all button click while focused moves focus to panel fallback
+  center.notify('Toast A', 'warning', { durationMs: 10000 });
+  center.notify('Toast B', 'warning', { durationMs: 10000 });
+  const dismissAllBtn = center.getRegions().toastControls.querySelector('.zapia-manager-toast-dismiss-all');
+  assert.ok(dismissAllBtn);
+  dismissAllBtn.focus();
+  dismissAllBtn.click();
+  assert.equal(center.getState().activeCount, 0);
+  assert.equal(doc.activeElement, fallbackControl);
+
+  // Focused copy-feedback pill cleared via dismissAll also falls back to panel control
+  center.notify('Copied chat title.', 'info', {
+    variant: 'copy-feedback',
+    displayText: '✓ Copied',
+    durationMs: 5000,
+  });
+  const copyPill = doc.body.querySelector('.zapia-manager-chat-info-copy-feedback');
+  assert.ok(copyPill);
+  copyPill.focus();
+  center.dismissAll();
+  assert.equal(center.getState().activeCount, 0);
+  assert.equal(doc.activeElement, fallbackControl);
+
+  center.dispose();
 });
 
 test('notification drawer tolerates lightweight document mocks without addEventListener/removeEventListener', () => {
