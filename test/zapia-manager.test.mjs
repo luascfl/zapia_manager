@@ -1127,6 +1127,143 @@ test('deletion is offered only when the server answers 404 for the chat', () => 
   assert.equal(manager.shouldOfferChatDeletion(undefined), false);
 });
 
+test('formatProgressBanner reports scan counts, per-page copy progress, batch progress, and row actions', () => {
+  assert.deepEqual(manager.formatProgressBanner(), {
+    visible: false,
+    text: '',
+    cancelable: false,
+    indeterminate: false,
+    percent: null,
+  });
+
+  const scanning = manager.formatProgressBanner({ scanning: true, scanFound: 42 });
+  assert.equal(scanning.visible, true);
+  assert.equal(scanning.text, 'Scanning chats: 42 found');
+  assert.equal(scanning.cancelable, true);
+  assert.equal(scanning.indeterminate, true);
+
+  const copying = manager.formatProgressBanner({
+    copyState: { chatIndex: 2, totalChats: 5, page: 3 },
+  });
+  assert.equal(copying.visible, true);
+  assert.equal(copying.text, 'Copying 2/5, page 3');
+  assert.equal(copying.cancelable, true);
+  assert.equal(copying.indeterminate, false);
+  assert.equal(copying.percent, 40);
+  assert.equal(manager.formatCopyProgress({ chatIndex: 2, totalChats: 5, page: 3 }), '2/5, page 3');
+
+  const batch = manager.formatProgressBanner({ batchProgress: 'Prefixing 1/4' });
+  assert.equal(batch.visible, true);
+  assert.equal(batch.text, 'Prefixing 1/4…');
+  assert.equal(batch.cancelable, false);
+  assert.equal(batch.percent, 25);
+
+  const singleRow = manager.formatProgressBanner({
+    activeRowAction: { chatId: 'text:Lacan', label: 'Renaming "Lacan"…', rowLabel: 'Working…' },
+  });
+  assert.equal(singleRow.visible, true);
+  assert.equal(singleRow.text, 'Renaming "Lacan"…');
+  assert.equal(singleRow.cancelable, false);
+  assert.equal(singleRow.indeterminate, true);
+});
+
+test('computeControlLocks keeps search, filters, and view options enabled during scans and copies', () => {
+  const duringScan = manager.computeControlLocks({
+    chatScanRunning: true,
+    chatActionDepth: 0,
+    copyRunning: false,
+    onlyUnprefixed: false,
+  });
+  assert.equal(duringScan.searchLocked, false);
+  assert.equal(duringScan.filtersLocked, false);
+  assert.equal(duringScan.viewOptionLocked('prioritizeAgents'), false);
+  assert.equal(duringScan.refreshLocked, true);
+  assert.equal(duringScan.mutatingLocked, true);
+  assert.equal(duringScan.rowActionLocked, true);
+  assert.equal(duringScan.copyLocked, false);
+
+  const duringCopy = manager.computeControlLocks({
+    chatScanRunning: false,
+    chatActionDepth: 0,
+    copyRunning: true,
+    onlyUnprefixed: true,
+  });
+  assert.equal(duringCopy.searchLocked, false);
+  assert.equal(duringCopy.filtersLocked, false);
+  assert.equal(duringCopy.viewOptionLocked('prioritizeAgents'), true);
+  assert.equal(duringCopy.viewOptionLocked('hideCompleted'), false);
+  assert.equal(duringCopy.refreshLocked, true);
+  assert.equal(duringCopy.mutatingLocked, true);
+  assert.equal(duringCopy.rowActionLocked, true);
+  assert.equal(duringCopy.copyLocked, true);
+
+  const duringAction = manager.computeControlLocks({
+    chatScanRunning: false,
+    chatActionDepth: 1,
+    copyRunning: false,
+    onlyUnprefixed: false,
+  });
+  assert.equal(duringAction.searchLocked, false);
+  assert.equal(duringAction.filtersLocked, false);
+  assert.equal(duringAction.mutatingLocked, true);
+  assert.equal(duringAction.rowActionLocked, true);
+  assert.equal(duringAction.copyLocked, true);
+});
+
+test('planRowReconciliation preserves existing row keys and identifies additions and removals', () => {
+  const plan = manager.planRowReconciliation(
+    ['text:A', 'text:B', 'text:C'],
+    ['text:B', 'text:D', 'text:A'],
+  );
+  assert.deepEqual(plan.removed, ['text:C']);
+  assert.deepEqual(plan.added, ['text:D']);
+  assert.deepEqual(plan.kept, ['text:B', 'text:A']);
+  assert.deepEqual(plan.order, ['text:B', 'text:D', 'text:A']);
+});
+
+test('createAbortError produces a standard AbortError for cancellation guards', () => {
+  const error = manager.createAbortError('Chat scan canceled.');
+  assert.equal(error instanceof Error, true);
+  assert.equal(error.name, 'AbortError');
+  assert.equal(error.message, 'Chat scan canceled.');
+});
+
+test('runWithSidebarHomeLock allows only one active scrollSidebarToTop call and clears on settle', async () => {
+  const state = { sidebarHomePending: false };
+  let calls = 0;
+  let releaseFirst;
+  let finallyCount = 0;
+
+  const first = manager.runWithSidebarHomeLock(
+    state,
+    () => new Promise((resolve) => {
+      calls += 1;
+      releaseFirst = resolve;
+    }),
+    () => { finallyCount += 1; },
+  );
+
+  assert.equal(state.sidebarHomePending, true);
+  assert.equal(calls, 1);
+
+  // Repeated ticks while in flight are ignored.
+  const second = manager.runWithSidebarHomeLock(state, () => { calls += 1; });
+  assert.equal(second, null);
+  assert.equal(calls, 1);
+
+  releaseFirst();
+  await first;
+  assert.equal(state.sidebarHomePending, false);
+  assert.equal(finallyCount, 1);
+
+  // Also clears sidebarHomePending when the task rejects.
+  await assert.rejects(
+    manager.runWithSidebarHomeLock(state, () => Promise.reject(new Error('scroll failed'))),
+    /scroll failed/,
+  );
+  assert.equal(state.sidebarHomePending, false);
+});
+
 test('filterChipDefinitions uses explicit Plain and Unread labels and separates Unread from OR type chips', () => {
   const chips = manager.filterChipDefinitions(['✅', '⭐']);
   assert.deepEqual(

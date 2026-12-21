@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Zapia Manager
 // @namespace    https://github.com/luascfl/userscripts
-// @version      0.5.69
+// @version      0.5.70
 // @description  Enhance Zapia's sidebar with a searchable chat catalogue, filters, selection, native actions and configurable shortcuts.
 // @updateURL    https://raw.githubusercontent.com/luascfl/zapia_manager/main/zapia-manager.user.js
 // @downloadURL  https://raw.githubusercontent.com/luascfl/zapia_manager/main/zapia-manager.user.js
@@ -17,7 +17,7 @@
 (() => {
   'use strict';
 
-  const SCRIPT_VERSION = '0.5.69';
+  const SCRIPT_VERSION = '0.5.70';
 
   const DEFAULT_PREFERENCES = Object.freeze({
     prefixes: ['✔', '🟡'],
@@ -1987,7 +1987,11 @@
       const row = parsedRow ? element.closest?.('.zapia-manager-chat-option') : null;
       const rowIndex = row && row.dataset?.rowIndex !== undefined ? Number(row.dataset.rowIndex) : -1;
       const inToolbar = Boolean(element.closest?.('.zapia-manager-filters'));
-      const hidden = Boolean(minimized && key !== 'panel:minimize');
+      const hidden = Boolean(
+        (minimized && key !== 'panel:minimize')
+        || element.hidden
+        || element.closest?.('[hidden]'),
+      );
       return {
         key,
         disabled: Boolean(element.disabled),
@@ -2230,6 +2234,124 @@
     const left = Math.max(8, Math.min(titleRect.right + 8, maxLeft));
     const top = Math.max(4, Math.round(titleRect.top + (titleRect.height - height) / 2));
     return { left: Math.round(left), top };
+  }
+
+  function createAbortError(message = 'Operation canceled.') {
+    const error = new Error(message);
+    error.name = 'AbortError';
+    return error;
+  }
+
+  function formatCopyProgress(copyState) {
+    if (!copyState || !copyState.totalChats) return '';
+    const page = copyState.page > 0 ? copyState.page : 1;
+    return `${copyState.chatIndex}/${copyState.totalChats}, page ${page}`;
+  }
+
+  function formatProgressBanner({
+    scanning = false,
+    scanFound = 0,
+    copyState = null,
+    batchProgress = '',
+    activeRowAction = null,
+  } = {}) {
+    if (scanning) {
+      const count = Math.max(0, Number(scanFound) || 0);
+      return {
+        visible: true,
+        text: `Scanning chats: ${count} found`,
+        cancelable: true,
+        indeterminate: true,
+        percent: null,
+      };
+    }
+    if (copyState && copyState.totalChats > 0) {
+      const chatIndex = Math.max(1, Number(copyState.chatIndex) || 1);
+      const totalChats = Math.max(1, Number(copyState.totalChats) || 1);
+      const page = Math.max(1, Number(copyState.page) || 1);
+      return {
+        visible: true,
+        text: `Copying ${chatIndex}/${totalChats}, page ${page}`,
+        cancelable: true,
+        indeterminate: false,
+        percent: Math.min(100, Math.max(8, Math.round((chatIndex / totalChats) * 100))),
+      };
+    }
+    if (batchProgress) {
+      const match = /(\d+)\s*\/\s*(\d+)/.exec(batchProgress);
+      const percent = match && Number(match[2]) > 0
+        ? Math.min(100, Math.max(8, Math.round((Number(match[1]) / Number(match[2])) * 100)))
+        : null;
+      return {
+        visible: true,
+        text: `${batchProgress}…`,
+        cancelable: false,
+        indeterminate: percent === null,
+        percent,
+      };
+    }
+    if (activeRowAction?.label) {
+      return {
+        visible: true,
+        text: activeRowAction.label,
+        cancelable: false,
+        indeterminate: true,
+        percent: null,
+      };
+    }
+    return {
+      visible: false,
+      text: '',
+      cancelable: false,
+      indeterminate: false,
+      percent: null,
+    };
+  }
+
+  function computeControlLocks({
+    chatScanRunning = false,
+    chatActionDepth = 0,
+    copyRunning = false,
+    onlyUnprefixed = false,
+  } = {}) {
+    const actionRunning = chatActionDepth > 0;
+    const mutatingLocked = Boolean(chatScanRunning || actionRunning || copyRunning);
+    return {
+      readLocked: false,
+      searchLocked: false,
+      filtersLocked: false,
+      viewOptionLocked(key) {
+        return Boolean(onlyUnprefixed && String(key).startsWith('prioritize'));
+      },
+      refreshLocked: Boolean(chatScanRunning || actionRunning || copyRunning),
+      mutatingLocked,
+      rowActionLocked: mutatingLocked,
+      copyLocked: Boolean(copyRunning || actionRunning),
+    };
+  }
+
+  function planRowReconciliation(previousIds, nextIds) {
+    const prevSet = new Set(previousIds);
+    const nextSet = new Set(nextIds);
+    const removed = previousIds.filter((id) => !nextSet.has(id));
+    const added = nextIds.filter((id) => !prevSet.has(id));
+    const kept = nextIds.filter((id) => prevSet.has(id));
+    return { removed, added, kept, order: [...nextIds] };
+  }
+
+  function runWithSidebarHomeLock(lockState, task, onFinally = null) {
+    if (lockState.sidebarHomePending) return null;
+    lockState.sidebarHomePending = true;
+    let pending;
+    try {
+      pending = Promise.resolve(task());
+    } catch (error) {
+      pending = Promise.reject(error);
+    }
+    return pending.finally(() => {
+      lockState.sidebarHomePending = false;
+      if (typeof onFinally === 'function') onFinally();
+    });
   }
 
   const NOTIFICATION_HISTORY_LIMIT = 50;
@@ -3106,6 +3228,7 @@
         font: 13px/1.35 Inter, system-ui, sans-serif; pointer-events: auto !important;
       }
       .zapia-manager-sidebar.is-sidebar-hidden { visibility: hidden; pointer-events: none !important; }
+      .zapia-manager-sidebar [hidden] { display: none !important; }
       .zapia-manager-sidebar.is-minimized { height: auto !important; overflow: visible; border: 0; border-right: 1px solid transparent; background: transparent; pointer-events: none !important; }
       .zapia-manager-sidebar.is-minimized .zapia-manager-panel-heading { justify-content: flex-end; }
       .zapia-manager-sidebar.is-minimized .zapia-manager-panel-heading-copy,
@@ -3120,6 +3243,17 @@
       .zapia-manager-filters { flex: 0 0 auto; display: flex; flex-direction: column; gap: 6px; padding: 0 10px 8px; border-bottom: 1px solid #292b2b; }
       .zapia-manager-search-row { display: flex; align-items: center; gap: 6px; min-inline-size: 0; }
       .zapia-manager-search-field { position: relative; flex: 1 1 auto; display: flex; align-items: center; min-inline-size: 0; }
+      .zapia-manager-progress-banner { flex: 0 0 auto; display: flex; flex-direction: column; gap: 6px; padding: 8px 12px; background: #19312d; border-bottom: 1px solid #294641; color: #e3f5f1; font-size: 12px; }
+      .zapia-manager-progress-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; min-inline-size: 0; }
+      .zapia-manager-progress-text { flex: 1 1 auto; min-inline-size: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 500; }
+      .zapia-manager-progress-cancel { flex: 0 0 auto; min-block-size: 22px; padding: 2px 8px; border-radius: 5px; border: 1px solid #3c5d57; background: #181919; color: #cbd4dc; font-size: 11px; line-height: 1.2; }
+      .zapia-manager-progress-cancel:hover:not(:disabled) { background: #262b2b; color: #f2f3f3; border-color: #5b7f78; }
+      .zapia-manager-progress-track { inline-size: 100%; block-size: 3px; border-radius: 999px; background: #293635; overflow: hidden; }
+      .zapia-manager-progress-bar { block-size: 100%; inline-size: 40%; border-radius: 999px; background: #14b8a6; transition: width 160ms ease; }
+      .zapia-manager-progress-bar.is-indeterminate { inline-size: 42%; animation: zapia-manager-progress-slide 1.2s ease-in-out infinite; }
+      .zapia-manager-sidebar.is-animations-paused .zapia-manager-progress-bar.is-indeterminate { animation: none; }
+      @media (prefers-reduced-motion: reduce) { .zapia-manager-progress-bar.is-indeterminate { animation: none; } }
+      @keyframes zapia-manager-progress-slide { 0% { transform: translateX(-100%); } 100% { transform: translateX(260%); } }
       .zapia-manager-button { border: 1px solid var(--zm-border-control); border-radius: 6px; background: transparent; color: inherit; cursor: pointer; font: inherit; min-block-size: 28px; padding: 4px 7px; pointer-events: auto !important; }
       .zapia-manager-button:hover:not(:disabled) { background: var(--zm-surface-hover); }
       .zapia-manager-button:disabled { opacity: .45; cursor: default; }
@@ -3159,6 +3293,9 @@
       .zapia-manager-chat-option:hover, .zapia-manager-chat-option.is-current { background: var(--zm-surface-hover); }
       .zapia-manager-chat-option.is-current { box-shadow: inset 3px 0 0 0 #32bfa6; }
       .zapia-manager-chat-option.is-current .zapia-manager-chat-title { font-weight: 700; }
+      .zapia-manager-chat-option.is-working { background: #252b2b; }
+      .zapia-manager-chat-option.is-working .zapia-manager-chat-title { color: #4fdbc8; }
+      .zapia-manager-row-status { flex: 0 0 auto; font-size: 11px; color: #a4abaa; white-space: nowrap; }
       .zapia-manager-chat-select { flex: 0 0 auto; display: inline-flex; align-items: center; justify-content: center; inline-size: 24px; block-size: 24px; cursor: pointer; }
       .zapia-manager-chat-select:has(input:disabled) { cursor: default; }
       .zapia-manager-chat-option input { flex: 0 0 auto; inline-size: 14px; block-size: 14px; margin: 0; accent-color: #32bfa6; }
@@ -3565,6 +3702,12 @@
     shortcutFromEvent,
     shortcutValidationError,
     loadPreferences,
+    createAbortError,
+    formatCopyProgress,
+    formatProgressBanner,
+    computeControlLocks,
+    planRowReconciliation,
+    runWithSidebarHomeLock,
     MANAGED_UI_LANG,
     resolveUserContentLang,
     applyUserContentLang,
@@ -3835,6 +3978,9 @@
       throw new Error('Wait for the native chat action to finish before replacing the userscript.');
     }
     lifetime.abort();
+    scanAbortController?.abort();
+    copyAbortController?.abort();
+    closeRowMenu();
     threadCachePool.closeAll();
     sidebarWheelGuardAttached = false;
     pointerInSidebar = false;
@@ -5984,6 +6130,12 @@
   let normalizedTitleCacheVersion = -1;
   let filteredChatsCache = { key: null, chats: [] };
   let chatScanRunning = false;
+  let scanFoundCount = 0;
+  let scanAbortController = null;
+  let copyAbortController = null;
+  let copyState = null;
+  let activeRowAction = null;
+  let isSearchComposing = false;
   let catalogueComplete = Boolean(restoredState?.complete
     && knownChats.every((chat) => typeof chat.pinned === 'boolean'));
   let chatScanStarted = catalogueComplete;
@@ -6164,7 +6316,8 @@
     }`;
   }
 
-  async function scrollSidebar(deltaY, timeoutMs = 600) {
+  async function scrollSidebar(deltaY, timeoutMs = 600, signal = null) {
+    if (signal?.aborted) throw createAbortError('Chat scan canceled.');
     const viewport = getChatViewport();
     const view = document.querySelector('flutter-view');
 
@@ -6184,10 +6337,13 @@
 
     while (performance.now() < deadline) {
       await nextFrame();
+      if (signal?.aborted) throw createAbortError('Chat scan canceled.');
 
       if (sidebarSignature() !== before) {
         await nextFrame();
+        if (signal?.aborted) throw createAbortError('Chat scan canceled.');
         await nextFrame();
+        if (signal?.aborted) throw createAbortError('Chat scan canceled.');
         return true;
       }
     }
@@ -6195,10 +6351,11 @@
     return false;
   }
 
-  async function scrollSidebarStep(deltaY) {
-    if (await scrollSidebar(deltaY, 800)) return true;
+  async function scrollSidebarStep(deltaY, signal = null) {
+    if (signal?.aborted) throw createAbortError('Chat scan canceled.');
+    if (await scrollSidebar(deltaY, 800, signal)) return true;
 
-    return scrollSidebar(deltaY, 1800);
+    return scrollSidebar(deltaY, 1800, signal);
   }
 
   function nativeNavigationAtHome(viewport = getChatViewport()) {
@@ -6208,10 +6365,11 @@
     return Boolean(first && first.getBoundingClientRect().top >= viewport.navRect.top + HEADER_CLIP_TOP);
   }
 
-  async function scrollSidebarToTop() {
+  async function scrollSidebarToTop(signal = null) {
     if (!getChatViewport()?.nav) return;
     while (!nativeNavigationAtHome()) {
-      if (!(await scrollSidebarStep(-SIDEBAR_SCROLL_STEP * 8))) return;
+      if (signal?.aborted) throw createAbortError('Chat scan canceled.');
+      if (!(await scrollSidebarStep(-SIDEBAR_SCROLL_STEP * 8, signal))) return;
     }
   }
 
@@ -6252,13 +6410,46 @@
     throw new Error(`Zapia did not render chat ${id}.`);
   }
 
+  function createLinkedAbortController() {
+    const controller = new AbortController();
+    const onLifetimeAbort = () => controller.abort();
+    if (lifetime.signal.aborted) {
+      controller.abort();
+    } else {
+      lifetime.signal.addEventListener('abort', onLifetimeAbort, { once: true });
+    }
+    return {
+      controller,
+      cleanup() {
+        lifetime.signal.removeEventListener('abort', onLifetimeAbort);
+      },
+    };
+  }
+
+  function cancelActiveOperation() {
+    if (scanAbortController) {
+      scanAbortController.abort();
+      return;
+    }
+    if (copyAbortController) {
+      copyAbortController.abort();
+    }
+  }
+
   async function scanAllChats() {
     if (chatScanRunning || chatActionDepth > 0) return;
 
+    const { controller, cleanup } = createLinkedAbortController();
+    const { signal } = controller;
+    scanAbortController = controller;
     chatScanRunning = true;
+    scanFoundCount = 0;
     nativeSections = new WeakMap();
     chatListVersion += 1;
-    if (panelShell) renderManagerPanel();
+    renderManagerPanel();
+
+    let found = [];
+    let aborted = false;
 
     try {
       if (apiSession) {
@@ -6266,30 +6457,47 @@
           chainAttempts = 0;
           lastThreadListRefresh = 0;
         }
-        await fetchThreadChain({ incremental: false, resetAttempts: true });
-        reconcileCatalogue({ allowDuringScan: true });
+        await fetchThreadChain({
+          incremental: false,
+          resetAttempts: true,
+          signal,
+          onProgress: (count) => {
+            scanFoundCount = count;
+            renderManagerPanel();
+          },
+        });
+        if (!signal.aborted) reconcileCatalogue({ allowDuringScan: true });
         return;
       }
 
       if (!getChatViewport()?.nav) return;
 
-      await scrollSidebarToTop();
-
-      let found = [];
+      await scrollSidebarToTop(signal);
 
       for (;;) {
+        if (signal.aborted) throw createAbortError('Chat scan canceled.');
         found = mergeChatList(found, collectSidebarChats());
+        if (found.length !== scanFoundCount) {
+          scanFoundCount = found.length;
+          renderManagerPanel();
+        }
 
-        if (!(await scrollSidebarStep(SIDEBAR_SCROLL_STEP))) break;
+        if (!(await scrollSidebarStep(SIDEBAR_SCROLL_STEP, signal))) break;
       }
 
       for (;;) {
+        if (signal.aborted) throw createAbortError('Chat scan canceled.');
         found = mergeChatList(found, collectSidebarChats());
+        if (found.length !== scanFoundCount) {
+          scanFoundCount = found.length;
+          renderManagerPanel();
+        }
 
-        if (!(await scrollSidebarStep(-SIDEBAR_SCROLL_STEP))) break;
+        if (!(await scrollSidebarStep(-SIDEBAR_SCROLL_STEP, signal))) break;
       }
 
       found = mergeChatList(found, collectSidebarChats());
+      scanFoundCount = found.length;
 
       if (found.length) {
         setKnownChats(found);
@@ -6297,15 +6505,30 @@
         pruneSelection();
       }
 
-      await scrollSidebarToTop();
+      await scrollSidebarToTop(signal);
     } catch (error) {
-      if (error.name !== 'AbortError') throw error;
+      if (error?.name === 'AbortError') {
+        aborted = true;
+        if (found.length) {
+          setKnownChats(mergeChatList(knownChats, found));
+          pruneSelection();
+        }
+      } else {
+        throw error;
+      }
     } finally {
+      cleanup();
+      scanAbortController = null;
       chatScanRunning = false;
+      scanFoundCount = 0;
       chatListVersion += 1;
       if (!lifetime.signal.aborted) {
-        mountControls();
-        if (panelShell) renderManagerPanel();
+        if (aborted) {
+          renderManagerPanel();
+        } else {
+          mountControls();
+          if (panelShell) renderManagerPanel();
+        }
       }
     }
   }
@@ -6319,7 +6542,7 @@
     }, 2500);
   }
 
-  async function runChatAction(task, { refresh = true } = {}) {
+  async function runChatAction(task, { refresh = true, chatId = null, label = '' } = {}) {
     assertRuntimeActive();
     if (chatScanRunning) {
       throw new Error(
@@ -6331,6 +6554,9 @@
     }
 
     chatActionDepth += 1;
+    activeRowAction = chatId || label
+      ? { chatId, label: label || 'Working…', rowLabel: 'Working…' }
+      : null;
     const actionCursors = new Set();
     const previousActionCursors = activeActionCursors;
     activeActionCursors = actionCursors;
@@ -6341,6 +6567,7 @@
     } finally {
       activeActionCursors = previousActionCursors;
       chatActionDepth -= 1;
+      if (chatActionDepth === 0) activeRowAction = null;
       reconcileCatalogue();
       const collectedCursors = [...actionCursors];
       if (refresh) {
@@ -6644,8 +6871,10 @@
   }
 
   function togglePanelMinimized() {
+    const nextMinimized = !preferences.panel.minimized;
+    if (nextMinimized) closeRowMenu();
     savePreferences(
-      { ...preferences, panel: { ...preferences.panel, minimized: !preferences.panel.minimized } },
+      { ...preferences, panel: { ...preferences.panel, minimized: nextMinimized } },
       window.localStorage,
     );
     renderManagerPanel();
@@ -6655,6 +6884,7 @@
     if (!catalogueSearchQuery) return;
     const undoSnapshot = captureViewSelectionSnapshot();
     catalogueSearchQuery = '';
+    isSearchComposing = false;
     const chats = pruneHiddenSelection(filteredChats(), {
       undoSnapshot,
       reason: 'clearing search',
@@ -6732,7 +6962,7 @@
           'the native rename action',
         );
         editAction.click();
-      }, { refresh: false });
+      }, { refresh: false, chatId: chat.id, label: `Renaming "${chat.title}"…` });
     }, { role: 'menuitem', tabIndex: -1 });
 
     const copyContextItem = textButton('Copy context', 'Copy this chat context to the clipboard', async () => {
@@ -6744,14 +6974,14 @@
       closeRowMenu({ restoreFocus: false });
       await runChatAction(async () => {
         await rediscoverAndApply(chat.id, `${preferences.prefixes[0]} `);
-      });
+      }, { chatId: chat.id, label: `Prefixing "${chat.title}"…` });
     }, { role: 'menuitem', tabIndex: -1 });
 
     const prefix1Item = textButton(`${preferences.prefixes[1]} Prefix`, `Prefix with ${preferences.prefixes[1]}`, async () => {
       closeRowMenu({ restoreFocus: false });
       await runChatAction(async () => {
         await rediscoverAndApply(chat.id, `${preferences.prefixes[1]} `);
-      });
+      }, { chatId: chat.id, label: `Prefixing "${chat.title}"…` });
     }, { role: 'menuitem', tabIndex: -1 });
 
     const removePrefixItem = textButton('Remove prefix', 'Remove managed emoji prefix from this chat', async () => {
@@ -6777,7 +7007,7 @@
       if (!confirmed) return;
       await runChatAction(async () => {
         await rediscoverAndDelete(chat.id);
-      });
+      }, { chatId: chat.id, label: `Deleting "${chat.title}"…` });
     }, { role: 'menuitem', tabIndex: -1, className: 'is-danger' });
 
     activeRowMenu = rowMenuController.open({
@@ -6790,6 +7020,7 @@
   }
 
   async function openCatalogueChat(id) {
+    const targetChat = knownChats.find((candidate) => candidate.id === id);
     try {
       await runChatAction(async () => {
         try {
@@ -6798,7 +7029,7 @@
         } finally {
           await scrollSidebarToTop();
         }
-      }, { refresh: false });
+      }, { refresh: false, chatId: id, label: targetChat ? `Opening "${targetChat.title}"…` : 'Opening chat…' });
     } catch (error) {
       if (!isUnavailableChatError(error)) throw error;
       const chat = knownChats.find((candidate) => candidate.id === id);
@@ -6842,7 +7073,9 @@
     const option = document.createElement('li');
     option.className = 'zapia-manager-chat-option';
     const current = chat.id === activeCatalogueId;
+    const isWorking = activeRowAction?.chatId === chat.id;
     option.classList.toggle('is-current', current);
+    option.classList.toggle('is-working', isWorking);
     option.dataset.chatId = chat.id;
     option.dataset.pinned = String(chat.pinned);
     option.dataset.rowIndex = String(rowIndex);
@@ -6892,8 +7125,16 @@
 
     option.append(selectTarget, open);
 
+    let statusEl = null;
+    if (isWorking) {
+      statusEl = document.createElement('span');
+      statusEl.className = 'zapia-manager-row-status';
+      statusEl.textContent = activeRowAction.rowLabel || 'Working…';
+      option.append(statusEl);
+    }
+
     let spinner = null;
-    if (chat.pending) {
+    if (chat.pending && !isWorking) {
       spinner = document.createElement('span');
       spinner.className = 'zapia-manager-pending';
       spinner.textContent = '\u21bb';
@@ -6906,7 +7147,7 @@
     let badge = null;
     let badgeVisible = null;
     let badgeSr = null;
-    if (chat.unread > 0) {
+    if (chat.unread > 0 && !isWorking) {
       badge = document.createElement('span');
       badge.className = 'zapia-manager-unread';
       const visibleCount = document.createElement('span');
@@ -6928,6 +7169,7 @@
       el: option,
       select,
       open,
+      statusEl,
       menu,
       spinner,
       badge,
@@ -6941,8 +7183,40 @@
       pending: chat.pending,
       selected,
       current,
+      working: isWorking,
       busy,
     };
+  }
+
+  function syncRowWorkingState(record, isWorking) {
+    if (record.working === isWorking && (!isWorking || record.statusEl?.textContent === (activeRowAction?.rowLabel || 'Working…'))) {
+      return;
+    }
+    record.working = isWorking;
+    record.el.classList.toggle('is-working', isWorking);
+    if (isWorking) {
+      if (!record.statusEl) {
+        const statusEl = document.createElement('span');
+        statusEl.className = 'zapia-manager-row-status';
+        record.el.insertBefore(statusEl, record.spinner ?? record.badge ?? record.menu);
+        record.statusEl = statusEl;
+      }
+      const label = activeRowAction?.rowLabel || 'Working…';
+      if (record.statusEl.textContent !== label) record.statusEl.textContent = label;
+      if (record.spinner) {
+        record.spinner.remove();
+        record.spinner = null;
+      }
+      if (record.badge) {
+        record.badge.remove();
+        record.badge = null;
+        record.badgeVisible = null;
+        record.badgeSr = null;
+      }
+    } else if (record.statusEl) {
+      record.statusEl.remove();
+      record.statusEl = null;
+    }
   }
 
   function patchChatRow(record, chat, busy, rowIndex = 0) {
@@ -6958,6 +7232,8 @@
       if (current) record.open.setAttribute('aria-current', 'page');
       else record.open.removeAttribute('aria-current');
     }
+    const isWorking = activeRowAction?.chatId === chat.id;
+    syncRowWorkingState(record, isWorking);
     if (record.pinned !== chat.pinned) {
       record.pinned = chat.pinned;
       record.el.dataset.pinned = String(chat.pinned);
@@ -6980,9 +7256,10 @@
       record.open.disabled = busy;
       record.menu.disabled = busy;
     }
-    if (record.pending !== chat.pending) {
-      record.pending = chat.pending;
-      if (chat.pending && !record.spinner) {
+    const showPending = Boolean(chat.pending && !isWorking);
+    if (record.pending !== showPending || (showPending && !record.spinner)) {
+      record.pending = showPending;
+      if (showPending && !record.spinner) {
         const spinner = document.createElement('span');
         spinner.className = 'zapia-manager-pending';
         spinner.textContent = '\u21bb';
@@ -6991,14 +7268,15 @@
         spinner.title = 'Zapia is replying';
         record.el.insertBefore(spinner, record.badge ?? record.menu);
         record.spinner = spinner;
-      } else if (!chat.pending && record.spinner) {
+      } else if (!showPending && record.spinner) {
         record.spinner.remove();
         record.spinner = null;
       }
     }
-    if (record.unread !== chat.unread) {
-      record.unread = chat.unread;
-      if (chat.unread > 0) {
+    const showUnread = !isWorking ? chat.unread : 0;
+    if (record.unread !== showUnread || (showUnread > 0 && !record.badge)) {
+      record.unread = showUnread;
+      if (showUnread > 0) {
         if (!record.badge) {
           const badge = document.createElement('span');
           badge.className = 'zapia-manager-unread';
@@ -7012,8 +7290,8 @@
           record.badgeVisible = visibleCount;
           record.badgeSr = srCount;
         }
-        record.badgeVisible.textContent = chat.unread > 99 ? '99+' : String(chat.unread);
-        record.badgeSr.textContent = `${chat.unread} unread message${chat.unread === 1 ? '' : 's'}`;
+        record.badgeVisible.textContent = showUnread > 99 ? '99+' : String(showUnread);
+        record.badgeSr.textContent = `${showUnread} unread message${showUnread === 1 ? '' : 's'}`;
       } else if (record.badge) {
         record.badge.remove();
         record.badge = null;
@@ -7028,6 +7306,7 @@
     if (!chats.length) {
       for (const record of rowsById.values()) record.el.remove();
       rowsById.clear();
+      if (activeRowMenu) closeRowMenu({ restoreFocus: false });
       const visibleKnownCount = excludeHiddenChats(knownChats, preferences.hiddenChats).length;
       const hiddenCount = Math.max(0, knownChats.length - visibleKnownCount);
       const descriptor = describeEmptyChatListState({
@@ -7108,6 +7387,9 @@
         rowsById.delete(id);
       }
     }
+    if (activeRowMenu && !nextIds.has(activeRowMenu.dataset.chatId)) {
+      closeRowMenu({ restoreFocus: false });
+    }
 
     let cursor = list.firstChild;
     for (let rowIndex = 0; rowIndex < chats.length; rowIndex += 1) {
@@ -7124,6 +7406,30 @@
       } else {
         cursor = cursor.nextSibling;
       }
+    }
+  }
+
+  function syncProgressBanner(shell) {
+    if (!shell?.progressBanner) return;
+    const banner = formatProgressBanner({
+      scanning: chatScanRunning,
+      scanFound: scanFoundCount,
+      copyState,
+      batchProgress,
+      activeRowAction,
+    });
+    const bannerKey = `${banner.visible}|${banner.text}|${banner.cancelable}|${banner.indeterminate}|${banner.percent ?? ''}`;
+    if (shell.lastBannerKey === bannerKey) return;
+    shell.lastBannerKey = bannerKey;
+    shell.progressBanner.hidden = !banner.visible;
+    if (banner.visible) {
+      if (shell.progressText.textContent !== banner.text) {
+        shell.progressText.textContent = banner.text;
+      }
+      shell.progressCancel.hidden = !banner.cancelable;
+      shell.progressCancel.disabled = false;
+      shell.progressBar.classList.toggle('is-indeterminate', banner.indeterminate);
+      shell.progressBar.style.width = banner.percent === null ? '' : `${banner.percent}%`;
     }
   }
 
@@ -7189,7 +7495,17 @@
     searchInput.value = catalogueSearchQuery;
     searchInput.placeholder = 'Search chats';
     searchInput.setAttribute('aria-label', 'Search chats');
-    searchInput.addEventListener('input', () => setCatalogueSearchQuery(searchInput.value));
+    searchInput.addEventListener('compositionstart', () => {
+      isSearchComposing = true;
+    });
+    searchInput.addEventListener('compositionend', () => {
+      isSearchComposing = false;
+      setCatalogueSearchQuery(searchInput.value);
+    });
+    searchInput.addEventListener('input', () => {
+      if (isSearchComposing) return;
+      setCatalogueSearchQuery(searchInput.value);
+    });
     searchInput.addEventListener('keydown', (event) => {
       if (event.key !== 'Escape' || !catalogueSearchQuery) return;
       event.preventDefault();
@@ -7250,6 +7566,27 @@
     }
     chipRow.append(unreadGroup);
     filters.append(searchRow, chipRow);
+
+    const progressBanner = document.createElement('div');
+    progressBanner.className = 'zapia-manager-progress-banner';
+    progressBanner.setAttribute('role', 'status');
+    progressBanner.setAttribute('aria-live', 'polite');
+    progressBanner.hidden = true;
+    const progressRow = document.createElement('div');
+    progressRow.className = 'zapia-manager-progress-row';
+    const progressText = document.createElement('span');
+    progressText.className = 'zapia-manager-progress-text';
+    const progressCancel = textButton('Cancel', 'Cancel the current operation', cancelActiveOperation, {
+      className: 'zapia-manager-progress-cancel',
+      focusKey: 'progress:cancel',
+    });
+    progressRow.append(progressText, progressCancel);
+    const progressTrack = document.createElement('div');
+    progressTrack.className = 'zapia-manager-progress-track';
+    const progressBar = document.createElement('div');
+    progressBar.className = 'zapia-manager-progress-bar';
+    progressTrack.append(progressBar);
+    progressBanner.append(progressRow, progressTrack);
 
     const advanced = document.createElement('details');
     advanced.className = 'zapia-manager-view-options';
@@ -7350,7 +7687,7 @@
     }, { focusKey: 'batch:clear' });
     actions.append(copyContextBtn, prefixOk, prefixYellow, removePrefixBtn, removeBtn, clearBtn);
 
-    panel.append(heading, filters, advanced, selectionBar, list);
+    panel.append(heading, filters, progressBanner, advanced, selectionBar, list);
     document.body.append(panel);
 
     const shell = {
@@ -7368,6 +7705,11 @@
       unprefixedBtn: unprefixed,
       filterButtons,
       refreshBtn,
+      progressBanner,
+      progressText,
+      progressCancel,
+      progressBar,
+      lastBannerKey: null,
       advanced,
       advancedTitle,
       viewOptionControls,
@@ -7397,6 +7739,8 @@
       lastSummaryText: null,
       lastSelectionBarKey: null,
       lastBusy: null,
+      lastLocksKey: null,
+      lastWorkingChatId: null,
       lastStaleCount: -1,
       lastFiltersKey: null,
       lastViewOptionsKey: null,
@@ -7534,6 +7878,7 @@
       panelShell.summary.textContent = summaryText;
       panelShell.lastSummaryText = summaryText;
     }
+    syncProgressBanner(panelShell);
   }
 
   function updateCopyProgress() {
@@ -7543,9 +7888,10 @@
     }
     if (panelShell.lastCopyProgress !== copyProgress) {
       panelShell.copyContextBtn.textContent = copyProgress ? `Copying ${copyProgress}…` : 'Copy context';
-      panelShell.copyContextBtn.disabled = Boolean(copyProgress);
+      panelShell.copyContextBtn.disabled = Boolean(copyProgress || chatActionDepth > 0);
       panelShell.lastCopyProgress = copyProgress;
     }
+    syncProgressBanner(panelShell);
   }
 
   function renderManagerPanel(precomputedChats = null, options = {}) {
@@ -7571,12 +7917,23 @@
     const capturedFocus = activeInPanel ? captureFocusSnapshot(panel, previousActive) : null;
 
     const minimized = preferences.panel.minimized;
-    if (minimized) notificationCenter.closeDrawer();
+    if (minimized) {
+      notificationCenter.closeDrawer();
+      closeRowMenu();
+    }
     const minimizedChanged = shell.lastMinimized !== minimized;
     if (!skipLayoutSync && (!hadShell || minimizedChanged)) {
       syncNativeSidebarLayout();
     }
-    const busy = chatScanRunning || chatActionDepth > 0;
+    const copyRunning = Boolean(copyState || copyProgress);
+    const locks = computeControlLocks({
+      chatScanRunning,
+      chatActionDepth,
+      copyRunning,
+      onlyUnprefixed: preferences.view.onlyUnprefixed,
+    });
+    const busy = locks.mutatingLocked;
+    const locksKey = `${locks.mutatingLocked}|${locks.rowActionLocked}|${locks.refreshLocked}|${locks.copyLocked}|${locks.searchLocked}|${locks.filtersLocked}`;
     const chats = precomputedChats ?? filteredChats();
 
     try {
@@ -7599,8 +7956,8 @@
         shell.lastSummaryText = summaryText;
       }
 
-      if (shell.lastBusy !== busy) {
-        shell.settingsBtn.disabled = busy;
+      if (shell.lastLocksKey !== locksKey) {
+        shell.settingsBtn.disabled = locks.mutatingLocked;
       }
 
       if (shell.lastMinimized !== minimized) {
@@ -7610,11 +7967,12 @@
         shell.minimizeBtn.setAttribute('aria-label', minimizeHint);
         if (minimized) {
           if (shell.list.parentNode === panel) shell.savedScrollTop = shell.list.scrollTop;
-          for (const section of [shell.staleNotice, shell.filters, shell.advanced, shell.selectionBar, shell.list, shell.actions]) {
+          for (const section of [shell.staleNotice, shell.filters, shell.progressBanner, shell.advanced, shell.selectionBar, shell.list, shell.actions]) {
             if (section.parentNode === panel) section.remove();
           }
         } else {
           if (shell.filters.parentNode !== panel) panel.append(shell.filters);
+          if (shell.progressBanner.parentNode !== panel) panel.append(shell.progressBanner);
           if (shell.advanced.parentNode !== panel) panel.append(shell.advanced);
           if (shell.selectionBar.parentNode !== panel) panel.append(shell.selectionBar);
           if (shell.list.parentNode !== panel) {
@@ -7627,6 +7985,7 @@
 
       if (minimized) {
         shell.lastBusy = busy;
+        shell.lastLocksKey = locksKey;
         return;
       }
 
@@ -7640,8 +7999,8 @@
           shell.staleMessage.textContent = `${staleCount} chat${staleCount === 1 ? '' : 's'} no longer exist${staleCount === 1 ? '' : 's'} on Zapia and cannot open.`;
           shell.lastStaleCount = staleCount;
         }
-        if (shell.staleCleanBtn.disabled !== busy) {
-          shell.staleCleanBtn.disabled = busy;
+        if (shell.staleCleanBtn.disabled !== locks.mutatingLocked) {
+          shell.staleCleanBtn.disabled = locks.mutatingLocked;
         }
       } else if (shell.staleNotice.parentNode === panel) {
         shell.staleNotice.remove();
@@ -7649,7 +8008,7 @@
       }
 
       // Filters / Search bar section
-      if (shell.searchInput.value !== catalogueSearchQuery) {
+      if (!isSearchComposing && shell.searchInput.value !== catalogueSearchQuery) {
         shell.searchInput.value = catalogueSearchQuery;
       }
       const hasSearchQuery = Boolean(catalogueSearchQuery);
@@ -7671,18 +8030,20 @@
         shell.lastFiltersKey = filtersKey;
       }
 
-      if (shell.lastBusy !== busy) {
-        shell.searchInput.disabled = busy;
-        shell.searchClearBtn.disabled = busy;
-        shell.refreshBtn.disabled = busy;
-        shell.unprefixedBtn.disabled = busy;
+      if (shell.lastLocksKey !== locksKey) {
+        shell.searchInput.disabled = locks.searchLocked;
+        shell.searchClearBtn.disabled = locks.searchLocked;
+        shell.refreshBtn.disabled = locks.refreshLocked;
+        shell.unprefixedBtn.disabled = locks.filtersLocked;
         for (const chip of shell.filterButtons.values()) {
-          chip.disabled = busy;
+          chip.disabled = locks.filtersLocked;
         }
       }
 
+      syncProgressBanner(shell);
+
       // View options <details> section
-      const viewOptionsKey = `${preferencesVersion}|${busy}`;
+      const viewOptionsKey = `${preferencesVersion}|${locksKey}`;
       if (shell.lastViewOptionsKey !== viewOptionsKey) {
         shell.advancedTitle.textContent = `Filters and priorities${Object.entries(preferences.view)
           .some(([key, value]) => key !== 'onlyUnprefixed' && value) ? ' • active' : ''}`;
@@ -7692,8 +8053,7 @@
         ]);
         for (const [key, control] of shell.viewOptionControls) {
           control.input.checked = preferences.view[key];
-          control.input.disabled = (key !== 'pauseAnimations' && busy)
-            || (preferences.view.onlyUnprefixed && key.startsWith('prioritize'));
+          control.input.disabled = locks.viewOptionLocked(key);
           if (control.textNode.nodeValue !== viewLabels[key]) {
             control.textNode.nodeValue = viewLabels[key];
           }
@@ -7703,30 +8063,39 @@
       }
 
       // Chat list section
+      const workingChatId = activeRowAction?.chatId ?? null;
       const listKey = `${filteredChatsCacheKey()}|${chatScanRunning}`;
       if (shell.lastListKey !== listKey) {
-        reconcileChatListRows(shell, chats, busy);
+        reconcileChatListRows(shell, chats, locks.rowActionLocked);
         shell.renderedChats = chats;
         shell.lastListKey = listKey;
         shell.lastActiveCatalogueId = activeCatalogueId;
+        shell.lastWorkingChatId = workingChatId;
         shell.lastSelectedIds = new Set(selectedChatIds);
         if (shell.initialScrollPending) {
           shell.list.scrollTop = shell.savedScrollTop;
           shell.initialScrollPending = false;
         }
       } else {
-        if (shell.lastBusy !== busy) {
+        if (shell.lastBusy !== locks.rowActionLocked) {
           for (const record of shell.rowsById.values()) {
-            if (record.busy !== busy) {
-              record.busy = busy;
-              record.select.disabled = busy;
-              record.open.disabled = busy;
-              record.menu.disabled = busy;
+            if (record.busy !== locks.rowActionLocked) {
+              record.busy = locks.rowActionLocked;
+              record.select.disabled = locks.rowActionLocked;
+              record.open.disabled = locks.rowActionLocked;
+              record.menu.disabled = locks.rowActionLocked;
             }
           }
           for (const btn of shell.emptyActionButtons) {
             btn.disabled = busy;
           }
+        }
+        if (shell.lastWorkingChatId !== workingChatId) {
+          const prevWorking = shell.lastWorkingChatId ? shell.rowsById.get(shell.lastWorkingChatId) : null;
+          if (prevWorking) patchChatRow(prevWorking, prevWorking.chat, locks.rowActionLocked, prevWorking.rowIndex);
+          const nextWorking = workingChatId ? shell.rowsById.get(workingChatId) : null;
+          if (nextWorking) patchChatRow(nextWorking, nextWorking.chat, locks.rowActionLocked, nextWorking.rowIndex);
+          shell.lastWorkingChatId = workingChatId;
         }
         if (shell.lastActiveCatalogueId !== activeCatalogueId) {
           const prevRecord = shell.lastActiveCatalogueId ? shell.rowsById.get(shell.lastActiveCatalogueId) : null;
@@ -7798,22 +8167,23 @@
           shell.removeBtn.textContent = 'Delete';
           shell.lastActionsPrefsVersion = preferencesVersion;
         }
-        if (shell.lastBusy !== busy || !shell.lastActionsVisible) {
+        if (shell.lastLocksKey !== locksKey || !shell.lastActionsVisible) {
           for (const action of [shell.prefixOk, shell.prefixYellow, shell.removePrefixBtn, shell.removeBtn, shell.clearBtn]) {
-            action.disabled = busy;
+            action.disabled = locks.mutatingLocked;
           }
-          shell.removeBtn.disabled = busy || !selectedChatIds.size;
+          shell.removeBtn.disabled = locks.mutatingLocked || !selectedChatIds.size;
         }
-        if (shell.lastCopyProgress !== copyProgress) {
+        if (shell.lastCopyProgress !== copyProgress || shell.lastLocksKey !== locksKey) {
           shell.copyContextBtn.textContent = copyProgress ? `Copying ${copyProgress}…` : 'Copy context';
-          shell.copyContextBtn.disabled = Boolean(copyProgress);
+          shell.copyContextBtn.disabled = locks.copyLocked;
           shell.lastCopyProgress = copyProgress;
         }
       } else if (shell.actions.parentNode === panel) {
         shell.actions.remove();
       }
       shell.lastActionsVisible = actionsVisible;
-      shell.lastBusy = busy;
+      shell.lastBusy = locks.rowActionLocked;
+      shell.lastLocksKey = locksKey;
     } finally {
       if (requestedFocusKey) {
         restoreFocusSnapshot(
@@ -7832,6 +8202,8 @@
         const focusLost = !previousActive
           || !panel.contains(previousActive)
           || Boolean(previousActive.disabled)
+          || Boolean(previousActive.hidden)
+          || Boolean(previousActive.closest?.('[hidden]'))
           || (minimized && capturedFocus.key !== 'panel:minimize');
         if (focusLost) {
           restoreFocusSnapshot(panel, capturedFocus, { minimized });
@@ -7841,6 +8213,7 @@
   }
 
   function removeManagerPanel() {
+    closeRowMenu();
     panelShell?.panel.remove();
     panelShell = null;
     document.querySelector(
@@ -8461,7 +8834,13 @@
   // page cursors, and incremental stopping once next_cursor reconnects to an intact cached tail.
   // Self-initiated fetches bypass the window.fetch observer so each page is parsed once and
   // recorded in a single batch at sync completion.
-  function runThreadChain({ targetCursors = null, incremental = false, resetAttempts = false } = {}) {
+  function runThreadChain({
+    targetCursors = null,
+    incremental = false,
+    resetAttempts = false,
+    signal = null,
+    onProgress = null,
+  } = {}) {
     if (lifetime.signal.aborted || !apiSession) return Promise.resolve();
     const fetchFn = rawFetch ?? window.fetch;
     if (typeof fetchFn !== 'function') return Promise.resolve();
@@ -8472,13 +8851,16 @@
     const startCursors = targetCursors?.length ? [...targetCursors] : [null];
     const fetchedEntries = [];
     const visited = new Set();
+    const activeSignal = signal ?? lifetime.signal;
 
     const promise = (async () => {
       let pagesFetched = 0;
+      let totalThreads = 0;
       try {
         for (const startCursor of startCursors) {
           let before = startCursor;
           while (pagesFetched < 20) {
+            if (signal?.aborted) throw createAbortError('Chat scan canceled.');
             if (lifetime.signal.aborted) return;
             if (visited.has(before)) break;
             visited.add(before);
@@ -8490,11 +8872,15 @@
             url.searchParams.set('limit', '50');
             if (before) url.searchParams.set('before', before);
 
-            const response = await fetchFn.call(window, url, { signal: lifetime.signal });
+            const response = await fetchFn.call(window, url, { signal: activeSignal });
             pagesFetched += 1;
             if (!response.ok) break;
             const body = await response.json();
             fetchedEntries.push({ request: { before, unreadOnly: false }, body });
+            if (Array.isArray(body.threads)) {
+              totalThreads += body.threads.length;
+              onProgress?.(totalThreads);
+            }
             if (!body.has_more || !body.next_cursor) break;
             if (incremental && hasIntactTail(threadPages, body.next_cursor, visited)) break;
             before = body.next_cursor;
@@ -8526,6 +8912,8 @@
     incremental = false,
     trailing = false,
     resetAttempts = false,
+    signal = null,
+    onProgress = null,
   } = {}) {
     if (lifetime.signal.aborted || !apiSession) return Promise.resolve();
     if (activeThreadSync) {
@@ -8561,7 +8949,7 @@
       };
       return queuedPromise;
     }
-    return runThreadChain({ targetCursors, incremental, resetAttempts });
+    return runThreadChain({ targetCursors, incremental, resetAttempts, signal, onProgress });
   }
 
   let chainAttempts = 0;
@@ -9187,18 +9575,22 @@
 
   const COPY_CONTEXT_CONCURRENCY = 4;
 
-  async function fetchThreadMessages(threadId, signal = lifetime.signal) {
+  async function fetchThreadMessages(threadId, options = {}) {
+    const signal = options && typeof options.aborted === 'boolean' ? options : (options?.signal ?? null);
+    const onPage = options && typeof options.onPage === 'function' ? options.onPage : null;
     const pages = [];
     const seen = new Set();
     let before = null;
+    const activeSignal = signal ?? lifetime.signal;
 
     for (;;) {
-      if (signal?.aborted) {
-        throw signal.reason ?? new DOMException('The operation was aborted.', 'AbortError');
+      if (activeSignal.aborted) {
+        throw activeSignal.reason ?? createAbortError('Copy canceled.');
       }
+      onPage?.(pages.length + 1);
       const url = threadMessagesUrl(threadId, apiSession, { limit: '100', before });
 
-      const response = await fetch(url, { signal });
+      const response = await fetch(url, { signal: activeSignal });
       if (response.status === 401 || response.status === 403) {
         apiSession = null;
         throw new Error('Zapia rejected the saved session. Open any chat once and try again.');
@@ -9258,7 +9650,7 @@
 
   async function copySelectedChatsContext(explicitChats = null) {
     const chats = Array.isArray(explicitChats) ? explicitChats : selectedChats(knownChats, selectedChatIds);
-    if (copyProgress || !chats.length) return;
+    if (copyProgress || copyState || !chats.length) return;
     if (!apiSession) throw new Error('Zapia has not made a request yet. Open any chat and try again.');
 
     const jobs = [];
@@ -9286,19 +9678,13 @@
 
     const sections = [];
     let messageCount = 0;
+    let aborted = false;
 
     if (jobs.length) {
       const includeActivity = preferences.copy.includeActivity;
       const results = new Array(jobs.length);
-      const batchController = new AbortController();
-      const abortBatch = () => {
-        if (!batchController.signal.aborted) batchController.abort(lifetime.signal.reason);
-      };
-      if (lifetime.signal.aborted) {
-        abortBatch();
-      } else {
-        lifetime.signal.addEventListener('abort', abortBatch, { once: true });
-      }
+      const { controller: batchController, cleanup } = createLinkedAbortController();
+      copyAbortController = batchController;
 
       let nextJobIndex = 0;
       let firstError = null;
@@ -9310,16 +9696,34 @@
           nextJobIndex += 1;
           const job = jobs[jobIndex];
           try {
-            const messages = await fetchThreadMessages(job.threadId, batchController.signal);
+            const messages = await fetchThreadMessages(job.threadId, {
+              signal: batchController.signal,
+              onPage: (page) => {
+                copyState = {
+                  chatIndex: Math.min(chats.length, completedChats + 1),
+                  totalChats: chats.length,
+                  page,
+                };
+                updateCopyProgress();
+              },
+            });
             if (batchController.signal.aborted) return;
             results[job.outputIndex] = formatChatContext(job.title, messages, includeActivity);
             remainingThreadsByChat[job.chatIndex] -= 1;
             if (remainingThreadsByChat[job.chatIndex] === 0) {
               completedChats += 1;
               copyProgress = `${completedChats}/${chats.length}`;
+              copyState = {
+                chatIndex: Math.min(chats.length, completedChats),
+                totalChats: chats.length,
+                page: copyState?.page ?? 1,
+              };
               updateCopyProgress();
             }
           } catch (error) {
+            if (error?.name === 'AbortError' && batchController.signal.aborted && !firstError) {
+              return;
+            }
             if (!firstError) firstError = error;
             if (!batchController.signal.aborted) batchController.abort(error);
             return;
@@ -9329,18 +9733,26 @@
 
       try {
         copyProgress = `${completedChats}/${chats.length}`;
+        copyState = { chatIndex: Math.min(chats.length, completedChats + 1), totalChats: chats.length, page: 1 };
         updateCopyProgress();
         const workerCount = Math.min(COPY_CONTEXT_CONCURRENCY, jobs.length);
         await Promise.all(Array.from({ length: workerCount }, () => worker()));
         if (firstError) throw firstError;
         if (batchController.signal.aborted) {
-          throw batchController.signal.reason ?? new DOMException('The operation was aborted.', 'AbortError');
+          if (lifetime.signal.aborted) {
+            throw batchController.signal.reason ?? createAbortError('Copy canceled.');
+          }
+          aborted = true;
         }
       } finally {
-        lifetime.signal.removeEventListener('abort', abortBatch);
+        cleanup();
+        copyAbortController = null;
+        copyState = null;
         copyProgress = '';
         updateCopyProgress();
       }
+
+      if (aborted) return;
 
       for (const context of results) {
         sections.push(context.text);
