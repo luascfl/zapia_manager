@@ -2932,6 +2932,7 @@
         --zm-surface-field: #242828;
         --zm-surface-hover: #2a2e2e;
         --zm-border-control: #788582;
+        --zm-border-danger: #ff7a6e;
         --zm-badge-bg: #146c5c;
         --zm-badge-fg: #ffffff;
         --zm-focus-ring: #32bfa6;
@@ -3040,7 +3041,7 @@
       .zapia-manager-row-menu button.is-danger:focus { background: #4a2222; }
       .zapia-manager-empty { display: block; padding: 12px 8px; color: #a4abaa; }
       .zapia-manager-panel-actions { flex: 0 0 auto; display: grid; grid-template-columns: 1fr 1fr; gap: 5px; padding: 8px; border-top: 1px solid #292b2b; font-size: 11px; }
-      .zapia-manager-panel-actions button.is-danger { color: #f28b82; border-color: #7c3535; background: rgba(121, 0, 7, 0.22); }
+      .zapia-manager-panel-actions button.is-danger { color: #f28b82; border-color: var(--zm-border-danger); background: rgba(121, 0, 7, 0.22); }
       .zapia-manager-panel-actions button.is-danger:hover:not(:disabled) { background: rgba(121, 0, 7, 0.38); }
       .zapia-manager-settings { z-index: 2147483647; inline-size: min(360px, calc(100vw - 32px)); border: 1px solid var(--zm-border-control); border-radius: 10px; background: var(--zm-surface); color: #f2f3f3; box-shadow: 0 16px 40px #0008; font: 14px/1.35 Inter, system-ui, sans-serif; }
       .zapia-manager-settings::backdrop { background: #0009; }
@@ -3115,13 +3116,17 @@
       .zapia-manager-toast-body { display: flex; align-items: flex-start; gap: 8px; min-inline-size: 0; flex: 1 1 auto; }
       .zapia-manager-toast-message { margin: 0; overflow-wrap: anywhere; }
       .zapia-manager-notification-icon { flex: 0 0 auto; margin-top: 2px; }
-      .zapia-manager-toast-actions { display: flex; align-items: center; gap: 6px; flex: 0 0 auto; }
+      .zapia-manager-toast-content { display: flex; flex-direction: column; gap: 8px; min-inline-size: 0; flex: 1 1 auto; }
+      .zapia-manager-toast-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; flex: 0 0 auto; }
       .zapia-manager-toast-action {
-        flex: 0 0 auto; min-block-size: 24px; padding: 2px 8px; border-radius: 6px;
-        font-size: 11px; font-weight: 600;
-        border-color: #34a38d; color: #71f8e4; background: rgba(20, 108, 92, 0.25);
+        flex: 0 0 auto; min-block-size: 26px; padding: 3px 10px; border-radius: 6px;
+        font-size: 12px; font-weight: 500;
+        background: #292a2d; border-color: var(--zm-border-control); color: #e3e2e6;
       }
-      .zapia-manager-toast-action:hover:not(:disabled) { background: rgba(20, 108, 92, 0.45); color: #ffffff; }
+      .zapia-manager-toast-action:hover:not(:disabled) { background: #35373c; color: #fff; }
+      .zapia-manager-toast-action:focus-visible { outline: 2px solid var(--zm-focus-ring); outline-offset: 2px; }
+      .zapia-manager-toast-action-warning { background: rgba(217, 119, 7, 0.25); border-color: #ffb77d; color: #ffdcc3; }
+      .zapia-manager-toast-action-warning:hover:not(:disabled) { background: rgba(217, 119, 7, 0.42); color: #fff; }
       .zapia-manager-toast-warning .zapia-manager-toast-action {
         background: rgba(18, 19, 22, 0.35); border-color: #ffdcc3; color: #fff4eb;
       }
@@ -3181,7 +3186,7 @@
       .zapia-manager-drawer-close {
         display: inline-flex; align-items: center; gap: 4px;
         min-block-size: 26px; padding: 4px 10px; border-radius: 6px;
-        border: 1px solid #3c4947; background: #292a2d; color: #e3e2e6;
+        border: 1px solid var(--zm-border-control); background: #292a2d; color: #e3e2e6;
         font-size: 12px; font-weight: 500;
       }
       .zapia-manager-drawer-close .zapia-manager-notification-icon { margin-top: 0; inline-size: 14px; block-size: 14px; }
@@ -3251,17 +3256,10 @@
       .zapia-manager-confirm-item-icon { flex: 0 0 auto; font-size: 12px; opacity: 0.8; }
       .zapia-manager-confirm-item-text { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
       .zapia-manager-confirm-more { font-size: 12px; color: #a4abaa; padding-top: 2px; }
-      .zapia-manager-button-danger { background: #93000a; border-color: #ff7a6e; color: #ffdad6; font-weight: 600; }
+      .zapia-manager-button-danger { background: #93000a; border-color: var(--zm-border-danger); color: #ffdad6; font-weight: 600; }
       .zapia-manager-button-danger:hover:not(:disabled) { background: #b31217; color: #fff; }
-      .zapia-manager-button-cancel { background: #292a2c; border-color: #5b6a67; color: #e3e2e4; font-weight: 500; }
+      .zapia-manager-button-cancel { background: #292a2c; border-color: var(--zm-border-control); color: #e3e2e4; font-weight: 500; }
       .zapia-manager-button-cancel:hover:not(:disabled) { background: #343537; }
-      .zapia-manager-toast-content { display: flex; flex-direction: column; gap: 8px; min-inline-size: 0; flex: 1 1 auto; }
-      .zapia-manager-toast-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
-      .zapia-manager-toast-action { min-block-size: 26px; padding: 3px 10px; border-radius: 6px; font-size: 12px; font-weight: 500; background: #292a2d; border-color: #55585e; color: #e3e2e6; }
-      .zapia-manager-toast-action:hover:not(:disabled) { background: #35373c; color: #fff; }
-      .zapia-manager-toast-action-warning { background: rgba(217, 119, 7, 0.25); border-color: rgba(255, 183, 125, 0.55); color: #ffdcc3; }
-      .zapia-manager-toast-action-warning:hover:not(:disabled) { background: rgba(217, 119, 7, 0.42); color: #fff; }
-      .zapia-manager-toast-action:focus-visible { outline: 2px solid var(--zm-focus-ring); outline-offset: 2px; }
     `;
 
   const MANAGED_UI_LANG = 'en';
