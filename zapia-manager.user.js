@@ -822,6 +822,178 @@
     return chats.filter((chat) => !hiddenIds.has(chat.id));
   }
 
+  function formatCauseList(items) {
+    if (!Array.isArray(items) || !items.length) return '';
+    if (items.length === 1) return items[0];
+    if (items.length === 2) return `${items[0]} and ${items[1]}`;
+    return `${items.slice(0, -1).join(', ')}, and ${items[items.length - 1]}`;
+  }
+
+  function describeEmptyChatListState({
+    scanning = false,
+    knownCount = 0,
+    hiddenCount = 0,
+    searchQuery = '',
+    activeFilters = new Set(),
+    view = DEFAULT_PREFERENCES.view,
+    prefixes = DEFAULT_PREFERENCES.prefixes,
+  } = {}) {
+    if (scanning) {
+      return {
+        kind: 'loading',
+        title: 'Loading chats…',
+        detail: '',
+        causes: [],
+        actions: [],
+      };
+    }
+
+    if (knownCount <= 0) {
+      return {
+        kind: 'no-chats',
+        title: 'No chats found yet.',
+        detail: 'Refresh to check Zapia for conversations.',
+        causes: [],
+        actions: [
+          {
+            key: 'refresh',
+            label: 'Refresh chats',
+            title: 'Refresh the complete chat list',
+            focusKey: 'empty:refresh',
+          },
+        ],
+      };
+    }
+
+    const trimmedQuery = normalizeSpace(searchQuery);
+    const hasSearch = Boolean(trimmedQuery);
+    const filterSet = activeFilters instanceof Set ? activeFilters : new Set(activeFilters ?? []);
+    const activeFilterLabels = [];
+    if (view?.onlyUnprefixed) activeFilterLabels.push('Plain');
+    if (filterSet.has('numbered')) activeFilterLabels.push('[nº]');
+    if (filterSet.has('prefix-0')) activeFilterLabels.push(prefixes[0]);
+    if (filterSet.has('prefix-1')) activeFilterLabels.push(prefixes[1]);
+    if (filterSet.has('unread')) activeFilterLabels.push('Unread');
+    if (view?.hideCompleted) activeFilterLabels.push(`Hide ${prefixes[0]} chats`);
+
+    const hasFilters = activeFilterLabels.length > 0;
+    const effectiveHiddenCount = Math.max(0, Math.min(knownCount, hiddenCount));
+    const allHidden = effectiveHiddenCount >= knownCount;
+
+    const causes = [];
+    if (hasSearch) causes.push(`search "${trimmedQuery}"`);
+    causes.push(...activeFilterLabels);
+    if (effectiveHiddenCount > 0) {
+      causes.push(`${effectiveHiddenCount} hidden chat${effectiveHiddenCount === 1 ? '' : 's'}`);
+    }
+
+    if (allHidden && !hasSearch && !hasFilters) {
+      return {
+        kind: 'all-hidden',
+        title: knownCount === 1
+          ? 'Your known chat is hidden.'
+          : `All ${knownCount} known chats are hidden.`,
+        detail: 'Open Settings to unhide chats in Zapia Manager.',
+        causes,
+        actions: [
+          {
+            key: 'open-settings',
+            label: 'Open settings',
+            title: 'Open Zapia Manager settings to manage hidden chats',
+            focusKey: 'empty:open-settings',
+          },
+        ],
+      };
+    }
+
+    if (hasSearch || hasFilters) {
+      const actions = [];
+      if (hasSearch) {
+        actions.push({
+          key: 'clear-search',
+          label: 'Clear search',
+          title: 'Clear the chat search query',
+          focusKey: 'empty:clear-search',
+        });
+      }
+      if (hasFilters) {
+        actions.push({
+          key: 'reset-filters',
+          label: 'Reset filters',
+          title: 'Clear active filter chips, Plain mode, and hidden completed chats',
+          focusKey: 'empty:reset-filters',
+        });
+      }
+      if (allHidden) {
+        actions.push({
+          key: 'open-settings',
+          label: 'Open settings',
+          title: 'Open Zapia Manager settings to manage hidden chats',
+          focusKey: 'empty:open-settings',
+        });
+      }
+      return {
+        kind: 'filtered',
+        title: 'No matching chats.',
+        detail: `0 of ${knownCount} known chat${knownCount === 1 ? '' : 's'} match ${formatCauseList(causes)}.`,
+        causes,
+        actions,
+      };
+    }
+
+    return {
+      kind: 'no-chats',
+      title: 'No chats found.',
+      detail: '',
+      causes: [],
+      actions: [
+        {
+          key: 'refresh',
+          label: 'Refresh chats',
+          title: 'Refresh the complete chat list',
+          focusKey: 'empty:refresh',
+        },
+      ],
+    };
+  }
+
+  function formatPanelSummaryText({
+    batchProgress = '',
+    chatScanRunning = false,
+    selectedCount = 0,
+    visibleCount = 0,
+    totalCount = 0,
+    activeFilters = new Set(),
+    view = DEFAULT_PREFERENCES.view,
+    searchQuery = '',
+    translate = null,
+  } = {}) {
+    if (batchProgress) return `${batchProgress}…`;
+    if (chatScanRunning) return translate ? translate('panel.loading') : 'Loading…';
+    if (selectedCount > 0) {
+      if (translate) {
+        return selectedCount === 1
+          ? translate('panel.selectedOne')
+          : translate('panel.selected', { count: selectedCount });
+      }
+      return `${selectedCount} selected`;
+    }
+    const filterSize = activeFilters instanceof Set ? activeFilters.size : (activeFilters?.length ?? 0);
+    const hasNarrowing = Boolean(
+      filterSize
+      || view?.onlyUnprefixed
+      || view?.hideCompleted
+      || normalizeSpace(searchQuery)
+      || visibleCount < totalCount,
+    );
+    if (hasNarrowing) {
+      return translate
+        ? translate('panel.filteredCount', { shown: visibleCount, total: totalCount })
+        : `${visibleCount} of ${totalCount}`;
+    }
+    return String(totalCount);
+  }
+
   const SPECIAL_THREAD_KEY = /^ape@(?:home|notifications)_/u;
   const THREAD_LIST_PARAMS = new Set([
     'limit', 'before', 'has_unread', 'contact_number', 'device_id', 'user_email', 'auth_token',
@@ -3737,7 +3909,11 @@
       .zapia-manager-row-menu button.is-danger { color: #f28b82; margin-top: 2px; border-top: 1px solid #333737; border-radius: 0 0 5px 5px; }
       .zapia-manager-row-menu button.is-danger:hover:not(:disabled),
       .zapia-manager-row-menu button.is-danger:focus { background: #4a2222; }
-      .zapia-manager-empty { display: block; padding: 12px 8px; color: #a4abaa; }
+      .zapia-manager-empty { display: flex; flex-direction: column; gap: 8px; padding: 14px 10px; color: #a4abaa; }
+      .zapia-manager-empty-title { margin: 0; color: #f2f3f3; font-size: 12px; font-weight: 600; line-height: 1.4; }
+      .zapia-manager-empty-detail { margin: 0; color: #a4abaa; font-size: 12px; line-height: 1.45; overflow-wrap: anywhere; }
+      .zapia-manager-empty-actions { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 2px; }
+      .zapia-manager-empty-action { font-size: 12px; color: #f2f3f3; background: var(--zm-surface-elevated); min-block-size: 28px; padding: 4px 9px; }
       .zapia-manager-panel-actions { flex: 0 0 auto; display: grid; grid-template-columns: 1fr 1fr; gap: 5px; padding: 8px; border-top: 1px solid #292b2b; font-size: 11px; }
       .zapia-manager-panel-actions button.is-danger { color: #f28b82; border-color: var(--zm-border-danger); background: rgba(121, 0, 7, 0.22); }
       .zapia-manager-panel-actions button.is-danger:hover:not(:disabled) { background: rgba(121, 0, 7, 0.38); }
@@ -4058,6 +4234,9 @@
     validatePreferencesInput,
     pinnedBetweenSections,
     excludeHiddenChats,
+    formatCauseList,
+    describeEmptyChatListState,
+    formatPanelSummaryText,
     threadListFromPages,
     extractThreadLabelFromPayload,
     threadLabelRequest,
@@ -7249,8 +7428,12 @@
       scanFoundCount = 0;
       chatListVersion += 1;
       if (!lifetime.signal.aborted) {
-        if (aborted) renderManagerPanel();
-        else mountControls();
+        if (aborted) {
+          renderManagerPanel();
+        } else {
+          mountControls();
+          if (panelShell) renderManagerPanel();
+        }
       }
     }
   }
@@ -7676,6 +7859,38 @@
     renderManagerPanel(chats, { focusKey: 'filter:search-input' });
   }
 
+  function resetCatalogueFilters() {
+    const hasChips = activeFilters.size > 0;
+    const hasViewFilters = Boolean(preferences.view.onlyUnprefixed || preferences.view.hideCompleted);
+    if (!hasChips && !hasViewFilters) return;
+    const undoSnapshot = captureViewSelectionSnapshot();
+    if (hasChips) {
+      activeFilters.clear();
+      filtersVersion += 1;
+    }
+    if (hasViewFilters) {
+      savePreferences(
+        {
+          ...preferences,
+          view: {
+            ...preferences.view,
+            onlyUnprefixed: false,
+            hideCompleted: false,
+          },
+        },
+        window.localStorage,
+      );
+    }
+    const chats = pruneHiddenSelection(filteredChats(), {
+      undoSnapshot,
+      reason: 'resetting filters',
+    });
+    const focusKey = chats.length
+      ? `row:open:${chats[0].id}`
+      : (catalogueSearchQuery ? 'filter:search-input' : 'filter:unprefixed');
+    renderManagerPanel(chats, { focusKey });
+  }
+
   function setCatalogueSearchQuery(query) {
     const undoSnapshot = captureViewSelectionSnapshot();
     catalogueSearchQuery = query;
@@ -8080,18 +8295,83 @@
   }
 
   function reconcileChatListRows(shell, chats, busy) {
-    const { list, rowsById, emptyEl } = shell;
+    const { list, rowsById, emptyEl, emptyTitleEl, emptyDetailEl, emptyActionsEl } = shell;
     if (!chats.length) {
       for (const record of rowsById.values()) record.el.remove();
       rowsById.clear();
       if (activeRowMenu) closeRowMenu({ restoreFocus: false });
-      const emptyText = chatScanRunning ? t('panel.loadingChats') : t('panel.noChats');
-      if (emptyEl.textContent !== emptyText) emptyEl.textContent = emptyText;
+      const visibleKnownCount = excludeHiddenChats(knownChats, preferences.hiddenChats).length;
+      const hiddenCount = Math.max(0, knownChats.length - visibleKnownCount);
+      const descriptor = describeEmptyChatListState({
+        scanning: chatScanRunning,
+        knownCount: knownChats.length,
+        hiddenCount,
+        searchQuery: catalogueSearchQuery,
+        activeFilters,
+        view: preferences.view,
+        prefixes: preferences.prefixes,
+      });
+      const emptyKey = JSON.stringify([
+        descriptor.kind,
+        descriptor.title,
+        descriptor.detail,
+        descriptor.actions.map((action) => action.key),
+      ]);
+      if (shell.lastEmptyKey !== emptyKey) {
+        emptyEl.dataset.emptyKind = descriptor.kind;
+        emptyTitleEl.textContent = descriptor.title;
+        if (emptyTitleEl.parentNode !== emptyEl) emptyEl.append(emptyTitleEl);
+        if (descriptor.detail) {
+          emptyDetailEl.textContent = descriptor.detail;
+          if (emptyDetailEl.parentNode !== emptyEl) {
+            if (emptyActionsEl.parentNode === emptyEl) {
+              emptyEl.insertBefore(emptyDetailEl, emptyActionsEl);
+            } else {
+              emptyEl.append(emptyDetailEl);
+            }
+          }
+        } else if (emptyDetailEl.parentNode === emptyEl) {
+          emptyDetailEl.remove();
+        }
+        while (emptyActionsEl.firstChild) emptyActionsEl.firstChild.remove();
+        const actionHandlers = {
+          'clear-search': clearCatalogueSearch,
+          'reset-filters': resetCatalogueFilters,
+          'open-settings': configurePreferences,
+          refresh: scanAllChats,
+        };
+        const buttons = [];
+        for (const action of descriptor.actions) {
+          const handler = actionHandlers[action.key];
+          if (!handler) continue;
+          const btn = textButton(action.label, action.title, handler, {
+            className: 'zapia-manager-empty-action',
+            focusKey: action.focusKey,
+          });
+          btn.dataset.emptyAction = action.key;
+          btn.disabled = busy;
+          emptyActionsEl.append(btn);
+          buttons.push(btn);
+        }
+        shell.emptyActionButtons = buttons;
+        if (buttons.length) {
+          if (emptyActionsEl.parentNode !== emptyEl) emptyEl.append(emptyActionsEl);
+        } else if (emptyActionsEl.parentNode === emptyEl) {
+          emptyActionsEl.remove();
+        }
+        shell.lastEmptyKey = emptyKey;
+      } else {
+        for (const btn of shell.emptyActionButtons) {
+          btn.disabled = busy;
+        }
+      }
       if (emptyEl.parentNode !== list) list.append(emptyEl);
       return;
     }
 
     if (emptyEl.parentNode === list) emptyEl.remove();
+    shell.emptyActionButtons = [];
+    shell.lastEmptyKey = null;
 
     const nextIds = new Set(chats.map((chat) => chat.id));
     for (const [id, record] of rowsById) {
@@ -8353,6 +8633,12 @@
     list.setAttribute('role', 'list');
     const empty = document.createElement('li');
     empty.className = 'zapia-manager-empty';
+    const emptyTitleEl = document.createElement('p');
+    emptyTitleEl.className = 'zapia-manager-empty-title';
+    const emptyDetailEl = document.createElement('p');
+    emptyDetailEl.className = 'zapia-manager-empty-detail';
+    const emptyActionsEl = document.createElement('div');
+    emptyActionsEl.className = 'zapia-manager-empty-actions';
 
     const actions = document.createElement('div');
     actions.className = 'zapia-manager-panel-actions';
@@ -8430,6 +8716,11 @@
       selectionCount,
       list,
       emptyEl: empty,
+      emptyTitleEl,
+      emptyDetailEl,
+      emptyActionsEl,
+      emptyActionButtons: [],
+      lastEmptyKey: null,
       actions,
       copyContextBtn,
       prefixOk,
@@ -8567,26 +8858,22 @@
     return shell;
   }
 
-  function formatSummaryText(shownCount) {
-    if (batchProgress) return `${batchProgress}…`;
-    if (chatScanRunning) return t('panel.loading');
-    if (selectedChatIds.size) {
-      return selectedChatIds.size === 1
-        ? t('panel.selectedOne')
-        : t('panel.selected', { count: selectedChatIds.size });
-    }
-    if (activeFilters.size || preferences.view.onlyUnprefixed || catalogueSearchQuery) {
-      return t('panel.filteredCount', { shown: shownCount, total: knownChats.length });
-    }
-    return String(knownChats.length);
-  }
-
   function updateBatchProgress() {
     if (!panelShell) {
       renderManagerPanel();
       return;
     }
-    const summaryText = formatSummaryText(panelShell.renderedChats.length);
+    const summaryText = formatPanelSummaryText({
+      batchProgress,
+      chatScanRunning,
+      selectedCount: selectedChatIds.size,
+      visibleCount: panelShell.renderedChats.length,
+      totalCount: knownChats.length,
+      activeFilters,
+      view: preferences.view,
+      searchQuery: catalogueSearchQuery,
+      translate: t,
+    });
     if (panelShell.lastSummaryText !== summaryText) {
       panelShell.summary.textContent = summaryText;
       panelShell.lastSummaryText = summaryText;
@@ -8686,7 +8973,17 @@
         shell.lastLocale = locale;
       }
 
-      const summaryText = formatSummaryText(chats.length);
+      const summaryText = formatPanelSummaryText({
+        batchProgress,
+        chatScanRunning,
+        selectedCount: selectedChatIds.size,
+        visibleCount: chats.length,
+        totalCount: knownChats.length,
+        activeFilters,
+        view: preferences.view,
+        searchQuery: catalogueSearchQuery,
+        translate: t,
+      });
       if (shell.lastSummaryText !== summaryText) {
         shell.summary.textContent = summaryText;
         shell.lastSummaryText = summaryText;
@@ -8831,6 +9128,9 @@
               record.open.disabled = locks.rowActionLocked;
               record.menu.disabled = locks.rowActionLocked;
             }
+          }
+          for (const btn of shell.emptyActionButtons) {
+            btn.disabled = busy;
           }
         }
         if (shell.lastWorkingChatId !== workingChatId) {
