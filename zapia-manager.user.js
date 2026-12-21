@@ -109,6 +109,7 @@
   const THREAD_CACHE_DB = 'basechatsbox';
   const THREAD_CACHE_STORE = 'box';
   const STALE_BACKUP_KEY = 'zapia_manager_stale_thread_backup_v1';
+  const BASE64_PATTERN = /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/;
   const REPLY_STATUS_DB = 'threadreplystatusbox';
 
   const CHAT_HEADER_BOTTOM = 70;
@@ -938,16 +939,47 @@
 
   let preferencesVersion = 0;
 
+  function isQuotaExceededError(error) {
+    if (!error) return false;
+    return (
+      error.name === 'QuotaExceededError'
+      || error.name === 'NS_ERROR_DOM_QUOTA_REACHED'
+      || error.code === 22
+      || error.code === 1014
+      || /quota/i.test(String(error.message ?? ''))
+    );
+  }
+
   function savePreferences(next, storage) {
-    preferences = loadPreferences({
+    const normalized = loadPreferences({
       getItem: () => JSON.stringify(next),
     });
-    preferencesVersion += 1;
 
-    storage.setItem(
-      PREFERENCES_STORAGE_KEY,
-      JSON.stringify(preferences),
-    );
+    try {
+      storage.setItem(
+        PREFERENCES_STORAGE_KEY,
+        JSON.stringify(normalized),
+      );
+    } catch (error) {
+      if (isQuotaExceededError(error)) {
+        return {
+          ok: false,
+          code: 'QUOTA_EXCEEDED',
+          error,
+          message: 'Browser storage is full. Clear the stale-cache backup in Zapia Manager settings and try saving again.',
+        };
+      }
+      return {
+        ok: false,
+        code: 'STORAGE_ERROR',
+        error,
+        message: `Could not save settings: ${error?.message || 'storage error'}.`,
+      };
+    }
+
+    preferences = normalized;
+    preferencesVersion += 1;
+    return { ok: true, preferences };
   }
 
   function shouldPassThroughShortcutKey(event) {
@@ -3042,7 +3074,7 @@
       .zapia-manager-panel-actions { flex: 0 0 auto; display: grid; grid-template-columns: 1fr 1fr; gap: 5px; padding: 8px; border-top: 1px solid #292b2b; font-size: 11px; }
       .zapia-manager-panel-actions button.is-danger { color: #f28b82; border-color: #7c3535; background: rgba(121, 0, 7, 0.22); }
       .zapia-manager-panel-actions button.is-danger:hover:not(:disabled) { background: rgba(121, 0, 7, 0.38); }
-      .zapia-manager-settings { z-index: 2147483647; inline-size: min(360px, calc(100vw - 32px)); border: 1px solid var(--zm-border-control); border-radius: 10px; background: var(--zm-surface); color: #f2f3f3; box-shadow: 0 16px 40px #0008; font: 14px/1.35 Inter, system-ui, sans-serif; }
+      .zapia-manager-settings { z-index: 2147483647; inline-size: min(360px, calc(100vw - 32px)); max-block-size: calc(100vh - 32px); overflow-y: auto; border: 1px solid var(--zm-border-control); border-radius: 10px; background: var(--zm-surface); color: #f2f3f3; box-shadow: 0 16px 40px #0008; font: 14px/1.35 Inter, system-ui, sans-serif; }
       .zapia-manager-settings::backdrop { background: #0009; }
       .zapia-manager-settings h2 { margin: 0 0 12px; font-size: 16px; }
       .zapia-manager-settings-fields { display: grid; gap: 10px; }
@@ -3065,6 +3097,11 @@
       .zapia-manager-settings-hidden-list { display: grid; gap: 6px; max-block-size: 140px; overflow: auto; }
       .zapia-manager-settings-hidden-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; font-size: 12px; padding: 3px 0; border-bottom: 1px dashed #2a2e2e; }
       .zapia-manager-settings-hidden-row span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-inline-size: 200px; }
+      .zapia-manager-settings-backup-section { margin-top: 14px; padding-top: 10px; border-top: 1px solid #373b3b; }
+      .zapia-manager-settings-backup-section h3 { margin: 0 0 6px; font-size: 13px; color: #f0b65a; }
+      .zapia-manager-settings-backup-summary { margin: 0 0 8px; font-size: 12px; color: #cbd4dc; line-height: 1.4; }
+      .zapia-manager-settings-backup-warning { margin: 0 0 8px; font-size: 12px; color: #ffd6d6; line-height: 1.4; padding: 6px 8px; border-radius: 5px; background: #3b1818; border: 1px solid #f28b82; }
+      .zapia-manager-settings-backup-actions { display: flex; flex-wrap: wrap; gap: 7px; }
       .zapia-manager-toast-region { position: fixed; z-index: 2147483647 !important; right: 16px; bottom: 16px; display: grid; gap: 6px; max-inline-size: min(340px, calc(100vw - 32px)); pointer-events: none; }
       .zapia-manager-toast-container {
         position: fixed; z-index: 2147483647 !important; right: 16px; bottom: 16px;
@@ -3373,6 +3410,17 @@
     readPendingThreadIdsFromDb,
     readStaleThreadTitles,
     removeStaleThreadsFromCacheWithDb,
+    bytesToBase64,
+    base64ToBytes,
+    formatBackupSize,
+    formatBackupTimestamp,
+    inspectStaleThreadBackup,
+    clearStaleThreadBackup,
+    restoreStaleThreadsToCacheWithDb,
+    buildStalePurgeDescription,
+    isQuotaExceededError,
+    savePreferences,
+    STALE_BACKUP_KEY,
     reconcileChatList,
     chatRangeIds,
     chatIdFromTitle,
@@ -5646,10 +5694,14 @@
 
         const wasSettingsTrigger = managed.getTrigger()?.classList?.contains('zapia-manager-settings-trigger');
 
-        savePreferences(
+        const saveResult = savePreferences(
           { ...preferences, prefixes, shortcuts, copy: { includeActivity: includeActivity.checked } },
           window.localStorage,
         );
+        if (!saveResult.ok) {
+          managed.announce(saveResult.message, 'error');
+          return;
+        }
 
         managed.close();
         mountControls();
@@ -5658,6 +5710,75 @@
         }
       },
     );
+
+    let backupSection = null;
+    const staleBackup = inspectStaleThreadBackup(window.localStorage);
+    if (staleBackup) {
+      backupSection = document.createElement('div');
+      backupSection.className = 'zapia-manager-settings-backup-section';
+
+      const backupTitle = document.createElement('h3');
+      backupTitle.textContent = 'Stale cache backup';
+
+      const backupSummary = document.createElement('p');
+      if (staleBackup.valid) {
+        backupSummary.className = 'zapia-manager-settings-backup-summary';
+        backupSummary.textContent = `Saved ${formatBackupTimestamp(staleBackup.savedAt)} · ${staleBackup.entryCount} chat${staleBackup.entryCount === 1 ? '' : 's'} · ${formatBackupSize(staleBackup.byteSize)}`;
+      } else {
+        backupSummary.className = 'zapia-manager-settings-backup-warning';
+        backupSummary.textContent = 'The stored stale-cache backup is corrupted or unreadable and cannot be restored. Clear it to free browser storage.';
+      }
+
+      const backupActions = document.createElement('div');
+      backupActions.className = 'zapia-manager-settings-backup-actions';
+
+      let restoreBackupBtn = null;
+      let clearBackupBtn = null;
+
+      restoreBackupBtn = textButton(
+        'Restore backup',
+        'Restore backed-up chats to this browser cache and reload',
+        async () => {
+          if (!staleBackup.valid || staleBackup.entryCount === 0) return;
+          const choice = await showConfirmDialog({
+            title: 'Restore stale-cache backup?',
+            description: `Restore ${staleBackup.entryCount} backed-up chat${staleBackup.entryCount === 1 ? '' : 's'} from ${formatBackupTimestamp(staleBackup.savedAt)} into this browser's Zapia cache and reload the page?`,
+            actions: [
+              { id: 'cancel', label: 'Cancel', title: 'Cancel backup restore', isCancel: true },
+              { id: 'restore', label: 'Restore backup', title: 'Restore backed-up chats and reload', variant: 'danger' },
+            ],
+          });
+          if (choice !== 'restore') return;
+
+          restoreBackupBtn.disabled = true;
+          clearBackupBtn.disabled = true;
+          try {
+            await restoreStaleThreadsFromBackup();
+          } catch (error) {
+            restoreBackupBtn.disabled = !staleBackup.valid || staleBackup.entryCount === 0;
+            clearBackupBtn.disabled = false;
+            managed.announce(`Could not restore backup: ${error?.message || 'unknown error'}`, 'error');
+            return;
+          }
+          window.location.reload();
+        },
+      );
+      restoreBackupBtn.disabled = !staleBackup.valid || staleBackup.entryCount === 0;
+
+      clearBackupBtn = textButton(
+        'Clear backup',
+        'Delete the stored stale-cache backup from browser storage',
+        () => {
+          clearStaleThreadBackup(window.localStorage);
+          backupSection.remove();
+          save.focus();
+          managed.announce('Cleared stale-cache backup from browser storage.', 'info');
+        },
+      );
+
+      backupActions.append(restoreBackupBtn, clearBackupBtn);
+      backupSection.append(backupTitle, backupSummary, backupActions);
+    }
 
     let hiddenSection = null;
     if (preferences.hiddenChats?.length) {
@@ -5674,7 +5795,11 @@
         applyUserContentLang(label);
         label.textContent = hidden.title || hidden.id;
         const restore = textButton('Restore', 'Make this chat visible in catalogue', () => {
-          unhideChat(hidden.id);
+          const result = unhideChat(hidden.id);
+          if (result && !result.ok) {
+            managed.announce(result.message, 'error');
+            return;
+          }
           row.remove();
           if (!hiddenList.children.length) hiddenSection.remove();
         });
@@ -5686,6 +5811,9 @@
 
     actions.append(cancel, save);
     dialog.append(heading, fields, feedback, actions);
+    if (backupSection) {
+      dialog.append(backupSection);
+    }
     if (hiddenSection) {
       dialog.append(hiddenSection);
     }
@@ -6378,11 +6506,12 @@
 
   function unhideChat(chatId) {
     const current = preferences.hiddenChats ?? [];
-    savePreferences(
+    const result = savePreferences(
       { ...preferences, hiddenChats: current.filter((c) => c.id !== chatId) },
       window.localStorage,
     );
-    renderManagerPanel();
+    if (result.ok) renderManagerPanel();
+    return result;
   }
 
   function recordUnavailableChatFailure(error, chat) {
@@ -8746,6 +8875,177 @@
     return btoa(binary);
   }
 
+  function base64ToBytes(base64) {
+    if (typeof base64 !== 'string' || !BASE64_PATTERN.test(base64)) {
+      throw new Error('Invalid base64 backup data.');
+    }
+    const binary = atob(base64);
+    const bytes = new Uint8Array(binary.length);
+    for (let i = 0; i < binary.length; i += 1) {
+      bytes[i] = binary.charCodeAt(i);
+    }
+    return bytes;
+  }
+
+  function formatBackupSize(bytes) {
+    const size = Math.max(0, Number(bytes) || 0);
+    if (size < 1024) return `${Math.round(size)} B`;
+    if (size < 1024 * 1024) return `${(size / 1024).toFixed(1)} KB`;
+    return `${(size / (1024 * 1024)).toFixed(2)} MB`;
+  }
+
+  function formatBackupTimestamp(isoString) {
+    const parsed = Date.parse(isoString);
+    if (!isoString || Number.isNaN(parsed)) return String(isoString ?? '');
+    try {
+      return new Date(parsed).toLocaleString();
+    } catch {
+      return String(isoString);
+    }
+  }
+
+  function inspectStaleThreadBackup(
+    storage = typeof window !== 'undefined' ? window.localStorage : null,
+    { backupKey = STALE_BACKUP_KEY } = {},
+  ) {
+    if (!storage || typeof storage.getItem !== 'function') return null;
+    let raw;
+    try {
+      raw = storage.getItem(backupKey);
+    } catch {
+      return {
+        exists: true,
+        valid: false,
+        savedAt: null,
+        entryCount: 0,
+        byteSize: 0,
+        entries: [],
+        error: 'The stored stale-cache backup could not be read.',
+      };
+    }
+    if (raw === null || raw === undefined) return null;
+
+    const rawText = String(raw);
+    const byteSize = typeof TextEncoder !== 'undefined'
+      ? new TextEncoder().encode(rawText).byteLength
+      : rawText.length;
+
+    try {
+      const parsed = JSON.parse(rawText);
+      if (
+        !parsed
+        || typeof parsed !== 'object'
+        || Array.isArray(parsed)
+        || typeof parsed.savedAt !== 'string'
+        || Number.isNaN(Date.parse(parsed.savedAt))
+        || !Array.isArray(parsed.entries)
+      ) {
+        return {
+          exists: true,
+          valid: false,
+          savedAt: null,
+          entryCount: 0,
+          byteSize,
+          entries: [],
+          error: 'The stored stale-cache backup is corrupted or unreadable.',
+        };
+      }
+
+      for (const entry of parsed.entries) {
+        if (
+          !entry
+          || typeof entry !== 'object'
+          || typeof entry.id !== 'string'
+          || !entry.id
+          || typeof entry.base64 !== 'string'
+          || !BASE64_PATTERN.test(entry.base64)
+        ) {
+          return {
+            exists: true,
+            valid: false,
+            savedAt: null,
+            entryCount: 0,
+            byteSize,
+            entries: [],
+            error: 'The stored stale-cache backup contains invalid chat records.',
+          };
+        }
+      }
+
+      return {
+        exists: true,
+        valid: true,
+        savedAt: parsed.savedAt,
+        entryCount: parsed.entries.length,
+        byteSize,
+        entries: parsed.entries,
+        error: null,
+      };
+    } catch {
+      return {
+        exists: true,
+        valid: false,
+        savedAt: null,
+        entryCount: 0,
+        byteSize,
+        entries: [],
+        error: 'The stored stale-cache backup is corrupted or unreadable.',
+      };
+    }
+  }
+
+  function clearStaleThreadBackup(
+    storage = typeof window !== 'undefined' ? window.localStorage : null,
+    { backupKey = STALE_BACKUP_KEY } = {},
+  ) {
+    if (!storage || typeof storage.removeItem !== 'function') return false;
+    storage.removeItem(backupKey);
+    return true;
+  }
+
+  async function restoreStaleThreadsToCacheWithDb(db, {
+    storage = typeof window !== 'undefined' ? window.localStorage : null,
+    storeName = THREAD_CACHE_STORE,
+    backupKey = STALE_BACKUP_KEY,
+  } = {}) {
+    const backup = inspectStaleThreadBackup(storage, { backupKey });
+    if (!backup) {
+      throw new Error('No stale-cache backup found.');
+    }
+    if (!backup.valid) {
+      throw new Error(backup.error || 'The stored stale-cache backup is corrupted or unreadable.');
+    }
+    const decoded = backup.entries.map((entry) => ({
+      id: entry.id,
+      bytes: base64ToBytes(entry.base64),
+    }));
+    await new Promise((resolve, reject) => {
+      const tx = db.transaction(storeName, 'readwrite');
+      const os = tx.objectStore(storeName);
+      for (const { id, bytes } of decoded) {
+        os.put(bytes, id);
+      }
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error || new Error('Failed to restore backup into Zapia cache.'));
+      tx.onabort = () => reject(tx.error || new Error('Backup restore transaction was aborted.'));
+    });
+    clearStaleThreadBackup(storage, { backupKey });
+    return { restoredCount: decoded.length };
+  }
+
+  async function restoreStaleThreadsFromBackup() {
+    return withThreadCache(THREAD_CACHE_DB, (db) => restoreStaleThreadsToCacheWithDb(db));
+  }
+
+  function buildStalePurgeDescription(count, existingBackup) {
+    const base = `${count} chat${count === 1 ? ' is' : 's are'} still listed by Zapia but ${count === 1 ? 'does' : 'do'} not exist on its servers. Removing ${count === 1 ? 'it' : 'them'} clears this browser's Zapia cache (a backup is kept in local storage) and reloads the page.`;
+    if (!existingBackup) return base;
+    if (existingBackup.valid) {
+      return `${base} Warning: a previous backup from ${formatBackupTimestamp(existingBackup.savedAt)} (${existingBackup.entryCount} chat${existingBackup.entryCount === 1 ? '' : 's'}) is already saved in local storage. Continuing will overwrite it.`;
+    }
+    return `${base} Warning: an unreadable backup is currently stored in local storage. Continuing will replace it.`;
+  }
+
   // Backs the raw entries up to localStorage first; nothing is deleted if that fails.
   async function removeStaleThreadsFromCacheWithDb(db, ids, {
     storage = typeof window !== 'undefined' ? window.localStorage : null,
@@ -8839,9 +9139,10 @@
       .map(({ id, title }) => title ?? `(title not found, id ${id.slice(-8)})`);
     const moreCount = Math.max(0, resolved.length - 12);
 
+    const existingBackup = inspectStaleThreadBackup(window.localStorage);
     const choice = await showConfirmDialog({
       title: 'Clean stale Zapia cache?',
-      description: `${ids.length} chat${ids.length === 1 ? ' is' : 's are'} still listed by Zapia but ${ids.length === 1 ? 'does' : 'do'} not exist on its servers. Removing ${ids.length === 1 ? 'it' : 'them'} clears this browser's Zapia cache (a backup is kept in local storage) and reloads the page.`,
+      description: buildStalePurgeDescription(ids.length, existingBackup),
       items,
       itemsMoreCount: moreCount,
       actions: [
@@ -8854,7 +9155,12 @@
     try {
       await removeStaleThreadsFromCache(ids);
     } catch (error) {
-      toast(`Could not clean the Zapia cache: ${error.message}`, 'error');
+      toast(
+        isQuotaExceededError(error)
+          ? 'Could not clean the Zapia cache: browser storage is full. Clear the existing backup in Zapia Manager settings and try again.'
+          : `Could not clean the Zapia cache: ${error.message}`,
+        'error',
+      );
       return;
     }
     window.location.reload();

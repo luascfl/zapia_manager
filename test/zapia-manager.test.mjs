@@ -1193,7 +1193,10 @@ test('validatePreferencesInput returns inline errors for invalid emojis or short
   );
 });
 
-function createMockIdbDatabase(initialEntries = new Map(), { storeName = 'box', hasStore = true } = {}) {
+function createMockIdbDatabase(
+  initialEntries = new Map(),
+  { storeName = 'box', hasStore = true, failReadwrite = null } = {},
+) {
   const data = new Map(initialEntries);
   const transactions = [];
   let closed = false;
@@ -1218,7 +1221,7 @@ function createMockIdbDatabase(initialEntries = new Map(), { storeName = 'box', 
         err.name = 'InvalidStateError';
         throw err;
       }
-      const txLog = { storeName: name, mode, gets: [], deletes: [], maxConcurrentGets: 0 };
+      const txLog = { storeName: name, mode, gets: [], puts: [], deletes: [], maxConcurrentGets: 0 };
       transactions.push(txLog);
       let pendingGets = 0;
       const tx = {
@@ -1257,6 +1260,12 @@ function createMockIdbDatabase(initialEntries = new Map(), { storeName = 'box', 
               });
               return req;
             },
+            put(value, key) {
+              txLog.puts.push({ key, value });
+              if (!failReadwrite) {
+                data.set(key, value);
+              }
+            },
             delete(key) {
               txLog.deletes.push(key);
               data.delete(key);
@@ -1266,6 +1275,11 @@ function createMockIdbDatabase(initialEntries = new Map(), { storeName = 'box', 
       };
       if (mode === 'readwrite') {
         queueMicrotask(() => {
+          if (failReadwrite) {
+            tx.error = failReadwrite;
+            tx.onerror?.();
+            return;
+          }
           tx.oncomplete?.();
         });
       }
@@ -5127,7 +5141,10 @@ test('60Hz streaming mutations through the tab-title observer trigger at most 4 
   }
 });
 
-function bootUserscriptHarness(chats, { listScroll = 0, fetchImpl = null, pathname = '/chat', setupDom = null } = {}) {
+function bootUserscriptHarness(
+  chats,
+  { listScroll = 0, fetchImpl = null, pathname = '/chat', setupDom = null, indexedDB: customIndexedDB = null } = {},
+) {
   const source = fs.readFileSync(new URL('../zapia-manager.user.js', import.meta.url), 'utf8');
   const metrics = {
     createdElements: 0,
@@ -5484,7 +5501,11 @@ function bootUserscriptHarness(chats, { listScroll = 0, fetchImpl = null, pathna
     queueMicrotask,
     getComputedStyle: () => ({ display: 'block', visibility: 'visible' }),
     fetch: fetchImpl ?? (async () => ({ ok: true, status: 200, json: async () => ({}), clone() { return this; } })),
-    indexedDB: { open: () => ({}) },
+    indexedDB: customIndexedDB ?? { open: () => ({}) },
+    TextEncoder,
+    TextDecoder,
+    atob,
+    btoa,
     console: { info() {}, warn() {}, error() {}, log() {} },
     navigator: { clipboard: { writeText: async () => {} } },
     history: { pushState() {} },
@@ -7415,3 +7436,330 @@ test('off-page rename refreshes target cursor only, native /label updates immedi
     sim.dispose();
   }
 });
+
+test('bytesToBase64 and base64ToBytes round-trip arbitrary binary payloads and reject invalid base64', () => {
+  const allBytes = new Uint8Array(256);
+  for (let i = 0; i < 256; i += 1) allBytes[i] = i;
+
+  const encoded = manager.bytesToBase64(allBytes);
+  const decoded = manager.base64ToBytes(encoded);
+  assert.ok(decoded instanceof Uint8Array);
+  assert.deepEqual([...decoded], [...allBytes]);
+
+  // Empty buffer round-trips cleanly
+  assert.deepEqual([...manager.base64ToBytes(manager.bytesToBase64(new Uint8Array(0)))], []);
+
+  // ArrayBuffer input round-trips cleanly
+  const slice = new Uint8Array([10, 20, 30, 40, 50]).subarray(1, 4);
+  assert.deepEqual([...manager.base64ToBytes(manager.bytesToBase64(slice))], [20, 30, 40]);
+
+  // Invalid base64 payloads throw
+  assert.throws(() => manager.base64ToBytes('not!valid!base64'), /Invalid base64/);
+  assert.throws(() => manager.base64ToBytes('abc'), /Invalid base64/);
+  assert.throws(() => manager.base64ToBytes(null), /Invalid base64/);
+});
+
+test('inspectStaleThreadBackup validates metadata, detects corrupted payloads, and clearStaleThreadBackup removes key', () => {
+  const store = new Map();
+  const storage = {
+    getItem: (key) => (store.has(key) ? store.get(key) : null),
+    setItem: (key, value) => store.set(key, String(value)),
+    removeItem: (key) => store.delete(key),
+  };
+
+  // Absent backup returns null
+  assert.equal(manager.inspectStaleThreadBackup(storage), null);
+
+  // Valid backup reports savedAt, entryCount, and approximate byte size
+  const payload = JSON.stringify({
+    savedAt: '2026-12-20T15:30:00.000Z',
+    entries: [
+      { id: 'thread-1', base64: manager.bytesToBase64(new Uint8Array([1, 2, 3])) },
+      { id: 'thread-2', base64: manager.bytesToBase64(new Uint8Array([4, 5, 6, 7])) },
+    ],
+  });
+  storage.setItem(manager.STALE_BACKUP_KEY, payload);
+
+  const valid = manager.inspectStaleThreadBackup(storage);
+  assert.equal(valid.exists, true);
+  assert.equal(valid.valid, true);
+  assert.equal(valid.savedAt, '2026-12-20T15:30:00.000Z');
+  assert.equal(valid.entryCount, 2);
+  assert.equal(valid.byteSize, new TextEncoder().encode(payload).byteLength);
+  assert.equal(valid.error, null);
+
+  // Clear backup removes STALE_BACKUP_KEY
+  assert.equal(manager.clearStaleThreadBackup(storage), true);
+  assert.equal(manager.inspectStaleThreadBackup(storage), null);
+
+  // Corrupted JSON is flagged as invalid while preserving exists=true
+  storage.setItem(manager.STALE_BACKUP_KEY, '{broken json');
+  const badJson = manager.inspectStaleThreadBackup(storage);
+  assert.equal(badJson.exists, true);
+  assert.equal(badJson.valid, false);
+  assert.ok(badJson.byteSize > 0);
+
+  // Invalid base64 inside entries is flagged as invalid
+  storage.setItem(manager.STALE_BACKUP_KEY, JSON.stringify({
+    savedAt: '2026-12-20T15:30:00.000Z',
+    entries: [{ id: 'thread-1', base64: '!!!invalid!!!' }],
+  }));
+  const badBase64 = manager.inspectStaleThreadBackup(storage);
+  assert.equal(badBase64.exists, true);
+  assert.equal(badBase64.valid, false);
+
+  // Invalid savedAt timestamp is flagged as invalid
+  storage.setItem(manager.STALE_BACKUP_KEY, JSON.stringify({
+    savedAt: 'not-a-date',
+    entries: [{ id: 'thread-1', base64: 'AQID' }],
+  }));
+  const badDate = manager.inspectStaleThreadBackup(storage);
+  assert.equal(badDate.exists, true);
+  assert.equal(badDate.valid, false);
+});
+
+test('restoreStaleThreadsToCacheWithDb restores entries in one readwrite transaction and clears backup only after commit', async () => {
+  const encoder = new TextEncoder();
+  const originalA = encoder.encode('chat-payload-alpha-\u0000\u00ff');
+  const originalB = new Uint8Array([0, 1, 2, 127, 128, 254, 255]);
+  const db = createMockIdbDatabase(new Map([
+    ['thread-a', originalA],
+    ['thread-b', originalB],
+  ]));
+
+  const store = new Map();
+  const storage = {
+    getItem: (key) => (store.has(key) ? store.get(key) : null),
+    setItem: (key, value) => store.set(key, String(value)),
+    removeItem: (key) => store.delete(key),
+  };
+
+  // Backup and delete via removeStaleThreadsFromCacheWithDb
+  await manager.removeStaleThreadsFromCacheWithDb(db, ['thread-a', 'thread-b'], { storage });
+  assert.equal(db._data.size, 0);
+  assert.ok(store.has(manager.STALE_BACKUP_KEY));
+
+  // Restore into a fresh DB and verify 1 readwrite transaction + exact byte fidelity + backup cleared after commit
+  const restoreDb = createMockIdbDatabase();
+  const result = await manager.restoreStaleThreadsToCacheWithDb(restoreDb, { storage });
+  assert.deepEqual(result, { restoredCount: 2 });
+  assert.equal(restoreDb._transactions.length, 1);
+  assert.equal(restoreDb._transactions[0].mode, 'readwrite');
+  assert.equal(restoreDb._transactions[0].puts.length, 2);
+  assert.deepEqual([...restoreDb._data.get('thread-a')], [...originalA]);
+  assert.deepEqual([...restoreDb._data.get('thread-b')], [...originalB]);
+  assert.equal(store.has(manager.STALE_BACKUP_KEY), false);
+
+  // If the readwrite transaction fails, STALE_BACKUP_KEY is NOT removed
+  storage.setItem(manager.STALE_BACKUP_KEY, JSON.stringify({
+    savedAt: '2026-12-20T15:30:00.000Z',
+    entries: [{ id: 'thread-a', base64: manager.bytesToBase64(originalA) }],
+  }));
+  const failingDb = createMockIdbDatabase(new Map(), {
+    failReadwrite: new Error('Disk write failed'),
+  });
+  await assert.rejects(
+    () => manager.restoreStaleThreadsToCacheWithDb(failingDb, { storage }),
+    /Disk write failed/,
+  );
+  assert.equal(store.has(manager.STALE_BACKUP_KEY), true);
+
+  // Corrupted backup rejects before opening any IndexedDB transaction
+  storage.setItem(manager.STALE_BACKUP_KEY, '{corrupted');
+  const untouchedDb = createMockIdbDatabase();
+  await assert.rejects(
+    () => manager.restoreStaleThreadsToCacheWithDb(untouchedDb, { storage }),
+    /corrupted|unreadable/i,
+  );
+  assert.equal(untouchedDb._transactions.length, 0);
+});
+
+test('buildStalePurgeDescription warns before overwriting an existing valid or corrupted backup', () => {
+  const noBackup = manager.buildStalePurgeDescription(3, null);
+  assert.match(noBackup, /3 chats are still listed/);
+  assert.doesNotMatch(noBackup, /Warning:/);
+
+  const validBackup = {
+    exists: true,
+    valid: true,
+    savedAt: '2026-12-20T15:30:00.000Z',
+    entryCount: 4,
+    byteSize: 2048,
+    entries: [],
+    error: null,
+  };
+  const withValid = manager.buildStalePurgeDescription(2, validBackup);
+  assert.match(withValid, /Warning: a previous backup from/);
+  assert.match(withValid, /4 chats/);
+  assert.match(withValid, /Continuing will overwrite it/);
+
+  const corruptedBackup = {
+    exists: true,
+    valid: false,
+    savedAt: null,
+    entryCount: 0,
+    byteSize: 42,
+    entries: [],
+    error: 'corrupted',
+  };
+  const withCorrupted = manager.buildStalePurgeDescription(1, corruptedBackup);
+  assert.match(withCorrupted, /Warning: an unreadable backup/);
+  assert.match(withCorrupted, /Continuing will replace it/);
+});
+
+test('savePreferences handles QuotaExceededError cleanly without throwing or mutating saved state', () => {
+  const quotaDomErr = new DOMException('Storage quota exceeded', 'QuotaExceededError');
+  const result = manager.savePreferences(
+    { prefixes: ['✔', '🟡'], copy: { includeActivity: true } },
+    {
+      setItem() {
+        throw quotaDomErr;
+      },
+    },
+  );
+  assert.equal(result.ok, false);
+  assert.equal(result.code, 'QUOTA_EXCEEDED');
+  assert.match(result.message, /storage is full/i);
+  assert.match(result.message, /stale-cache backup/i);
+
+  assert.equal(manager.isQuotaExceededError(quotaDomErr), true);
+  assert.equal(manager.isQuotaExceededError(new Error('QuotaExceededError')), true);
+  assert.equal(manager.isQuotaExceededError({ name: 'NS_ERROR_DOM_QUOTA_REACHED' }), true);
+  assert.equal(manager.isQuotaExceededError({ code: 22 }), true);
+  assert.equal(manager.isQuotaExceededError(new Error('Network error')), false);
+
+  const saved = new Map();
+  const okResult = manager.savePreferences(
+    { prefixes: ['✔', '🟡'], copy: { includeActivity: true } },
+    {
+      setItem(k, v) {
+        saved.set(k, v);
+      },
+    },
+  );
+  assert.equal(okResult.ok, true);
+  assert.equal(saved.size, 1);
+});
+
+test('Settings dialog renders Stale cache backup section conditionally, clears backup, handles corruption, restores to IDB, and handles QuotaExceededError', async () => {
+  const restoreDb = createMockIdbDatabase();
+  const mockIdb = {
+    open(name) {
+      const req = { result: null, error: null, onupgradeneeded: null, onsuccess: null, onerror: null };
+      queueMicrotask(() => {
+        if (name === 'basechatsbox') {
+          req.result = restoreDb;
+          req.onsuccess?.();
+        } else {
+          req.error = new Error(`Unexpected DB ${name}`);
+          req.onerror?.();
+        }
+      });
+      return req;
+    },
+  };
+
+  const env = bootUserscriptHarness(
+    [{ id: 'chat-1', threadId: 'thread-1', title: 'Sample Chat', pinned: false }],
+    { indexedDB: mockIdb },
+  );
+  let reloadCount = 0;
+  env.sandbox.location.reload = () => {
+    reloadCount += 1;
+  };
+
+  const clickEl = (el) => el.dispatchEvent({
+    type: 'click',
+    bubbles: true,
+    preventDefault() {},
+    stopPropagation() {},
+  });
+
+  const openSettings = () => {
+    const trigger = env.doc.querySelector('.zapia-manager-settings-trigger');
+    assert.ok(trigger, 'settings trigger must be mounted');
+    clickEl(trigger);
+    const dialog = env.doc.querySelector('dialog[open].zapia-manager-settings');
+    assert.ok(dialog, 'settings dialog must open');
+    return dialog;
+  };
+
+  try {
+    // 1. No backup -> backup section is omitted
+    let dialog = openSettings();
+    assert.equal(dialog.querySelector('.zapia-manager-settings-backup-section'), null);
+    dialog.close();
+
+    // 2. Corrupted backup -> warning shown, Restore backup disabled, Clear backup enabled and removes section
+    env.sandbox.localStorage.setItem(manager.STALE_BACKUP_KEY, '{corrupted-payload');
+    dialog = openSettings();
+    let backupSection = dialog.querySelector('.zapia-manager-settings-backup-section');
+    assert.ok(backupSection, 'backup section must render for corrupted backup');
+    assert.ok(backupSection.querySelector('.zapia-manager-settings-backup-warning'));
+    let backupButtons = backupSection.querySelectorAll('button');
+    const corruptedRestoreBtn = backupButtons.find((btn) => btn.textContent === 'Restore backup');
+    const corruptedClearBtn = backupButtons.find((btn) => btn.textContent === 'Clear backup');
+    assert.equal(corruptedRestoreBtn.disabled, true);
+    assert.equal(corruptedClearBtn.disabled, false);
+
+    clickEl(corruptedClearBtn);
+    assert.equal(env.sandbox.localStorage.getItem(manager.STALE_BACKUP_KEY), null);
+    assert.equal(dialog.querySelector('.zapia-manager-settings-backup-section'), null);
+    assert.match(dialog.querySelector('.zapia-manager-dialog-status').textContent, /Cleared stale-cache backup/i);
+    dialog.close();
+
+    // 3. Valid backup -> shows timestamp, chat count, size (no raw base64 or internal storage key), and QuotaExceededError keeps Settings open
+    const sampleBytes = new TextEncoder().encode('restored-chat-record');
+    const sampleBase64 = manager.bytesToBase64(sampleBytes);
+    env.sandbox.localStorage.setItem(manager.STALE_BACKUP_KEY, JSON.stringify({
+      savedAt: '2026-12-20T15:30:00.000Z',
+      entries: [{ id: 'stale-thread-9', base64: sampleBase64 }],
+    }));
+
+    dialog = openSettings();
+    backupSection = dialog.querySelector('.zapia-manager-settings-backup-section');
+    assert.ok(backupSection);
+    const summaryText = backupSection.querySelector('.zapia-manager-settings-backup-summary').textContent;
+    assert.match(summaryText, /1 chat/);
+    assert.match(summaryText, /\d+ B|KB|MB/);
+    assert.equal(summaryText.includes(sampleBase64), false, 'must not expose raw base64');
+    assert.equal(summaryText.includes(manager.STALE_BACKUP_KEY), false, 'must not expose internal storage key');
+
+    // Trigger QuotaExceededError on Save -> Settings stays open and announces actionable error
+    const originalSetItem = env.sandbox.localStorage.setItem;
+    env.sandbox.localStorage.setItem = () => {
+      throw new DOMException('Quota exceeded', 'QuotaExceededError');
+    };
+    const saveBtn = dialog.querySelector('.zapia-manager-settings-actions').querySelectorAll('button')
+      .find((btn) => btn.textContent === 'Save');
+    clickEl(saveBtn);
+    env.sandbox.localStorage.setItem = originalSetItem;
+
+    assert.equal(dialog.open, true, 'Settings dialog must remain open on QuotaExceededError');
+    assert.match(dialog.querySelector('.zapia-manager-dialog-alert').textContent, /storage is full/i);
+
+    // 4. Restore backup -> confirms with showConfirmDialog, restores into IDB, clears key, reloads page
+    backupButtons = backupSection.querySelectorAll('button');
+    const restoreBtn = backupButtons.find((btn) => btn.textContent === 'Restore backup');
+    assert.equal(restoreBtn.disabled, false);
+
+    clickEl(restoreBtn);
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    const confirmDialog = env.doc.querySelector('dialog[open].zapia-manager-confirm-dialog');
+    assert.ok(confirmDialog, 'Restore backup must open showConfirmDialog');
+    const confirmRestoreBtn = confirmDialog.querySelectorAll('button')
+      .find((btn) => btn.textContent === 'Restore backup');
+    assert.ok(confirmRestoreBtn);
+    clickEl(confirmRestoreBtn);
+
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    assert.equal(restoreDb._transactions.length, 1);
+    assert.equal(restoreDb._transactions[0].mode, 'readwrite');
+    assert.deepEqual([...restoreDb._data.get('stale-thread-9')], [...sampleBytes]);
+    assert.equal(env.sandbox.localStorage.getItem(manager.STALE_BACKUP_KEY), null);
+    assert.equal(reloadCount, 1);
+  } finally {
+    env.sandbox.__zapiaManager.dispose();
+  }
+});
+
