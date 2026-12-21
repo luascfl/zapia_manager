@@ -7415,3 +7415,481 @@ test('off-page rename refreshes target cursor only, native /label updates immedi
     sim.dispose();
   }
 });
+
+function createWaitForAndDeleteDialogHarness() {
+  const counters = {
+    getComputedStyle: 0,
+    getClientRects: 0,
+    descendantButtonQueries: 0,
+    rafScheduled: 0,
+    rafCancelled: 0,
+    timeoutScheduled: 0,
+    timeoutCancelled: 0,
+  };
+  const observers = [];
+  const frames = new Map();
+  const timeouts = new Map();
+  let nextId = 1;
+  let now = 0;
+
+  class MockElement {
+    constructor(tag, { role = null, textContent = '', ariaLabel = '', managed = false, visible = true, radixAlert = false } = {}) {
+      this.tagName = tag.toUpperCase();
+      this.nodeType = 1;
+      this.role = role;
+      this.textContent = textContent;
+      this.ariaLabel = ariaLabel;
+      this.managed = managed;
+      this.visible = visible;
+      this.radixAlert = radixAlert;
+      this.children = [];
+      this.parentElement = null;
+      this.style = {};
+    }
+
+    appendChild(child) {
+      child.parentElement = this;
+      this.children.push(child);
+      return child;
+    }
+
+    getAttribute(name) {
+      if (name === 'role') return this.role;
+      if (name === 'aria-label') return this.ariaLabel;
+      if (name === 'data-radix-alert-dialog-content') return this.radixAlert ? '' : null;
+      return null;
+    }
+
+    hasAttribute(name) {
+      return this.getAttribute(name) !== null;
+    }
+
+    closest(selector) {
+      if (selector === '[data-zapia-manager-control]') {
+        let cur = this;
+        while (cur) {
+          if (cur.managed) return cur;
+          cur = cur.parentElement;
+        }
+      }
+      return null;
+    }
+
+    getClientRects() {
+      counters.getClientRects += 1;
+      return this.visible ? [{ width: 120, height: 32 }] : [];
+    }
+
+    querySelectorAll(selector) {
+      if (selector === ':scope flt-semantics[role="button"]') {
+        counters.descendantButtonQueries += 1;
+        const out = [];
+        const walk = (node) => {
+          for (const child of node.children) {
+            if (child.tagName === 'FLT-SEMANTICS' && child.role === 'button') out.push(child);
+            walk(child);
+          }
+        };
+        walk(this);
+        return out;
+      }
+      if (selector === 'button, [role="button"], flt-semantics[role="button"]') {
+        const out = [];
+        const walk = (node) => {
+          for (const child of node.children) {
+            if (child.tagName === 'BUTTON' || child.role === 'button') out.push(child);
+            walk(child);
+          }
+        };
+        walk(this);
+        return out;
+      }
+      return [];
+    }
+
+    querySelector() { return null; }
+    addEventListener() {}
+    removeEventListener() {}
+  }
+
+  const htmlDialogs = [];
+  const semanticsNodes = [];
+
+  const documentObj = {
+    hidden: false,
+    documentElement: new MockElement('html'),
+    body: null,
+    head: new MockElement('head'),
+    activeElement: null,
+    title: 'Zapia',
+    querySelectorAll(selector) {
+      if (selector === 'dialog, [role="dialog"], [data-radix-alert-dialog-content]') {
+        return [...htmlDialogs];
+      }
+      if (selector === 'flt-semantics') {
+        return [...semanticsNodes];
+      }
+      return [];
+    },
+    querySelector() { return null; },
+    createElement(tag) { return new MockElement(tag); },
+    addEventListener() {},
+    removeEventListener() {},
+  };
+
+  class MockMutationObserver {
+    constructor(cb) {
+      this.cb = cb;
+      this.connected = false;
+      this.target = null;
+      this.options = null;
+      observers.push(this);
+    }
+
+    observe(target, options) {
+      this.connected = true;
+      this.target = target;
+      this.options = options;
+    }
+
+    disconnect() {
+      this.connected = false;
+    }
+  }
+
+  const storage = {
+    getItem() { return null; },
+    setItem() {},
+    removeItem() {},
+  };
+
+  const windowObj = {
+    location: { href: 'https://app.zapia.com/chat', origin: 'https://app.zapia.com', pathname: '/chat', search: '' },
+    document: documentObj,
+    localStorage: storage,
+    sessionStorage: storage,
+    navigator: { clipboard: { writeText: async () => {} } },
+    innerWidth: 1400,
+    innerHeight: 900,
+    Element: MockElement,
+    MutationObserver: MockMutationObserver,
+    AbortController,
+    DOMException,
+    URL,
+    Event: class {},
+    PopStateEvent: class {},
+    KeyboardEvent: class {},
+    console: { info() {}, warn() {}, error() {}, log() {} },
+    performance,
+    Date,
+    structuredClone,
+    queueMicrotask: () => {},
+    getComputedStyle(element) {
+      counters.getComputedStyle += 1;
+      return element.visible
+        ? { display: 'block', visibility: 'visible' }
+        : { display: 'none', visibility: 'hidden' };
+    },
+    setTimeout(fn, delay = 0) {
+      const id = nextId++;
+      counters.timeoutScheduled += 1;
+      timeouts.set(id, { fn, delay, runAt: now + delay });
+      return id;
+    },
+    clearTimeout(id) {
+      if (timeouts.delete(id)) counters.timeoutCancelled += 1;
+    },
+    setInterval() { return nextId++; },
+    clearInterval() {},
+    requestAnimationFrame(fn) {
+      const id = nextId++;
+      counters.rafScheduled += 1;
+      frames.set(id, fn);
+      return id;
+    },
+    cancelAnimationFrame(id) {
+      if (frames.delete(id)) counters.rafCancelled += 1;
+    },
+    addEventListener() {},
+    removeEventListener() {},
+  };
+  windowObj.window = windowObj;
+  windowObj.globalThis = windowObj;
+
+  const scriptSource = readFileSync(new URL('../zapia-manager.user.js', import.meta.url), 'utf8');
+  const instrumented = scriptSource.replace(
+    'window.__zapiaManager = Object.freeze({',
+    'window.__waitForTestHooks = { waitFor, nativeDeleteDialog, nativeDeleteDialogOpen, nativeDeleteConfirmAction, ownedFrames, ownedTimeouts, ownedObservers, pendingWork }; window.__zapiaManager = Object.freeze({',
+  );
+  vm.runInNewContext(instrumented, windowObj);
+
+  const flushFrames = () => {
+    const entries = [...frames.entries()];
+    frames.clear();
+    for (const [, fn] of entries) fn(now);
+  };
+
+  const advanceTime = (ms) => {
+    const target = now + ms;
+    while (true) {
+      let nextDue = Infinity;
+      let nextEntryId = null;
+      for (const [id, entry] of timeouts) {
+        if (entry.runAt <= target && entry.runAt < nextDue) {
+          nextDue = entry.runAt;
+          nextEntryId = id;
+        }
+      }
+      if (nextEntryId === null) break;
+      now = nextDue;
+      const entry = timeouts.get(nextEntryId);
+      timeouts.delete(nextEntryId);
+      entry.fn();
+    }
+    now = target;
+  };
+
+  const resetCounters = () => {
+    for (const key of Object.keys(counters)) counters[key] = 0;
+  };
+
+  return {
+    MockElement,
+    window: windowObj,
+    document: documentObj,
+    hooks: windowObj.__waitForTestHooks,
+    htmlDialogs,
+    semanticsNodes,
+    observers,
+    frames,
+    timeouts,
+    counters,
+    flushFrames,
+    advanceTime,
+    resetCounters,
+    dispose() {
+      windowObj.__zapiaManager.dispose();
+    },
+  };
+}
+
+test('waitFor coalesces 30 external mutation batches into one rAF check and ignores managed-control mutations', async () => {
+  const h = createWaitForAndDeleteDialogHarness();
+  try {
+    h.resetCounters();
+    let ready = false;
+    let findCalls = 0;
+
+    const promise = h.hooks.waitFor(() => {
+      findCalls += 1;
+      return ready ? 'found' : null;
+    }, 'coalesced test target', 5000);
+
+    // Immediate synchronous initial check runs once without frame delay.
+    assert.equal(findCalls, 1);
+    assert.equal(h.frames.size, 0);
+
+    const observer = h.observers.at(-1);
+    assert.equal(observer.connected, true);
+    assert.deepEqual([...observer.options.attributeFilter], ['aria-expanded', 'data-state', 'style', 'class']);
+
+    // Internal [data-zapia-manager-control] mutations must not schedule rAF or invoke find.
+    const managedRoot = new h.MockElement('div', { managed: true });
+    const managedChild = new h.MockElement('span');
+    managedRoot.appendChild(managedChild);
+    const externalParent = new h.MockElement('div');
+
+    observer.cb([
+      { type: 'attributes', target: managedChild, attributeName: 'style' },
+      { type: 'childList', target: externalParent, addedNodes: [managedRoot], removedNodes: [] },
+    ]);
+    assert.equal(h.frames.size, 0);
+    assert.equal(h.counters.rafScheduled, 0);
+    assert.equal(findCalls, 1);
+
+    // A burst of 30 synchronous external mutation batches schedules exactly one rAF check.
+    const externalNode = new h.MockElement('flt-semantics');
+    for (let i = 0; i < 30; i += 1) {
+      observer.cb([{ type: 'attributes', target: externalNode, attributeName: 'style' }]);
+    }
+    assert.equal(findCalls, 1, 'find must not run synchronously on mutation batches');
+    assert.equal(h.counters.rafScheduled, 1, '30 batches must coalesce into a single rAF');
+    assert.equal(h.frames.size, 1);
+
+    // First frame runs find once (still not ready), allowing a subsequent burst to schedule again.
+    h.flushFrames();
+    assert.equal(findCalls, 2);
+    assert.equal(h.frames.size, 0);
+
+    // Second burst resolves on next frame.
+    ready = true;
+    for (let i = 0; i < 10; i += 1) {
+      observer.cb([{ type: 'attributes', target: externalNode, attributeName: 'class' }]);
+    }
+    assert.equal(h.counters.rafScheduled, 2);
+    h.flushFrames();
+
+    const result = await promise;
+    assert.equal(result, 'found');
+    assert.equal(findCalls, 3);
+    assert.equal(observer.connected, false);
+    assert.equal(h.hooks.ownedFrames.size, 0);
+    assert.equal(h.hooks.ownedObservers.has(observer), false);
+    assert.equal(h.hooks.pendingWork.size, 0);
+  } finally {
+    h.dispose();
+  }
+});
+
+test('waitFor uses later fallback when document.hidden is true and cleans up pending frame/timer on timeout and abort', async () => {
+  const h = createWaitForAndDeleteDialogHarness();
+  try {
+    h.resetCounters();
+    h.document.hidden = true;
+    let ready = false;
+    let findCalls = 0;
+
+    const hiddenPromise = h.hooks.waitFor(() => {
+      findCalls += 1;
+      return ready ? 'resolved-hidden' : null;
+    }, 'hidden tab target', 5000);
+
+    const observer = h.observers.at(-1);
+    const externalNode = new h.MockElement('flt-semantics');
+    ready = true;
+
+    // Multiple mutations while hidden coalesce into one fallback timer and zero rAF calls.
+    for (let i = 0; i < 10; i += 1) {
+      observer.cb([{ type: 'attributes', target: externalNode, attributeName: 'style' }]);
+    }
+    assert.equal(h.counters.rafScheduled, 0, 'must not schedule rAF when document.hidden is true');
+    assert.equal(findCalls, 1);
+
+    // Advance short timer without flushing any rAF frames.
+    h.advanceTime(60);
+    assert.equal(await hiddenPromise, 'resolved-hidden');
+    assert.equal(findCalls, 2);
+    assert.equal(observer.connected, false);
+
+    // Timeout cleans up a pending rAF scheduled right before timeout fires.
+    h.document.hidden = false;
+    h.resetCounters();
+    const timeoutPromise = h.hooks.waitFor(() => null, 'missing widget', 100);
+    const timeoutObserver = h.observers.at(-1);
+    timeoutObserver.cb([{ type: 'attributes', target: externalNode, attributeName: 'style' }]);
+    assert.equal(h.frames.size, 1);
+    assert.equal(h.hooks.ownedFrames.size, 1);
+
+    h.advanceTime(100);
+    await assert.rejects(timeoutPromise, /Zapia did not render missing widget/);
+    assert.equal(h.frames.size, 0, 'pending rAF must be cancelled on timeout');
+    assert.equal(h.hooks.ownedFrames.size, 0);
+    assert.equal(timeoutObserver.connected, false);
+
+    // Abort (disposeRuntime) cancels pending rAF and rejects with AbortError.
+    const abortPromise = h.hooks.waitFor(() => null, 'aborted widget', 5000);
+    const abortObserver = h.observers.at(-1);
+    abortObserver.cb([{ type: 'attributes', target: externalNode, attributeName: 'style' }]);
+    assert.equal(h.frames.size, 1);
+
+    h.dispose();
+    await assert.rejects(abortPromise, (err) => err?.name === 'AbortError');
+    assert.equal(h.frames.size, 0, 'pending rAF must be cancelled on abort');
+    assert.equal(h.hooks.ownedFrames.size, 0);
+    assert.equal(abortObserver.connected, false);
+  } finally {
+    h.dispose();
+  }
+});
+
+test('nativeDeleteDialog performs zero layout reads or button queries on 999 non-matching flt-semantics nodes and detects HTML and PT/EN Flutter dialogs', () => {
+  const h = createWaitForAndDeleteDialogHarness();
+  try {
+    // Populate 999 non-matching flt-semantics nodes (651 groups + 348 buttons).
+    for (let i = 0; i < 651; i += 1) {
+      h.semanticsNodes.push(new h.MockElement('flt-semantics', {
+        role: 'group',
+        textContent: `Conversation row ${i}`,
+      }));
+    }
+    for (let i = 0; i < 348; i += 1) {
+      const btn = new h.MockElement('flt-semantics', {
+        role: 'button',
+        textContent: `Button ${i}`,
+      });
+      h.semanticsNodes[i % 651].appendChild(btn);
+      h.semanticsNodes.push(btn);
+    }
+
+    h.resetCounters();
+    assert.equal(h.hooks.nativeDeleteDialog(), null);
+    assert.equal(h.hooks.nativeDeleteDialogOpen(), false);
+    assert.equal(h.hooks.nativeDeleteConfirmAction(), null);
+    assert.equal(h.counters.getComputedStyle, 0, 'must not call getComputedStyle on non-matching nodes');
+    assert.equal(h.counters.getClientRects, 0, 'must not call getClientRects on non-matching nodes');
+    assert.equal(h.counters.descendantButtonQueries, 0, 'must not query descendant buttons on non-matching nodes');
+
+    // Hidden Flutter delete dialog triggers isVisible once and skips descendant button queries.
+    const hiddenPtDialog = new h.MockElement('flt-semantics', {
+      role: 'group',
+      textContent: 'Excluir conversa? Excluir Cancelar',
+      visible: false,
+    });
+    hiddenPtDialog.appendChild(new h.MockElement('flt-semantics', { role: 'button', textContent: 'Cancelar' }));
+    hiddenPtDialog.appendChild(new h.MockElement('flt-semantics', { role: 'button', textContent: 'Excluir' }));
+    h.semanticsNodes.push(hiddenPtDialog);
+
+    h.resetCounters();
+    assert.equal(h.hooks.nativeDeleteDialog(), null);
+    assert.equal(h.counters.getComputedStyle, 1);
+    assert.equal(h.counters.descendantButtonQueries, 0);
+
+    // Visible Portuguese Flutter delete dialog is detected with minimal layout reads.
+    const ptDialog = new h.MockElement('flt-semantics', {
+      role: 'group',
+      textContent: 'Excluir conversa? Tem certeza? Cancelar Excluir',
+    });
+    const ptCancel = new h.MockElement('flt-semantics', { role: 'button', textContent: 'Cancelar' });
+    const ptConfirm = new h.MockElement('flt-semantics', { role: 'button', textContent: 'Excluir' });
+    ptDialog.appendChild(ptCancel);
+    ptDialog.appendChild(ptConfirm);
+    h.semanticsNodes.push(ptDialog);
+
+    h.resetCounters();
+    assert.equal(h.hooks.nativeDeleteDialog(), ptDialog);
+    assert.equal(h.hooks.nativeDeleteDialogOpen(), true);
+    assert.equal(h.hooks.nativeDeleteConfirmAction(), ptConfirm);
+    assert.equal(h.counters.descendantButtonQueries, 3, 'one query per call only on the matching visible dialog');
+
+    // Visible English Flutter delete dialog is also detected.
+    h.semanticsNodes.pop();
+    const enDialog = new h.MockElement('flt-semantics', {
+      role: 'group',
+      textContent: 'Delete conversation? Cancel Delete',
+    });
+    const enCancel = new h.MockElement('flt-semantics', { role: 'button', textContent: 'Cancel' });
+    const enConfirm = new h.MockElement('flt-semantics', { role: 'button', textContent: 'Delete' });
+    enDialog.appendChild(enCancel);
+    enDialog.appendChild(enConfirm);
+    h.semanticsNodes.push(enDialog);
+
+    assert.equal(h.hooks.nativeDeleteDialog(), enDialog);
+    assert.equal(h.hooks.nativeDeleteConfirmAction(), enConfirm);
+
+    // HTML <dialog> fast path takes precedence over Flutter semantics scan.
+    const htmlDialog = new h.MockElement('dialog', {
+      textContent: 'Delete conversation? Are you sure?',
+    });
+    const htmlConfirm = new h.MockElement('button', { textContent: 'Delete' });
+    htmlDialog.appendChild(htmlConfirm);
+    h.htmlDialogs.push(htmlDialog);
+
+    h.resetCounters();
+    assert.equal(h.hooks.nativeDeleteDialog(), htmlDialog);
+    assert.equal(h.hooks.nativeDeleteConfirmAction(), htmlConfirm);
+    assert.equal(h.counters.descendantButtonQueries, 0, 'HTML dialog fast path skips Flutter semantics scan');
+  } finally {
+    h.dispose();
+  }
+});
+
