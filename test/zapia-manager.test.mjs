@@ -5127,14 +5127,17 @@ test('60Hz streaming mutations through the tab-title observer trigger at most 4 
   }
 });
 
-function bootUserscriptHarness(chats, { listScroll = 0, fetchImpl = null, pathname = '/chat', setupDom = null } = {}) {
-  const source = fs.readFileSync(new URL('../zapia-manager.user.js', import.meta.url), 'utf8');
+function bootUserscriptHarness(chats, { listScroll = 0, fetchImpl = null, pathname = '/chat', setupDom = null, transformSource = null } = {}) {
+  let source = fs.readFileSync(new URL('../zapia-manager.user.js', import.meta.url), 'utf8');
+  if (typeof transformSource === 'function') source = transformSource(source);
   const metrics = {
     createdElements: 0,
     removedElements: 0,
     listenersAttached: 0,
     replaceChildrenCalls: 0,
+    insertBeforeCalls: 0,
     nfdCalls: 0,
+    intlCanonicalLocalesCalls: 0,
     focusCalls: 0,
     setSelectionRangeCalls: 0,
   };
@@ -5197,6 +5200,26 @@ function bootUserscriptHarness(chats, { listScroll = 0, fetchImpl = null, pathna
     constructor(text) { super(3); this.nodeValue = String(text); }
     get textContent() { return this.nodeValue; }
     set textContent(v) { this.nodeValue = String(v); }
+  }
+
+  class MockDocumentFragment extends MockNode {
+    constructor() { super(11); }
+    append(...nodes) {
+      for (const node of nodes) {
+        if (node && node.nodeType === 11) {
+          this.append(...[...node.childNodes]);
+          continue;
+        }
+        const child = typeof node === 'string' ? new MockText(node) : node;
+        if (child.parentNode) child.remove();
+        child.parentNode = this;
+        this.childNodes.push(child);
+      }
+    }
+    appendChild(node) {
+      this.append(node);
+      return node;
+    }
   }
 
   function matchesSimple(el, sel) {
@@ -5312,6 +5335,15 @@ function bootUserscriptHarness(chats, { listScroll = 0, fetchImpl = null, pathna
     }
     append(...nodes) {
       for (const node of nodes) {
+        if (node && node.nodeType === 11) {
+          const moved = [...node.childNodes];
+          node.childNodes = [];
+          for (const child of moved) {
+            child.parentNode = this;
+            this.childNodes.push(child);
+          }
+          continue;
+        }
         const child = typeof node === 'string' ? new MockText(node) : node;
         if (child.parentNode) child.remove();
         child.parentNode = this;
@@ -5319,6 +5351,19 @@ function bootUserscriptHarness(chats, { listScroll = 0, fetchImpl = null, pathna
       }
     }
     insertBefore(node, ref) {
+      metrics.insertBeforeCalls += 1;
+      if (node && node.nodeType === 11) {
+        const moved = [...node.childNodes];
+        node.childNodes = [];
+        const insertIdx = ref ? this.childNodes.indexOf(ref) : -1;
+        for (let i = 0; i < moved.length; i += 1) {
+          const child = moved[i];
+          child.parentNode = this;
+          if (insertIdx < 0) this.childNodes.push(child);
+          else this.childNodes.splice(insertIdx + i, 0, child);
+        }
+        return node;
+      }
       if (node.parentNode) {
         const oldIdx = node.parentNode.childNodes.indexOf(node);
         if (oldIdx >= 0) node.parentNode.childNodes.splice(oldIdx, 1);
@@ -5424,6 +5469,7 @@ function bootUserscriptHarness(chats, { listScroll = 0, fetchImpl = null, pathna
     _listeners: docListeners,
     createElement(tag) { metrics.createdElements += 1; return new MockElement(tag); },
     createTextNode(text) { return new MockText(text); },
+    createDocumentFragment() { return new MockDocumentFragment(); },
     querySelector(sel) { return this.documentElement.querySelector(sel); },
     querySelectorAll(sel) { return this.documentElement.querySelectorAll(sel); },
     addEventListener(type, fn) {
@@ -5453,6 +5499,29 @@ function bootUserscriptHarness(chats, { listScroll = 0, fetchImpl = null, pathna
     removeItem: (k) => { map.delete(k); },
   });
 
+  let nowMs = 0;
+  let nextTimerId = 1;
+  const timeouts = new Map();
+  const advanceTimers = (ms) => {
+    const target = nowMs + ms;
+    while (true) {
+      let nextDue = Infinity;
+      let dueId = null;
+      for (const [id, entry] of timeouts) {
+        if (entry.runAt <= target && entry.runAt < nextDue) {
+          nextDue = entry.runAt;
+          dueId = id;
+        }
+      }
+      if (dueId === null) break;
+      nowMs = nextDue;
+      const entry = timeouts.get(dueId);
+      timeouts.delete(dueId);
+      entry.fn();
+    }
+    nowMs = target;
+  };
+
   const sandbox = {
     window: null,
     document: doc,
@@ -5475,8 +5544,14 @@ function bootUserscriptHarness(chats, { listScroll = 0, fetchImpl = null, pathna
     MutationObserver: class { observe() {} disconnect() {} },
     WheelEvent: class { constructor(t, o) { this.type = t; Object.assign(this, o); } },
     PopStateEvent: class { constructor(t, o) { this.type = t; Object.assign(this, o); } },
-    setTimeout: () => 1,
-    clearTimeout: () => {},
+    setTimeout(fn, delay = 0) {
+      const id = nextTimerId++;
+      timeouts.set(id, { fn, delay, runAt: nowMs + delay });
+      return id;
+    },
+    clearTimeout(id) {
+      timeouts.delete(id);
+    },
     setInterval: () => 1,
     clearInterval: () => {},
     requestAnimationFrame: () => 1,
@@ -5502,10 +5577,18 @@ function bootUserscriptHarness(chats, { listScroll = 0, fetchImpl = null, pathna
       if (form === 'NFD') __onNfd();
       return __origNormalize.call(this, form);
     };
-  `, Object.assign(ctx, { __onNfd: () => { metrics.nfdCalls += 1; } }));
+    const __origGetCanonicalLocales = Intl.getCanonicalLocales;
+    Intl.getCanonicalLocales = function(...args) {
+      __onCanonicalLocales();
+      return __origGetCanonicalLocales.apply(this, args);
+    };
+  `, Object.assign(ctx, {
+    __onNfd: () => { metrics.nfdCalls += 1; },
+    __onCanonicalLocales: () => { metrics.intlCanonicalLocalesCalls += 1; },
+  }));
 
   vm.runInContext(source, ctx);
-  return { doc, sandbox, metrics, resetMetrics };
+  return { doc, sandbox, metrics, resetMetrics, timeouts, advanceTimers };
 }
 
 test('persistent panel shell reconciles keyed rows without replaceChildren or per-row listeners', async () => {
@@ -5576,6 +5659,8 @@ test('persistent panel shell reconciles keyed rows without replaceChildren or pe
     searchInput.selectionStart = 5;
     searchInput.selectionEnd = 5;
     searchInput.dispatchEvent({ type: 'input', bubbles: true });
+    assert.equal(panel.querySelector('.zapia-manager-search-clear').hidden, false);
+    env.advanceTimers(150);
     await Promise.resolve(); // flush microtasks to verify no focus-restoration microtask ran
 
     assert.equal(panel.querySelector('.zapia-manager-search-input'), searchInput);
@@ -5593,16 +5678,19 @@ test('persistent panel shell reconciles keyed rows without replaceChildren or pe
     env.resetMetrics();
     searchInput.value = 'clinico #12';
     searchInput.dispatchEvent({ type: 'input', bubbles: true });
+    env.advanceTimers(150);
     assert.equal(panel.querySelector('[data-chat-id="chat-12"]'), row12);
     assert.equal(env.metrics.replaceChildrenCalls, 0);
     assert.equal(env.metrics.createdElements, 0);
     assert.equal(env.metrics.listenersAttached, 0);
     assert.equal(env.metrics.nfdCalls, 1);
 
-    // Escape clears search without replaceChildren while keeping the persistent search input mounted
+    // Escape clears search without replaceChildren or recreating pooled row elements while keeping the persistent search input mounted
     env.resetMetrics();
     searchInput.dispatchEvent({ type: 'keydown', key: 'Escape', bubbles: true });
     assert.equal(env.metrics.replaceChildrenCalls, 0);
+    assert.equal(env.metrics.createdElements, 0);
+    assert.equal(env.metrics.intlCanonicalLocalesCalls, 0);
     assert.equal(panel.querySelector('.zapia-manager-search-input'), searchInput);
     assert.equal(searchInput.value, '');
     assert.equal(panel.querySelectorAll('.zapia-manager-chat-option').length, 500);
@@ -6085,6 +6173,7 @@ test('pruneHiddenSelection shows warning toast with working Undo across filter, 
     const searchInput = panel.querySelector('.zapia-manager-search-input');
     searchInput.value = 'Agent B';
     searchInput.dispatchEvent({ type: 'input', bubbles: true });
+    env.advanceTimers(150);
     assert.equal(panel.querySelectorAll('.zapia-manager-chat-option').length, 1);
     assert.equal(panel.querySelector('.zapia-manager-selection-count').textContent, '1 selected');
     toast = env.doc.querySelector('.zapia-manager-toast-warning');
@@ -7413,5 +7502,183 @@ test('off-page rename refreshes target cursor only, native /label updates immedi
     assert.ok(sim.api.getKnownChats().some((chat) => chat.title === 'Updated Page 6'));
   } finally {
     sim.dispose();
+  }
+});
+
+test('debounced search, base catalogue cache, and rowPool recreate 0 elements and 0 Intl.getCanonicalLocales calls at 1000 chats', () => {
+  const chats = Array.from({ length: 1000 }, (_, i) => ({
+    id: `chat-${i}`,
+    title: i % 3 === 0 ? `✅ [10${i}] Projeto Alpha #${i}` : i % 3 === 1 ? `🟡 Agente Beta #${i}` : `Conversa Geral #${i}`,
+    pinned: i < 2,
+    threadId: `thread-${i}`,
+  }));
+  const env = bootUserscriptHarness(chats, {
+    transformSource: (src) => src
+      .replace(
+        'function excludeHiddenChats(chats, hiddenChats = preferences.hiddenChats) {',
+        'function excludeHiddenChats(chats, hiddenChats = preferences.hiddenChats) { (globalThis.__testCounters ??= { excludeHiddenChats: 0, catalogueView: 0 }).excludeHiddenChats += 1;',
+      )
+      .replace(
+        'function catalogueView(chats, filters, prefixes, view) {',
+        'function catalogueView(chats, filters, prefixes, view) { (globalThis.__testCounters ??= { excludeHiddenChats: 0, catalogueView: 0 }).catalogueView += 1;',
+      ),
+  });
+  const counters = env.sandbox.__testCounters;
+  try {
+    const panel = env.doc.querySelector('[data-zapia-manager-panel]');
+    const searchInput = panel.querySelector('.zapia-manager-search-input');
+    const clearBtn = panel.querySelector('.zapia-manager-search-clear');
+    assert.equal(panel.querySelectorAll('.zapia-manager-chat-option').length, 1000);
+    const initialRow0 = panel.querySelector('[data-chat-id="chat-0"]');
+    const initialRow500 = panel.querySelector('[data-chat-id="chat-500"]');
+    const initialRow999 = panel.querySelector('[data-chat-id="chat-999"]');
+    assert.equal(clearBtn.hidden, true);
+
+    // Rapid typing coalesces into a single filter/render pass while clearBtn reveals immediately
+    searchInput.focus();
+    env.resetMetrics();
+    counters.excludeHiddenChats = 0;
+    counters.catalogueView = 0;
+    for (const partial of ['p', 'pr', 'pro', 'proj', 'proje', 'projeto alpha #999']) {
+      searchInput.value = partial;
+      searchInput.dispatchEvent({ type: 'input', bubbles: true });
+      assert.equal(clearBtn.hidden, false);
+      env.advanceTimers(30);
+    }
+    // Before debounce settles, list is still untouched
+    assert.equal(panel.querySelectorAll('.zapia-manager-chat-option').length, 1000);
+    assert.equal(env.metrics.nfdCalls, 0);
+
+    // Advance past 120ms debounce: runs exactly once, skipping excludeHiddenChats and catalogueView
+    env.advanceTimers(120);
+    assert.equal(panel.querySelectorAll('.zapia-manager-chat-option').length, 1);
+    assert.equal(panel.querySelector('[data-chat-id="chat-999"]'), initialRow999);
+    assert.equal(env.metrics.nfdCalls, 1);
+    assert.equal(env.metrics.createdElements, 0);
+    assert.equal(env.metrics.intlCanonicalLocalesCalls, 0);
+    assert.equal(counters.excludeHiddenChats, 0);
+    assert.equal(counters.catalogueView, 0);
+
+    // Queue another debounced keystroke, then press Escape immediately: cancels debounce and restores all 1000 pooled rows with 0 created elements
+    searchInput.value = 'projeto alpha #99';
+    searchInput.dispatchEvent({ type: 'input', bubbles: true });
+    env.resetMetrics();
+    searchInput.dispatchEvent({ type: 'keydown', key: 'Escape', bubbles: true });
+    assert.equal(searchInput.value, '');
+    assert.equal(clearBtn.hidden, true);
+    assert.equal(env.doc.activeElement, searchInput);
+    assert.equal(panel.querySelectorAll('.zapia-manager-chat-option').length, 1000);
+    assert.equal(panel.querySelector('[data-chat-id="chat-0"]'), initialRow0);
+    assert.equal(panel.querySelector('[data-chat-id="chat-500"]'), initialRow500);
+    assert.equal(panel.querySelector('[data-chat-id="chat-999"]'), initialRow999);
+    assert.equal(env.metrics.createdElements, 0);
+    assert.equal(env.metrics.intlCanonicalLocalesCalls, 0);
+    assert.equal(counters.excludeHiddenChats, 0);
+    assert.equal(counters.catalogueView, 0);
+    // DocumentFragment batches consecutive insertions before chat-999 into <= 2 insertBefore calls
+    assert.ok(env.metrics.insertBeforeCalls <= 2, `expected <= 2 batched insertBefore calls, got ${env.metrics.insertBeforeCalls}`);
+
+    // Advancing timers after Escape must not re-apply the cancelled debounced query
+    env.advanceTimers(200);
+    assert.equal(panel.querySelectorAll('.zapia-manager-chat-option').length, 1000);
+
+    // Narrow search again, then click clear button while another keystroke is pending
+    searchInput.value = '#500';
+    searchInput.dispatchEvent({ type: 'input', bubbles: true });
+    env.advanceTimers(150);
+    assert.equal(panel.querySelectorAll('.zapia-manager-chat-option').length, 1);
+
+    searchInput.value = '#50';
+    searchInput.dispatchEvent({ type: 'input', bubbles: true });
+    env.resetMetrics();
+    clearBtn.dispatchEvent({ type: 'click', bubbles: true });
+    assert.equal(searchInput.value, '');
+    assert.equal(clearBtn.hidden, true);
+    assert.equal(env.doc.activeElement, searchInput);
+    assert.equal(panel.querySelectorAll('.zapia-manager-chat-option').length, 1000);
+    assert.equal(env.metrics.createdElements, 0);
+    assert.equal(env.metrics.intlCanonicalLocalesCalls, 0);
+    env.advanceTimers(200);
+    assert.equal(panel.querySelectorAll('.zapia-manager-chat-option').length, 1000);
+  } finally {
+    env.sandbox.__zapiaManager.dispose();
+  }
+});
+
+test('pooled rows render updated title, unread, pending, active, and selection state when restored and evict removed/hidden chats', () => {
+  const chats = [
+    { id: 'chat-1', title: 'Alpha Chat', pinned: false, threadId: 'thread-1' },
+    { id: 'chat-2', title: 'Beta Chat', pinned: false, threadId: 'thread-2' },
+    { id: 'chat-3', title: 'Gamma Chat', pinned: false, threadId: 'thread-3' },
+    { id: 'chat-4', title: 'Delta Chat', pinned: false, threadId: 'thread-4' },
+  ];
+  const env = bootUserscriptHarness(chats, {
+    transformSource: (src) => src.replace(
+      'dispose: disposeRuntime,',
+      `dispose: disposeRuntime,
+      __testState: () => ({
+        panelShell,
+        setKnownChats,
+        hideChat,
+        setActive: (id) => { activeCatalogueId = id; },
+        setUnread: (threadId, count) => { unreadByThreadId.set(threadId, count); unreadVersion += 1; },
+        setPending: (threadId, flag) => { if (flag) pendingThreadIds.add(threadId); else pendingThreadIds.delete(threadId); pendingVersion += 1; },
+        selectChat: (id) => { selectedChatIds.add(id); },
+        renderManagerPanel,
+        removeManagerPanel,
+      }),`,
+    ),
+  });
+  try {
+    const api = env.sandbox.__zapiaManager.__testState();
+    const panel = env.doc.querySelector('[data-zapia-manager-panel]');
+    const searchInput = panel.querySelector('.zapia-manager-search-input');
+    const row2 = panel.querySelector('[data-chat-id="chat-2"]');
+    assert.ok(row2);
+
+    // Filter to Alpha Chat so chat-2, chat-3, chat-4 move into rowPool
+    searchInput.value = 'Alpha';
+    searchInput.dispatchEvent({ type: 'input', bubbles: true });
+    env.advanceTimers(150);
+    assert.equal(panel.querySelectorAll('.zapia-manager-chat-option').length, 1);
+    assert.equal(api.panelShell.rowPool.has('chat-2'), true);
+    assert.equal(api.panelShell.rowPool.has('chat-3'), true);
+    assert.equal(api.panelShell.rowPool.has('chat-4'), true);
+
+    // Evict chat-3 by removing from knownChats, and chat-4 by hiding it
+    api.setKnownChats([
+      chats[0],
+      { id: 'chat-2', title: 'Beta Updated', pinned: false, threadId: 'thread-2' },
+      chats[3],
+    ]);
+    assert.equal(api.panelShell.rowPool.has('chat-3'), false, 'chat removed from knownChats must be evicted from rowPool');
+    api.hideChat('chat-4', 'Delta Chat');
+    assert.equal(api.panelShell.rowPool.has('chat-4'), false, 'chat moved to hiddenChats must be evicted from rowPool');
+
+    // Mutate chat-2 while still detached in rowPool: unread, pending, active, selection
+    api.setUnread('thread-2', 7);
+    api.setPending('thread-2', true);
+    api.setActive('chat-2');
+    api.selectChat('chat-2');
+
+    // Clear search: chat-2 reuses exact pooled <li> node with all patched fields
+    searchInput.dispatchEvent({ type: 'keydown', key: 'Escape', bubbles: true });
+    const restoredRow2 = panel.querySelector('[data-chat-id="chat-2"]');
+    assert.equal(restoredRow2, row2);
+    assert.equal(restoredRow2.querySelector('.zapia-manager-chat-title').textContent, 'Beta Updated');
+    assert.equal(restoredRow2.querySelector('.zapia-manager-unread span[aria-hidden="true"]').textContent, '7');
+    assert.ok(restoredRow2.querySelector('.zapia-manager-pending'));
+    assert.equal(restoredRow2.classList.contains('is-current'), true);
+    assert.equal(restoredRow2.querySelector('.zapia-manager-chat-title').getAttribute('aria-current'), 'page');
+    assert.equal(restoredRow2.querySelector('input[type="checkbox"]').checked, true);
+
+    // Queue a debounced search and tear down panel: timer must be cancelled
+    searchInput.value = 'Beta';
+    searchInput.dispatchEvent({ type: 'input', bubbles: true });
+    const timersBeforeTeardown = env.timeouts.size;
+    api.removeManagerPanel();
+    assert.ok(env.timeouts.size < timersBeforeTeardown, 'removeManagerPanel must cancel pending search debounce timer');
+  } finally {
+    env.sandbox.__zapiaManager.dispose();
   }
 });
