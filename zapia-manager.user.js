@@ -1984,12 +1984,15 @@
     feedback.append(statusNode, alertNode);
 
     let trigger = null;
+    let shouldRestoreFocus = true;
 
     dialog.addEventListener(
       'close',
       () => {
         dialog.remove();
-        focusIfAvailable(trigger, doc);
+        if (shouldRestoreFocus) {
+          focusIfAvailable(trigger, doc);
+        }
       },
       { once: true },
     );
@@ -2014,11 +2017,13 @@
         clearLiveRegion(dialog);
       },
       open() {
+        shouldRestoreFocus = true;
         trigger = doc.activeElement ?? null;
         doc.body.append(dialog);
         dialog.showModal();
       },
-      close() {
+      close({ restoreFocus = true } = {}) {
+        shouldRestoreFocus = Boolean(restoreFocus);
         dialog.close();
       },
     };
@@ -3127,7 +3132,7 @@
         const overflowBtn = makeButton(
           overflowLabel,
           'Open notification history',
-          () => openDrawer({ focusOnOpen: true, opener: overflowBtn }),
+          () => openDrawer({ focusOnOpen: true, trigger: overflowBtn }),
         );
         overflowBtn.classList.add('zapia-manager-toast-overflow');
         const dismissAllBtn = makeButton('Dismiss all', 'Dismiss all active notifications', dismissAll);
@@ -3508,6 +3513,7 @@
       ) {
         return;
       }
+      if (target?.closest?.('.zapia-manager-view-options-notifications')) return;
       if (target?.closest?.('.zapia-manager-toast-overflow')) return;
       closeDrawer({ restoreFocus: false });
     }
@@ -3550,15 +3556,6 @@
       drawer.style.top = `${top}px`;
     }
 
-    function resolveDrawerRestoreTarget(opener) {
-      if (opener?.isConnected) return opener;
-      const overflowTrigger = doc.querySelector('.zapia-manager-toast-overflow');
-      if (overflowTrigger?.isConnected) return overflowTrigger;
-      const settingsTrigger = doc.querySelector('.zapia-manager-settings-trigger');
-      if (settingsTrigger?.isConnected) return settingsTrigger;
-      return null;
-    }
-
     function closeDrawer({ restoreFocus = false } = {}) {
       detachDrawerDocumentListeners();
       const previousTrigger = drawerTrigger;
@@ -3575,17 +3572,21 @@
       }
     }
 
-    function openDrawer({ focusOnOpen = true, opener = null } = {}) {
+    function openDrawer({ focusOnOpen = true, trigger = null, returnFocusTo = null, opener = null } = {}) {
       if (isDisposed() || !doc?.body) return;
+      const explicitTrigger = returnFocusTo ?? trigger ?? opener ?? null;
       if (drawerOpen) {
-        renderDrawer();
+        if (explicitTrigger) {
+          drawerTrigger = explicitTrigger;
+          lastDrawerOpener = explicitTrigger.isConnected ? explicitTrigger : null;
+        }
+        renderDrawer({ focusOnOpen });
         return;
       }
-      const candidateOpener = opener ?? (
-        doc.activeElement && doc.activeElement !== doc.body ? doc.activeElement : null
-      );
+      const active = doc.activeElement ?? null;
+      const candidateOpener = explicitTrigger ?? (active && active !== doc.body ? active : null);
       lastDrawerOpener = candidateOpener?.isConnected ? candidateOpener : null;
-      drawerTrigger = lastDrawerOpener;
+      drawerTrigger = candidateOpener;
       drawerOpen = true;
       attachDrawerDocumentListeners();
       renderDrawer({ focusOnOpen });
@@ -3719,11 +3720,11 @@
       }
     }
 
-    function toggleDrawer() {
+    function toggleDrawer(options = {}) {
       if (drawerOpen) {
         closeDrawer({ restoreFocus: true });
       } else {
-        openDrawer({ focusOnOpen: true });
+        openDrawer({ focusOnOpen: true, ...options });
       }
     }
 
@@ -3863,6 +3864,7 @@
       .zapia-manager-view-options input { flex: 0 0 auto; inline-size: 14px; block-size: 14px; margin: 0; accent-color: #32bfa6; }
       .zapia-manager-view-options-note { margin: 4px 0 3px; color: #a4abaa; font-size: 11px; line-height: 1.3; }
       .zapia-manager-view-options-note[hidden] { display: none; }
+      .zapia-manager-view-options-notifications { display: block; inline-size: 100%; margin: 6px 0 4px; text-align: left; font-size: 11px; min-block-size: 26px; padding: 4px 8px; }
       .zapia-manager-selection-bar {
         flex: 0 0 auto; display: flex; align-items: center; justify-content: space-between; gap: 8px;
         padding: 4px 12px; border-bottom: 1px solid #292b2b; background: var(--zm-surface-elevated);
@@ -3948,7 +3950,8 @@
       .zapia-manager-dialog-status.zapia-manager-toast-warning:not(:empty) { background: #3a2e12; border-color: #f0b65a; }
       .zapia-manager-dialog-alert { color: #ffd6d6; font-weight: 600; }
       .zapia-manager-dialog-alert:not(:empty) { padding: 6px 8px; border-radius: 5px; background: #3b1818; border: 1px solid #f28b82; }
-      .zapia-manager-settings-actions { display: flex; justify-content: flex-end; gap: 7px; margin-top: 14px; }
+      .zapia-manager-settings-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; align-items: center; gap: 7px; margin-top: 14px; }
+      .zapia-manager-settings-notifications { justify-self: start; font-size: 12px; }
       .zapia-manager-settings-hidden-section { margin-top: 14px; padding-top: 10px; border-top: 1px solid #373b3b; }
       .zapia-manager-settings-hidden-section h3 { margin: 0 0 8px; font-size: 13px; color: #f0b65a; }
       .zapia-manager-settings-hidden-list { display: grid; gap: 6px; max-block-size: 140px; overflow: auto; }
@@ -5540,6 +5543,24 @@
     return isEnabledButton(semanticAction) ? semanticAction : null;
   }
 
+  function formatNotificationHistoryLabel(count) {
+    return count > 0 ? `Notification history (${count})` : 'Notification history';
+  }
+
+  function syncViewOptionsNotificationButton(shell = panelShell) {
+    if (!shell?.viewOptionsNotificationsBtn) return;
+    const { historyCount, drawerOpen } = notificationCenter.getState();
+    const label = formatNotificationHistoryLabel(historyCount);
+    if (shell.lastNotificationHistoryLabel !== label) {
+      shell.viewOptionsNotificationsBtn.textContent = label;
+      shell.lastNotificationHistoryLabel = label;
+    }
+    const expanded = String(Boolean(drawerOpen));
+    if (shell.viewOptionsNotificationsBtn.getAttribute('aria-expanded') !== expanded) {
+      shell.viewOptionsNotificationsBtn.setAttribute('aria-expanded', expanded);
+    }
+  }
+
   const notificationCenter = createNotificationCenter({
     doc: document,
     win: window,
@@ -5561,6 +5582,9 @@
         },
         window.localStorage,
       );
+    },
+    onStateChange: () => {
+      syncViewOptionsNotificationButton();
     },
     protectSurface: (element) => protectManagedSurface(element),
     setTimeoutFn: (callback, delay) => later(callback, delay),
@@ -6740,6 +6764,27 @@
     const actions = document.createElement('div');
     actions.className = 'zapia-manager-settings-actions';
 
+    const notificationHistoryBtn = textButton(
+      formatNotificationHistoryLabel(notificationCenter.getState().historyCount),
+      'Open notification history',
+      () => {
+        const dialogTrigger = managed.getTrigger();
+        const returnFocusTarget = (
+          dialogTrigger
+          && dialogTrigger !== document.body
+          && dialogTrigger.isConnected
+        )
+          ? dialogTrigger
+          : document.querySelector('.zapia-manager-settings-trigger');
+        managed.close({ restoreFocus: false });
+        notificationCenter.openDrawer({
+          focusOnOpen: true,
+          trigger: returnFocusTarget,
+        });
+      },
+      { className: 'zapia-manager-settings-notifications' },
+    );
+
     const cancel = textButton(
       t('settings.cancel'),
       t('settings.cancelTooltip'),
@@ -6908,6 +6953,7 @@
       hiddenSection.append(hiddenTitle, hiddenList);
     }
 
+    fields.append(notificationHistoryBtn);
     actions.append(cancel, save);
     dialog.append(heading, fields, feedback, actions);
     if (backupSection) {
@@ -8734,7 +8780,22 @@
     viewOptionsNote.className = 'zapia-manager-view-options-note';
     viewOptionsNote.textContent = 'Priority sorting pauses while Plain is active.';
     viewOptionsNote.hidden = !preferences.view.onlyUnprefixed;
-    advanced.append(viewOptionsNote);
+    const initialHistoryLabel = formatNotificationHistoryLabel(notificationCenter.getState().historyCount);
+    const viewOptionsNotificationsBtn = textButton(
+      initialHistoryLabel,
+      'Open notification history',
+      () => notificationCenter.openDrawer({
+        focusOnOpen: true,
+        trigger: viewOptionsNotificationsBtn,
+      }),
+      {
+        className: 'zapia-manager-view-options-notifications',
+        focusKey: 'view:notifications',
+      },
+    );
+    viewOptionsNotificationsBtn.setAttribute('aria-controls', notificationCenter.DRAWER_ID);
+    viewOptionsNotificationsBtn.setAttribute('aria-expanded', String(Boolean(notificationCenter.getState().drawerOpen)));
+    advanced.append(viewOptionsNote, viewOptionsNotificationsBtn);
 
     const selectionBar = document.createElement('div');
     selectionBar.className = 'zapia-manager-selection-bar';
@@ -8834,6 +8895,8 @@
       advancedTitle,
       viewOptionControls,
       viewOptionsNote,
+      viewOptionsNotificationsBtn,
+      lastNotificationHistoryLabel: initialHistoryLabel,
       selectionBar,
       selectAllCheckbox,
       selectionCount,
@@ -9229,6 +9292,7 @@
         shell.viewOptionsNote.hidden = !preferences.view.onlyUnprefixed;
         shell.lastViewOptionsKey = viewOptionsKey;
       }
+      syncViewOptionsNotificationButton(shell);
 
       // Chat list section
       const workingChatId = activeRowAction?.chatId ?? null;

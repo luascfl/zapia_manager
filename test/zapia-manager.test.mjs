@@ -6379,6 +6379,25 @@ function bootUserscriptHarness(
       if (!docListeners.has(type)) docListeners.set(type, []);
       docListeners.get(type).push(fn);
     },
+    removeEventListener(type, fn) {
+      const list = docListeners.get(type);
+      if (!list) return;
+      const idx = list.indexOf(fn);
+      if (idx >= 0) list.splice(idx, 1);
+    },
+    dispatchEvent(event) {
+      const evt = {
+        target: this.body,
+        defaultPrevented: false,
+        preventDefault() { this.defaultPrevented = true; },
+        stopPropagation() {},
+        ...event,
+      };
+      for (const fn of [...(docListeners.get(evt.type) ?? [])]) {
+        fn(evt);
+      }
+      return !evt.defaultPrevented;
+    },
   };
   doc.documentElement.append(doc.head, doc.body);
   if (typeof setupDom === 'function') setupDom(doc);
@@ -8407,6 +8426,152 @@ test('off-page rename refreshes target cursor only, native /label updates immedi
     assert.ok(sim.api.getKnownChats().some((chat) => chat.title === 'Updated Page 6'));
   } finally {
     sim.dispose();
+  }
+});
+
+test('notification drawer tracks explicit trigger, falls back to settings trigger when disconnected, and caps history at 50', () => {
+  const doc = createFakeDom();
+  const clock = createFakeClock();
+  const settingsTrigger = doc.createElement('button');
+  settingsTrigger.className = 'zapia-manager-settings-trigger';
+  const viewTrigger = doc.createElement('button');
+  viewTrigger.className = 'zapia-manager-view-options-notifications';
+  const ephemeralTrigger = doc.createElement('button');
+  ephemeralTrigger.className = 'zapia-manager-temp-trigger';
+  const outside = doc.createElement('div');
+  doc.body.append(settingsTrigger, viewTrigger, ephemeralTrigger, outside);
+
+  const center = manager.createNotificationCenter({
+    doc,
+    setTimeoutFn: clock.setTimeout,
+    clearTimeoutFn: clock.clearTimeout,
+    now: clock.now,
+  });
+
+  center.mount();
+  for (let i = 1; i <= 55; i += 1) {
+    center.notify(`Notice #${i}`, i % 3 === 0 ? 'warning' : 'info');
+  }
+  assert.equal(center.getState().historyCount, 50);
+
+  // Explicit trigger restores focus on Close and Escape and is ignored on pointerdown
+  center.openDrawer({ focusOnOpen: true, trigger: viewTrigger });
+  const { drawerElement } = center.getRegions();
+  assert.equal(drawerElement.querySelectorAll('.zapia-manager-drawer-item').length, 50);
+  doc.dispatch('pointerdown', { target: viewTrigger });
+  assert.equal(center.getState().drawerOpen, true);
+  doc.dispatch('keydown', { key: 'Escape' });
+  assert.equal(center.getState().drawerOpen, false);
+  assert.equal(doc.activeElement, viewTrigger);
+
+  // With no active toasts, a disconnected invoking trigger falls back to .zapia-manager-settings-trigger
+  center.dismissAll();
+  center.openDrawer({ focusOnOpen: true, returnFocusTo: ephemeralTrigger });
+  ephemeralTrigger.remove();
+  const closeBtn = center.getRegions().drawerElement.querySelector('.zapia-manager-drawer-close');
+  closeBtn.click();
+  assert.equal(center.getState().drawerOpen, false);
+  assert.equal(doc.activeElement, settingsTrigger);
+
+  // Outside pointerdown closes drawer without stealing focus
+  center.openDrawer({ focusOnOpen: true, trigger: viewTrigger });
+  doc.dispatch('pointerdown', { target: outside });
+  assert.equal(center.getState().drawerOpen, false);
+
+  center.dispose();
+});
+
+test('View Options and Settings Notification history actions open drawer with zero toasts, sync count, and restore focus', () => {
+  const chats = [
+    { id: 'chat-1', threadId: 'thread-1', title: 'Alpha chat', pinned: false },
+    { id: 'chat-2', threadId: 'thread-2', title: 'Beta chat', pinned: false },
+  ];
+  const env = bootUserscriptHarness(chats);
+  try {
+    const { doc } = env;
+    const panel = doc.querySelector('[data-zapia-manager-panel]');
+    assert.ok(panel);
+
+    // Sidebar header keeps only Settings and Minimize (no bell trigger)
+    assert.equal(panel.querySelector('.zapia-manager-notifications-trigger'), null);
+    const settingsTrigger = panel.querySelector('.zapia-manager-settings-trigger');
+    assert.ok(settingsTrigger);
+    assert.ok(panel.querySelector('.zapia-manager-minimize-trigger'));
+
+    // Zero toasts active: View Options exposes Notification history button
+    assert.equal(doc.querySelector('.zapia-manager-toast-controls'), null);
+    const viewOptionsBtn = panel.querySelector('.zapia-manager-view-options-notifications');
+    assert.ok(viewOptionsBtn);
+    assert.equal(viewOptionsBtn.textContent, 'Notification history');
+    assert.equal(viewOptionsBtn.getAttribute('aria-expanded'), 'false');
+
+    // Clicking View Options button opens drawer with zero toasts and focuses first enabled control
+    viewOptionsBtn.focus();
+    viewOptionsBtn.dispatchEvent({ type: 'click', bubbles: true });
+    let drawer = doc.querySelector('.zapia-manager-notification-drawer');
+    assert.ok(drawer);
+    assert.equal(viewOptionsBtn.getAttribute('aria-expanded'), 'true');
+    const toggleSwitch = drawer.querySelector('.zapia-manager-auto-hide-switch');
+    assert.equal(doc.activeElement, toggleSwitch);
+
+    // Escape closes drawer and returns focus to View Options button
+    doc.dispatchEvent({ type: 'keydown', key: 'Escape', bubbles: true });
+    assert.equal(doc.querySelector('.zapia-manager-notification-drawer'), null);
+    assert.equal(viewOptionsBtn.getAttribute('aria-expanded'), 'false');
+    assert.equal(doc.activeElement, viewOptionsBtn);
+
+    // Trigger a real notice via row menu Hide chat -> View Options button count updates live
+    const firstRow = panel.querySelector('.zapia-manager-chat-option');
+    const menuBtn = firstRow.querySelector('.zapia-manager-chat-menu');
+    menuBtn.dispatchEvent({ type: 'click', bubbles: true });
+    const rowMenu = doc.querySelector('.zapia-manager-row-menu');
+    assert.ok(rowMenu);
+    const hideBtn = rowMenu.querySelectorAll('button').find((btn) => btn.textContent.includes('Hide'));
+    assert.ok(hideBtn);
+    hideBtn.dispatchEvent({ type: 'click', bubbles: true });
+
+    // Only 1 toast is active (no toast overflow controls), yet View Options shows updated count (1)
+    assert.equal(doc.querySelector('.zapia-manager-toast-controls'), null);
+    assert.equal(viewOptionsBtn.textContent, 'Notification history (1)');
+
+    // Open Settings dialog from sidebar Settings trigger
+    settingsTrigger.focus();
+    settingsTrigger.dispatchEvent({ type: 'click', bubbles: true });
+    const settingsDialog = doc.querySelector('dialog[open].zapia-manager-settings');
+    assert.ok(settingsDialog);
+    const settingsHistoryBtn = settingsDialog.querySelector('.zapia-manager-settings-notifications');
+    assert.ok(settingsHistoryBtn);
+    assert.equal(settingsHistoryBtn.textContent, 'Notification history (1)');
+
+    // Clicking Notification history inside Settings closes modal dialog and opens drawer
+    settingsHistoryBtn.dispatchEvent({ type: 'click', bubbles: true });
+    assert.equal(doc.querySelector('dialog[open]'), null);
+    drawer = doc.querySelector('.zapia-manager-notification-drawer');
+    assert.ok(drawer);
+    assert.equal(drawer.querySelectorAll('.zapia-manager-drawer-item').length, 1);
+
+    // Clear history inside drawer resets View Options button label back to 'Notification history'
+    const clearBtn = drawer.querySelector('.zapia-manager-drawer-clear');
+    assert.equal(clearBtn.disabled, false);
+    clearBtn.dispatchEvent({ type: 'click', bubbles: true });
+    assert.equal(viewOptionsBtn.textContent, 'Notification history');
+
+    // Escape closes drawer opened from Settings and restores focus to .zapia-manager-settings-trigger
+    doc.dispatchEvent({ type: 'keydown', key: 'Escape', bubbles: true });
+    assert.equal(doc.querySelector('.zapia-manager-notification-drawer'), null);
+    assert.equal(doc.activeElement, settingsTrigger);
+
+    // Outside click dismisses drawer opened from Settings
+    settingsTrigger.focus();
+    settingsTrigger.dispatchEvent({ type: 'click', bubbles: true });
+    const secondDialog = doc.querySelector('dialog[open].zapia-manager-settings');
+    assert.ok(secondDialog);
+    secondDialog.querySelector('.zapia-manager-settings-notifications').dispatchEvent({ type: 'click', bubbles: true });
+    assert.ok(doc.querySelector('.zapia-manager-notification-drawer'));
+    doc.dispatchEvent({ type: 'pointerdown', target: doc.body, bubbles: true });
+    assert.equal(doc.querySelector('.zapia-manager-notification-drawer'), null);
+  } finally {
+    env.sandbox.__ZAPIA_MANAGER_DISPOSE__?.();
   }
 });
 
