@@ -1127,6 +1127,80 @@ test('deletion is offered only when the server answers 404 for the chat', () => 
   assert.equal(manager.shouldOfferChatDeletion(undefined), false);
 });
 
+test('toastDurationForKind keeps warning and error notices open for 10 seconds and info notices for 4.5 seconds', () => {
+  assert.equal(manager.toastDurationForKind('info'), 4500);
+  assert.equal(manager.toastDurationForKind('warning'), 10000);
+  assert.equal(manager.toastDurationForKind('error'), 10000);
+});
+
+test('deleteConfirmationSpec builds clear single-chat and batch confirmation copy', () => {
+  assert.deepEqual(manager.deleteConfirmationSpec(['Weekly sync']), {
+    title: 'Delete chat?',
+    message: 'This permanently removes this chat from Zapia and cannot be undone.',
+    items: ['Weekly sync'],
+  });
+
+  assert.deepEqual(manager.deleteConfirmationSpec(['Weekly sync', 'Project roadmap', 'Draft notes']), {
+    title: 'Delete 3 selected chats?',
+    message: 'This permanently removes these chats from Zapia and cannot be undone.',
+    items: ['Weekly sync', 'Project roadmap', 'Draft notes'],
+  });
+});
+
+test('writeClipboardText uses navigator.clipboard first and falls back to execCommand copy when clipboard rejects', async () => {
+  const written = [];
+  await manager.writeClipboardText('hello', {
+    clipboard: { writeText: async (value) => { written.push(value); } },
+    doc: null,
+  });
+  assert.deepEqual(written, ['hello']);
+
+  const events = [];
+  const fakeTextarea = {
+    value: '',
+    style: { cssText: '' },
+    setAttribute: (name, value) => events.push(['attr', name, value]),
+    select: () => events.push(['select', fakeTextarea.value]),
+    remove: () => events.push(['remove']),
+  };
+  const openDialog = {
+    append: (el) => events.push(['append-dialog', el === fakeTextarea]),
+  };
+  const fakeDoc = {
+    body: { append: () => events.push(['append-body']) },
+    querySelector: (selector) => (selector === 'dialog[open]' ? openDialog : null),
+    createElement: (tag) => {
+      assert.equal(tag, 'textarea');
+      return fakeTextarea;
+    },
+    execCommand: (cmd) => {
+      events.push(['execCommand', cmd]);
+      return true;
+    },
+  };
+
+  await manager.writeClipboardText('fallback text', {
+    clipboard: { writeText: async () => { throw new Error('NotAllowedError'); } },
+    doc: fakeDoc,
+  });
+
+  assert.deepEqual(events, [
+    ['attr', 'aria-hidden', 'true'],
+    ['append-dialog', true],
+    ['select', 'fallback text'],
+    ['execCommand', 'copy'],
+    ['remove'],
+  ]);
+
+  await assert.rejects(
+    () => manager.writeClipboardText('fail', {
+      clipboard: { writeText: async () => { throw new Error('NotAllowedError'); } },
+      doc: { ...fakeDoc, execCommand: () => false },
+    }),
+    /Clipboard unavailable/,
+  );
+});
+
 test('formatProgressBanner reports scan counts, per-page copy progress, batch progress, and row actions', () => {
   assert.deepEqual(manager.formatProgressBanner(), {
     visible: false,
@@ -3681,6 +3755,55 @@ test('notification center mounts persistent empty polite and assertive live regi
   assert.equal(toastStack.children.length, 1);
   clock.advance(1);
   assert.equal(toastStack.children.length, 0);
+});
+
+test('notification center renders toast action buttons and caps visible cards at MAX_VISIBLE_TOASTS', async () => {
+  const doc = createFakeDom();
+  const clock = createFakeClock();
+  const center = manager.createNotificationCenter({
+    doc,
+    setTimeoutFn: clock.setTimeout,
+    clearTimeoutFn: clock.clearTimeout,
+    now: clock.now,
+  });
+
+  center.mount();
+  let retried = 0;
+  let copied = 0;
+  center.notify('Could not delete chat.', 'warning', {
+    actions: [
+      {
+        label: 'Retry',
+        tone: 'warning',
+        dismissOnClick: true,
+        onClick: () => { retried += 1; },
+      },
+      {
+        label: 'Copy diagnostic',
+        onClick: () => { copied += 1; },
+      },
+    ],
+  });
+
+  const { toastStack } = center.getRegions();
+  const actionButtons = toastStack.children[0].findAll((el) => el.classList.contains('zapia-manager-toast-action'));
+  assert.deepEqual(actionButtons.map((btn) => btn.textContent), ['Retry', 'Copy diagnostic']);
+  assert.equal(actionButtons[0].classList.contains('zapia-manager-toast-action-warning'), true);
+
+  actionButtons[1].click();
+  assert.equal(copied, 1);
+  assert.equal(toastStack.children.length, 1);
+
+  actionButtons[0].click();
+  assert.equal(retried, 1);
+  assert.equal(toastStack.children.length, 0);
+
+  for (let i = 1; i <= 6; i += 1) {
+    center.notify(`Stacked notice ${i}`, 'info');
+  }
+  const visibleToasts = toastStack.children.filter((el) => el.classList.contains('zapia-manager-toast'));
+  assert.equal(visibleToasts.length, manager.MAX_VISIBLE_TOASTS);
+  assert.equal(center.getHistory().length, 7);
 });
 
 test('info and copy notices default to auto-hide, respond immediately to Auto-hide toggle, and pause on hover/focus', () => {

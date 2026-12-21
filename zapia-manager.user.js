@@ -824,6 +824,29 @@
     return null;
   }
 
+  function toastDurationForKind(kind = 'info') {
+    return kind === 'warning' || kind === 'error' ? 10000 : 4500;
+  }
+
+  function deleteConfirmationSpec(titles) {
+    const items = (Array.isArray(titles) ? titles : [titles])
+      .map((title) => String(title ?? '').trim())
+      .filter(Boolean);
+    const count = items.length;
+    if (count <= 1) {
+      return {
+        title: 'Delete chat?',
+        message: 'This permanently removes this chat from Zapia and cannot be undone.',
+        items,
+      };
+    }
+    return {
+      title: `Delete ${count} selected chats?`,
+      message: 'This permanently removes these chats from Zapia and cannot be undone.',
+      items,
+    };
+  }
+
   function selectRootChatRows(candidates) {
     if (candidates.length <= 1) return [...candidates];
 
@@ -1394,13 +1417,14 @@
     {
       doc = typeof document !== 'undefined' ? document : null,
       nav = typeof navigator !== 'undefined' ? navigator : null,
+      clipboard = nav?.clipboard ?? null,
       container = null,
     } = {},
   ) {
     const value = String(text ?? '');
-    if (nav?.clipboard && typeof nav.clipboard.writeText === 'function') {
+    if (clipboard && typeof clipboard.writeText === 'function') {
       try {
-        await nav.clipboard.writeText(value);
+        await clipboard.writeText(value);
         return;
       } catch {
         // Fall back to a hidden textarea + execCommand when Clipboard API is unavailable or blocked.
@@ -2623,10 +2647,13 @@
           const actionBtn = makeButton(
             action.label,
             action.title || action.label,
-            () => action.onClick({ dismiss: () => dismissNotice(record.id), id: record.id }),
+            async () => {
+              if (action.dismissOnClick) dismissNotice(record.id);
+              await action.onClick({ dismiss: () => dismissNotice(record.id), id: record.id });
+            },
           );
           actionBtn.classList.add('zapia-manager-toast-action');
-          if (action.variant === 'warning') {
+          if (action.variant === 'warning' || action.tone === 'warning') {
             actionBtn.classList.add('zapia-manager-toast-action-warning');
           }
           actionsRow.append(actionBtn);
@@ -3250,7 +3277,14 @@
       .zapia-manager-toast-warning { background: #5a3200; border-color: #ffb77d; color: #ffdcc3; }
       .zapia-manager-toast-info { background: #1f1f23; border-color: #46464c; color: #e3e2e6; }
       .zapia-manager-toast-body { display: flex; align-items: flex-start; gap: 8px; min-inline-size: 0; flex: 1 1 auto; }
+      .zapia-manager-toast-content { display: flex; flex-direction: column; gap: 8px; min-inline-size: 0; flex: 1 1 auto; }
       .zapia-manager-toast-message { margin: 0; overflow-wrap: anywhere; }
+      .zapia-manager-toast-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+      .zapia-manager-toast-action { padding: 4px 10px; min-block-size: 26px; border-radius: 6px; font-size: 11px; font-weight: 500; background: #292a2c; border: 1px solid #3c4947; color: #e3e2e4; }
+      .zapia-manager-toast-action:hover:not(:disabled) { background: #343537; }
+      .zapia-manager-toast-action.is-warning { background: rgba(217, 119, 7, 0.25); border-color: rgba(255, 183, 125, 0.55); color: #ffdcc3; }
+      .zapia-manager-toast-action.is-warning:hover:not(:disabled) { background: rgba(217, 119, 7, 0.38); }
+      .zapia-manager-toast-action.is-danger { background: rgba(147, 0, 10, 0.45); border-color: #ff7a6e; color: #ffdad6; }
       .zapia-manager-notification-icon { flex: 0 0 auto; margin-top: 2px; }
       .zapia-manager-toast-actions { display: flex; align-items: center; gap: 6px; flex: 0 0 auto; }
       .zapia-manager-toast-action {
@@ -3530,6 +3564,8 @@
     shouldShowChatManager,
     requestZapiaCacheRecovery,
     currentChatShortcut,
+    toastDurationForKind,
+    deleteConfirmationSpec,
     withoutChatId,
     shortcutLabel,
     shouldPassThroughShortcutKey,
@@ -3606,6 +3642,12 @@
     }, delay);
     ownedTimeouts.add(id);
     return id;
+  }
+
+  function cancelLater(id) {
+    if (id == null) return;
+    window.clearTimeout(id);
+    ownedTimeouts.delete(id);
   }
 
   function every(callback, delay) {
@@ -5617,8 +5659,6 @@
             null,
             `${preferences.prefixes[1]} `,
           );
-        } else if (action === 'delete') {
-          await deleteChat(null);
         }
       });
     } catch (error) {
@@ -5934,6 +5974,7 @@
         || isEditableTarget(event.target)
         || hasFocusedTextEntry()
         || isRadarOverlayOpen()
+        || document.querySelector('dialog[open][data-zapia-manager-control]')
       ) {
         return;
       }
@@ -6471,7 +6512,37 @@
     const cursors = pageCursorsForThreadIds(threadPages, affectedThreadIds);
     refreshAfterAction({ targetCursors: cursors.length ? cursors : null });
     const result = summarizeBatch(pastTense, ids.length, done, failed);
-    toast(result.text, result.kind);
+    const toastOptions = failed.length
+      ? {
+        actions: [
+          {
+            label: 'Retry',
+            title: `Retry ${verb.toLowerCase()} failed chats`,
+            tone: 'warning',
+            dismissOnClick: true,
+            onClick: () => runBatchAction(verb, pastTense, worker),
+          },
+          {
+            label: 'Copy diagnostic',
+            title: 'Copy batch failure diagnostic report',
+            onClick: async () => {
+              const report = {
+                timestamp: new Date().toISOString(),
+                action: verb,
+                total: ids.length,
+                done,
+                failed,
+                currentUrl: location.href,
+                userAgent: navigator.userAgent,
+              };
+              await writeClipboardText(JSON.stringify(report, null, 2));
+              toast('Copied diagnostic report to clipboard.', 'info');
+            },
+          },
+        ],
+      }
+      : {};
+    toast(result.text, result.kind, toastOptions);
     mountControls();
   }
 
@@ -6612,6 +6683,18 @@
     renderManagerPanel();
   }
 
+  async function attemptUnavailableChatDelete(chat) {
+    try {
+      await runChatAction(async () => {
+        const row = await findChatRow(chat.id);
+        await deleteChat(row);
+        toast(`Deleted "${chat.title}".`, 'info');
+      }, { refresh: true });
+    } catch (deleteError) {
+      recordUnavailableChatFailure(deleteError, chat);
+    }
+  }
+
   function recordUnavailableChatFailure(error, chat) {
     const payload = buildSupportDiagnosticPayload(error, {
       id: chat.id,
@@ -6632,15 +6715,7 @@
             onClick: async ({ dismiss }) => {
               dismiss();
               unhideChat(chat.id);
-              try {
-                await runChatAction(async () => {
-                  const row = await findChatRow(chat.id);
-                  await deleteChat(row);
-                  toast(`Deleted "${chat.title}".`, 'info');
-                }, { refresh: true });
-              } catch (retryError) {
-                recordUnavailableChatFailure(retryError, chat);
-              }
+              await attemptUnavailableChatDelete(chat);
             },
           },
           {
@@ -6678,16 +6753,9 @@
       toast(`Hid "${chat.title}" in Zapia Manager.`, 'info');
       return;
     }
+    if (choice !== 'delete') return;
 
-    try {
-      await runChatAction(async () => {
-        const row = await findChatRow(chatId);
-        await deleteChat(row);
-        toast(`Deleted "${chat.title}".`, 'info');
-      }, { refresh: true });
-    } catch (deleteError) {
-      recordUnavailableChatFailure(deleteError, chat);
-    }
+    await attemptUnavailableChatDelete(chat);
   }
 
   function setViewOption(key, value) {
