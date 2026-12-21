@@ -2195,10 +2195,7 @@
       svg.append(path);
     };
 
-    if (type === 'bell') {
-      addPath('M15 8a5 5 0 0 0-10 0c0 4.5-2 6-2 6h14s-2-1.5-2-6');
-      addPath('M8.5 17a1.8 1.8 0 0 0 3 0');
-    } else if (type === 'close') {
+    if (type === 'close') {
       addPath('M5 5l10 10');
       addPath('M15 5 5 15');
     } else if (type === 'pin') {
@@ -4597,10 +4594,6 @@
     return layoutGeometryCache.chatInfoTitle;
   }
 
-  function chatInfoSemanticTitleNode() {
-    return chatInfoSemanticTitleEntry()?.node ?? null;
-  }
-
   function chatInfoTitleNode() {
     return getCachedChatInfoTitle()?.node ?? null;
   }
@@ -4661,10 +4654,6 @@
     return entry && pointInRect(entry.rect, event.clientX, event.clientY)
       ? entry
       : null;
-  }
-
-  function isChatInfoTitleEvent(event) {
-    return chatInfoTitleHit(event)?.node ?? null;
   }
 
   let chatInfoTitleCopyButton = null;
