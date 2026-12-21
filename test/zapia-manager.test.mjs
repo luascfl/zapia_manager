@@ -3530,19 +3530,18 @@ test('notification center mounts persistent empty polite and assertive live regi
   toastStack.children[0].dispatch('keydown', { key: 'Escape' });
   assert.equal(toastStack.children.length, 0);
 
-  // With auto-hide enabled, warnings dismiss at 6000ms and errors dismiss at 8000ms.
+  // Even with auto-hide enabled, assertive warnings and errors stay persistent until manually dismissed.
   center.setAutoHideInfo(true);
-  center.notify('Transient warning.', 'warning');
-  center.notify('Transient error.', 'error');
+  center.notify('Persistent warning.', 'warning');
+  center.notify('Persistent error.', 'error');
   assert.equal(toastStack.children.length, 2);
-  clock.advance(5999);
+  clock.advance(60_000);
   assert.equal(toastStack.children.length, 2);
-  clock.advance(1);
-  assert.equal(toastStack.children.length, 1);
-  assert.equal(toastStack.children[0].dataset.notificationKind, 'error');
-  clock.advance(1999);
-  assert.equal(toastStack.children.length, 1);
-  clock.advance(1);
+  assert.deepEqual(
+    toastStack.children.map((el) => el.dataset.notificationKind),
+    ['error', 'warning'],
+  );
+  center.dismissAll();
   assert.equal(toastStack.children.length, 0);
 });
 
@@ -3673,7 +3672,7 @@ test('loadPreferences defaults notifications.autoHideInfo to true, migrates lega
   assert.equal(nonBoolean.notifications.autoHideInfo, true);
 });
 
-test('notification center persists autoHideInfo preference via callback and auto-dismisses all toast severities by default', () => {
+test('notification center persists autoHideInfo preference via callback, labels switch accurately, and auto-dismisses only non-actionable info notices', () => {
   const storageData = new Map();
   const storage = {
     getItem: (key) => storageData.get(key) ?? null,
@@ -3702,9 +3701,14 @@ test('notification center persists autoHideInfo preference via callback and auto
 
   center1.mount();
   center1.toggleDrawer();
+  const toggleLabelEl = center1.getRegions().drawerElement.findAll(
+    (el) => el.classList.contains('zapia-manager-drawer-toggle-label'),
+  )[0];
   const switchEl = center1.getRegions().drawerElement.findAll(
     (el) => el.classList.contains('zapia-manager-auto-hide-switch'),
   )[0];
+  assert.equal(toggleLabelEl.textContent, 'Auto-hide info notices');
+  assert.equal(switchEl.getAttribute('aria-label'), 'Auto-hide info notices');
   assert.equal(switchEl.getAttribute('aria-checked'), 'true');
   switchEl.click();
   assert.equal(center1.getState().autoHideInfo, false);
@@ -3732,22 +3736,43 @@ test('notification center persists autoHideInfo preference via callback and auto
     displayText: '✓ Copied',
     durationMs: 1800,
   });
-  center2.notify('Heads up.', 'warning');
-  center2.notify('Critical failure.', 'error');
+  center2.notify('Actionable info (single action).', 'info', {
+    action: { label: 'Undo', onClick: () => {} },
+  });
+  center2.notify('Actionable info (actions list).', 'info', {
+    actions: [{ label: 'Retry', onClick: () => {} }],
+  });
+  center2.notify('Heads up.', 'warning', {
+    action: { label: 'Undo', onClick: () => {} },
+  });
+  center2.notify('Critical failure.', 'error', {
+    actions: [
+      { label: 'Retry', onClick: () => {} },
+      { label: 'Copy diagnostic', onClick: () => {} },
+    ],
+  });
 
   const copyPill = doc2.body.findAll((el) => el.classList.contains('zapia-manager-chat-info-copy-feedback'))[0];
   assert.ok(copyPill);
-  assert.equal(center2.getRegions().toastStack.children.length, 3);
+  assert.equal(center2.getState().activeCount, 6);
 
   clock2.advance(1800);
   assert.equal(copyPill.isConnected, false);
-  clock2.advance(2200); // 4000ms total: info gone
-  assert.equal(center2.getRegions().toastStack.children.length, 2);
-  clock2.advance(2000); // 6000ms total: warning gone
-  assert.equal(center2.getRegions().toastStack.children.length, 1);
-  assert.equal(center2.getRegions().toastStack.children[0].dataset.notificationKind, 'error');
-  clock2.advance(2000); // 8000ms total: error gone
-  assert.equal(center2.getRegions().toastStack.children.length, 0);
+  assert.equal(center2.getState().activeCount, 5);
+
+  clock2.advance(2200); // 4000ms total: non-actionable info gone
+  assert.equal(center2.getState().activeCount, 4);
+
+  // Warning, error, and actionable info notices stay persistent even past 60s
+  clock2.advance(60_000);
+  assert.equal(center2.getState().activeCount, 4);
+
+  // Toggling autoHideInfo off and back on never starts timers for assertive or actionable notices
+  center2.setAutoHideInfo(false);
+  center2.setAutoHideInfo(true);
+  clock2.advance(60_000);
+  assert.equal(center2.getState().activeCount, 4);
+  assert.equal(clock2.pendingCount(), 0);
 });
 
 test('toast stack caps at 3 cards prioritizing error/warning over info, renders overflow bar, and Dismiss all preserves history', () => {
@@ -3831,7 +3856,7 @@ test('notification drawer supports Close button, outside-click and Escape dismis
   const doc = createFakeDom();
   const clock = createFakeClock();
   const trigger = doc.createElement('button');
-  trigger.className = 'zapia-manager-notifications-trigger';
+  trigger.className = 'zapia-manager-toast-overflow';
   doc.body.append(trigger);
   const outside = doc.createElement('div');
   outside.className = 'zapia-host-chat-pane';
@@ -3907,6 +3932,55 @@ test('notification drawer supports Close button, outside-click and Escape dismis
   center.dispose();
   assert.equal(doc.listenerCount('pointerdown'), 0);
   assert.equal(doc.listenerCount('keydown'), 0);
+});
+
+test('closeDrawer restores focus to connected overflow opener or falls back to settings trigger when opener is removed', () => {
+  const doc = createFakeDom();
+  const clock = createFakeClock();
+  const settingsBtn = doc.createElement('button');
+  settingsBtn.className = 'zapia-manager-settings-trigger';
+  doc.body.append(settingsBtn);
+
+  const center = manager.createNotificationCenter({
+    doc,
+    setTimeoutFn: clock.setTimeout,
+    clearTimeoutFn: clock.clearTimeout,
+    now: clock.now,
+  });
+
+  center.mount();
+  center.notify('First warning.', 'warning');
+  center.notify('Second warning.', 'warning');
+
+  // Opening via .zapia-manager-toast-overflow and closing via Close restores focus to overflow button
+  const overflowBtn = center.getRegions().toastControls.querySelector('.zapia-manager-toast-overflow');
+  assert.ok(overflowBtn);
+  overflowBtn.click();
+  assert.equal(center.getState().drawerOpen, true);
+
+  // Trigger another notice while drawer is open so syncToastStack replaces overflowBtn in DOM
+  center.notify('Third warning.', 'warning');
+  const refreshedOverflowBtn = center.getRegions().toastControls.querySelector('.zapia-manager-toast-overflow');
+  assert.ok(refreshedOverflowBtn);
+  assert.notEqual(refreshedOverflowBtn, overflowBtn);
+
+  const closeBtn = center.getRegions().drawerElement.querySelector('.zapia-manager-drawer-close');
+  closeBtn.click();
+  assert.equal(center.getState().drawerOpen, false);
+  assert.equal(doc.activeElement, refreshedOverflowBtn);
+
+  // Re-open via overflow button, click Clear (which removes toastControls/overflowBtn), then press Escape -> falls back to settings trigger
+  refreshedOverflowBtn.click();
+  assert.equal(center.getState().drawerOpen, true);
+  const clearBtn = center.getRegions().drawerElement.querySelector('.zapia-manager-drawer-clear');
+  clearBtn.click();
+  assert.equal(center.getRegions().toastControls, null);
+
+  doc.dispatch('keydown', { key: 'Escape' });
+  assert.equal(center.getState().drawerOpen, false);
+  assert.equal(doc.activeElement, settingsBtn);
+
+  center.dispose();
 });
 
 test('notification drawer focuses first enabled control on open before onStateChange and closes on Escape from trigger or drawer', () => {
@@ -5127,7 +5201,7 @@ test('60Hz streaming mutations through the tab-title observer trigger at most 4 
   }
 });
 
-function bootUserscriptHarness(chats, { listScroll = 0, fetchImpl = null, pathname = '/chat', setupDom = null } = {}) {
+function bootUserscriptHarness(chats, { listScroll = 0, fetchImpl = null, pathname = '/chat', setupDom = null, clock = null, initialLocalStorage = null } = {}) {
   const source = fs.readFileSync(new URL('../zapia-manager.user.js', import.meta.url), 'utf8');
   const metrics = {
     createdElements: 0,
@@ -5434,7 +5508,7 @@ function bootUserscriptHarness(chats, { listScroll = 0, fetchImpl = null, pathna
   doc.documentElement.append(doc.head, doc.body);
   if (typeof setupDom === 'function') setupDom(doc);
 
-  const storageMap = new Map();
+  const storageMap = new Map(initialLocalStorage ? Object.entries(initialLocalStorage) : []);
   const sessionMap = new Map([
     ['zapia_manager_dev_snapshot', JSON.stringify({
       chats,
@@ -5475,8 +5549,8 @@ function bootUserscriptHarness(chats, { listScroll = 0, fetchImpl = null, pathna
     MutationObserver: class { observe() {} disconnect() {} },
     WheelEvent: class { constructor(t, o) { this.type = t; Object.assign(this, o); } },
     PopStateEvent: class { constructor(t, o) { this.type = t; Object.assign(this, o); } },
-    setTimeout: () => 1,
-    clearTimeout: () => {},
+    setTimeout: clock ? clock.setTimeout : () => 1,
+    clearTimeout: clock ? clock.clearTimeout : () => {},
     setInterval: () => 1,
     clearInterval: () => {},
     requestAnimationFrame: () => 1,
@@ -7413,5 +7487,125 @@ test('off-page rename refreshes target cursor only, native /label updates immedi
     assert.ok(sim.api.getKnownChats().some((chat) => chat.title === 'Updated Page 6'));
   } finally {
     sim.dispose();
+  }
+});
+
+test('Settings dialog exposes Auto-hide info notices opt-out, cancels active info timers on Save, persists across reloads, and keeps warning toasts persistent', () => {
+  const chats = [
+    { id: 'chat-1', threadId: 'thread-1', title: 'Alpha thread', pinned: false },
+    { id: 'chat-2', threadId: 'thread-2', title: 'Beta thread', pinned: false },
+  ];
+  const clock1 = createFakeClock();
+  const env1 = bootUserscriptHarness(chats, { clock: clock1 });
+
+  try {
+    const panel = env1.doc.querySelector('[data-zapia-manager-panel]');
+    assert.equal(panel.querySelector('.zapia-manager-notifications-trigger'), null);
+    const settingsBtn = panel.querySelector('.zapia-manager-settings-trigger');
+    assert.ok(settingsBtn);
+
+    // 1. Open Settings before any toast appears -> Auto-hide info notices checkbox is checked by default
+    settingsBtn.dispatchEvent({ type: 'click', bubbles: true });
+    let dialog = env1.doc.querySelector('dialog[open].zapia-manager-settings');
+    assert.ok(dialog);
+    let checkboxLabels = dialog.querySelectorAll('.zapia-manager-settings-checkbox');
+    let autoHideLabel = checkboxLabels.find((el) => el.textContent.trim() === 'Auto-hide info notices');
+    assert.ok(autoHideLabel, 'Settings dialog should render Auto-hide info notices checkbox');
+    let autoHideCheckbox = autoHideLabel.querySelector('input[type="checkbox"]');
+    assert.ok(autoHideCheckbox);
+    assert.equal(autoHideCheckbox.checked, true);
+
+    // Close without saving
+    const cancelBtn = dialog.querySelectorAll('.zapia-manager-settings-actions button')[0];
+    cancelBtn.dispatchEvent({ type: 'click', bubbles: true });
+    assert.equal(env1.doc.querySelector('dialog[open].zapia-manager-settings'), null);
+
+    // 2. Trigger an active info toast via row menu Hide chat, then disable auto-hide from Settings before it expires
+    const firstRow = panel.querySelector('.zapia-manager-chat-option');
+    firstRow.querySelector('.zapia-manager-chat-menu').dispatchEvent({ type: 'click', bubbles: true });
+    const rowMenu = env1.doc.querySelector('.zapia-manager-row-menu');
+    assert.ok(rowMenu);
+    const hideBtn = rowMenu.querySelectorAll('button').find((btn) => btn.textContent.trim() === 'Hide chat');
+    assert.ok(hideBtn);
+    hideBtn.dispatchEvent({ type: 'click', bubbles: true });
+
+    const toastStack = env1.doc.querySelector('.zapia-manager-toast-stack');
+    assert.equal(toastStack.children.length, 1);
+    assert.equal(toastStack.children[0].dataset.notificationKind, 'info');
+
+    // Open Settings, uncheck Auto-hide info notices, and click Save
+    settingsBtn.dispatchEvent({ type: 'click', bubbles: true });
+    dialog = env1.doc.querySelector('dialog[open].zapia-manager-settings');
+    autoHideLabel = dialog.querySelectorAll('.zapia-manager-settings-checkbox')
+      .find((el) => el.textContent.trim() === 'Auto-hide info notices');
+    autoHideCheckbox = autoHideLabel.querySelector('input[type="checkbox"]');
+    autoHideCheckbox.checked = false;
+    const saveBtn = dialog.querySelectorAll('.zapia-manager-settings-actions button')[1];
+    saveBtn.dispatchEvent({ type: 'click', bubbles: true });
+
+    // Active info toast timer was immediately canceled
+    clock1.advance(60_000);
+    assert.equal(toastStack.children.length, 1);
+    assert.equal(toastStack.children[0].dataset.notificationKind, 'info');
+
+    // Persisted in localStorage with autoHide: false and autoHideInfo: false
+    const rawSaved = env1.sandbox.localStorage.getItem('zapia_manager_preferences_v1');
+    assert.ok(rawSaved);
+    const parsedSaved = JSON.parse(rawSaved);
+    assert.equal(parsedSaved.notifications.autoHideInfo, false);
+    assert.equal(parsedSaved.notifications.autoHide, false);
+
+    // 3. Reload userscript with saved preferences -> checkbox stays unchecked and new info toasts do not auto-dismiss
+    const clock2 = createFakeClock();
+    const env2 = bootUserscriptHarness(chats, {
+      clock: clock2,
+      initialLocalStorage: { zapia_manager_preferences_v1: rawSaved },
+    });
+    try {
+      const panel2 = env2.doc.querySelector('[data-zapia-manager-panel]');
+      panel2.querySelector('.zapia-manager-settings-trigger').dispatchEvent({ type: 'click', bubbles: true });
+      const dialog2 = env2.doc.querySelector('dialog[open].zapia-manager-settings');
+      const autoHideLabel2 = dialog2.querySelectorAll('.zapia-manager-settings-checkbox')
+        .find((el) => el.textContent.trim() === 'Auto-hide info notices');
+      assert.equal(autoHideLabel2.querySelector('input[type="checkbox"]').checked, false);
+      dialog2.querySelectorAll('.zapia-manager-settings-actions button')[0].dispatchEvent({ type: 'click', bubbles: true });
+
+      const row2 = panel2.querySelector('.zapia-manager-chat-option');
+      row2.querySelector('.zapia-manager-chat-menu').dispatchEvent({ type: 'click', bubbles: true });
+      const hideBtn2 = env2.doc.querySelector('.zapia-manager-row-menu').querySelectorAll('button')
+        .find((btn) => btn.textContent.trim() === 'Hide chat');
+      hideBtn2.dispatchEvent({ type: 'click', bubbles: true });
+
+      const toastStack2 = env2.doc.querySelector('.zapia-manager-toast-stack');
+      assert.equal(toastStack2.children.length, 1);
+      clock2.advance(60_000);
+      assert.equal(toastStack2.children.length, 1);
+    } finally {
+      env2.sandbox.__ZAPIA_MANAGER_DISPOSE__?.();
+    }
+
+    // 4. Fresh profile (default autoHideInfo: true) still keeps Undo warning toasts persistent past 60s
+    const clock3 = createFakeClock();
+    const env3 = bootUserscriptHarness(chats, { clock: clock3 });
+    try {
+      const panel3 = env3.doc.querySelector('[data-zapia-manager-panel]');
+      const firstCheckbox = panel3.querySelector('.zapia-manager-chat-option input[type="checkbox"]');
+      firstCheckbox.checked = true;
+      firstCheckbox.dispatchEvent({ type: 'click', bubbles: true });
+      const searchInput = panel3.querySelector('.zapia-manager-search-input');
+      searchInput.value = 'Beta';
+      searchInput.dispatchEvent({ type: 'input', bubbles: true });
+
+      const toastStack3 = env3.doc.querySelector('.zapia-manager-toast-stack');
+      assert.equal(toastStack3.children.length, 1);
+      assert.equal(toastStack3.children[0].dataset.notificationKind, 'warning');
+      clock3.advance(60_000);
+      assert.equal(toastStack3.children.length, 1);
+      assert.equal(toastStack3.children[0].dataset.notificationKind, 'warning');
+    } finally {
+      env3.sandbox.__ZAPIA_MANAGER_DISPOSE__?.();
+    }
+  } finally {
+    env1.sandbox.__ZAPIA_MANAGER_DISPOSE__?.();
   }
 });

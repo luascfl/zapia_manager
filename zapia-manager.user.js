@@ -2244,6 +2244,7 @@
     let drawerElement = null;
     let drawerOpen = false;
     let drawerListenersAttached = false;
+    let lastDrawerOpener = null;
     let autoHideInfo = Boolean(initialAutoHideInfo);
     let history = [];
     let historyVersion = 0;
@@ -2364,7 +2365,11 @@
         const overflowLabel = overflowCount > 0
           ? `+${overflowCount} more in Notifications`
           : 'Open history';
-        const overflowBtn = makeButton(overflowLabel, 'Open notification history', openDrawer);
+        const overflowBtn = makeButton(
+          overflowLabel,
+          'Open notification history',
+          () => openDrawer({ focusOnOpen: true, opener: overflowBtn }),
+        );
         overflowBtn.classList.add('zapia-manager-toast-overflow');
         const dismissAllBtn = makeButton('Dismiss all', 'Dismiss all active notifications', dismissAll);
         dismissAllBtn.classList.add('zapia-manager-toast-dismiss-all');
@@ -2432,8 +2437,18 @@
       emitStateChange();
     }
 
+    function canAutoHideRecord(record) {
+      return Boolean(
+        record
+        && autoHideInfo
+        && !record.meta?.isAssertive
+        && !record.hasActions
+        && (!Array.isArray(record.actions) || record.actions.length === 0),
+      );
+    }
+
     function startNoticeTimer(record) {
-      if (!record || !autoHideInfo) return;
+      if (!canAutoHideRecord(record)) return;
       record.timer?.cancel();
       record.timer = createPausableTimer(
         () => dismissNotice(record.id),
@@ -2597,13 +2612,16 @@
             : INFO_TOAST_DURATION_MS;
       const durationMs = options.durationMs ?? defaultDurationMs;
 
+      const actions = Array.isArray(options.actions) ? options.actions : [];
+      const hasActions = actions.length > 0 || Boolean(options.action);
       const record = {
         id,
         message: text,
         meta,
         durationMs,
         variant: entry.variant,
-        actions: Array.isArray(options.actions) ? options.actions : [],
+        actions,
+        hasActions,
         hovered: false,
         focused: false,
         timer: null,
@@ -2619,7 +2637,7 @@
       if (entry.variant !== 'copy-feedback') {
         syncToastStack();
       }
-      if (autoHideInfo) {
+      if (canAutoHideRecord(record)) {
         startNoticeTimer(record);
       }
 
@@ -2703,24 +2721,39 @@
       drawer.style.top = `${top}px`;
     }
 
+    function resolveDrawerRestoreTarget(opener) {
+      if (opener?.isConnected) return opener;
+      const overflowTrigger = doc.querySelector('.zapia-manager-toast-overflow');
+      if (overflowTrigger?.isConnected) return overflowTrigger;
+      const settingsTrigger = doc.querySelector('.zapia-manager-settings-trigger');
+      if (settingsTrigger?.isConnected) return settingsTrigger;
+      return null;
+    }
+
     function closeDrawer({ restoreFocus = false } = {}) {
       detachDrawerDocumentListeners();
       if (!drawerOpen) return;
+      const opener = lastDrawerOpener;
+      lastDrawerOpener = null;
       drawerOpen = false;
       drawerElement?.remove();
       drawerElement = null;
       emitStateChange();
       if (restoreFocus) {
-        doc.querySelector('.zapia-manager-notifications-trigger')?.focus?.();
+        resolveDrawerRestoreTarget(opener)?.focus?.();
       }
     }
 
-    function openDrawer({ focusOnOpen = true } = {}) {
+    function openDrawer({ focusOnOpen = true, opener = null } = {}) {
       if (isDisposed() || !doc?.body) return;
       if (drawerOpen) {
         renderDrawer();
         return;
       }
+      const candidateOpener = opener ?? (
+        doc.activeElement && doc.activeElement !== doc.body ? doc.activeElement : null
+      );
+      lastDrawerOpener = candidateOpener?.isConnected ? candidateOpener : null;
       drawerOpen = true;
       attachDrawerDocumentListeners();
       renderDrawer({ focusOnOpen });
@@ -2872,6 +2905,7 @@
       }
       activeNotices.clear();
       activeCopyNoticeId = null;
+      lastDrawerOpener = null;
       drawerOpen = false;
       drawerElement?.remove();
       drawerElement = null;
@@ -5605,6 +5639,19 @@
     includeActivityLabel.append(includeActivity, includeActivityText);
     fields.append(includeActivityLabel);
 
+    const autoHideInfoId = `${idPrefix}-auto-hide-info`;
+    const autoHideInfoLabel = document.createElement('label');
+    autoHideInfoLabel.className = 'zapia-manager-settings-checkbox';
+    autoHideInfoLabel.htmlFor = autoHideInfoId;
+    const autoHideInfo = document.createElement('input');
+    autoHideInfo.id = autoHideInfoId;
+    autoHideInfo.type = 'checkbox';
+    autoHideInfo.checked = preferences.notifications?.autoHideInfo !== false;
+    const autoHideInfoText = document.createElement('span');
+    autoHideInfoText.textContent = 'Auto-hide info notices';
+    autoHideInfoLabel.append(autoHideInfo, autoHideInfoText);
+    fields.append(autoHideInfoLabel);
+
     const actions = document.createElement('div');
     actions.className = 'zapia-manager-settings-actions';
 
@@ -5647,9 +5694,20 @@
         const wasSettingsTrigger = managed.getTrigger()?.classList?.contains('zapia-manager-settings-trigger');
 
         savePreferences(
-          { ...preferences, prefixes, shortcuts, copy: { includeActivity: includeActivity.checked } },
+          {
+            ...preferences,
+            prefixes,
+            shortcuts,
+            copy: { includeActivity: includeActivity.checked },
+            notifications: {
+              ...preferences.notifications,
+              autoHideInfo: autoHideInfo.checked,
+              autoHide: autoHideInfo.checked,
+            },
+          },
           window.localStorage,
         );
+        notificationCenter.setAutoHideInfo(autoHideInfo.checked);
 
         managed.close();
         mountControls();
