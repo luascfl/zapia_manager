@@ -4971,29 +4971,81 @@
   function waitFor(find, description, timeoutMs = 5000) {
     assertRuntimeActive();
     return new Promise((resolve, reject) => {
-      let timeoutId;
+      let timeoutId = null;
+      let scheduledFrameId = null;
+      let scheduledTimerId = null;
+      let settled = false;
+      const clearScheduled = () => {
+        if (scheduledFrameId !== null) {
+          window.cancelAnimationFrame(scheduledFrameId);
+          ownedFrames.delete(scheduledFrameId);
+          scheduledFrameId = null;
+        }
+        if (scheduledTimerId !== null) {
+          window.clearTimeout(scheduledTimerId);
+          ownedTimeouts.delete(scheduledTimerId);
+          scheduledTimerId = null;
+        }
+      };
       const cleanup = () => {
+        settled = true;
         observer.disconnect();
         ownedObservers.delete(observer);
-        window.clearTimeout(timeoutId);
-        ownedTimeouts.delete(timeoutId);
+        clearScheduled();
+        if (timeoutId !== null) {
+          window.clearTimeout(timeoutId);
+          ownedTimeouts.delete(timeoutId);
+          timeoutId = null;
+        }
         pendingWork.delete(cancel);
       };
       const cancel = () => {
+        if (settled) return;
         cleanup();
         reject(new DOMException('Userscript instance replaced.', 'AbortError'));
       };
       const check = () => {
-        const result = find();
-        if (result) {
+        if (settled) return;
+        try {
+          const result = find();
+          if (result) {
+            cleanup();
+            resolve(result);
+          }
+        } catch (error) {
           cleanup();
-          resolve(result);
+          reject(error);
         }
       };
-      const observer = new MutationObserver(check);
+      const scheduleCheck = () => {
+        if (settled) return;
+        if (document.hidden) {
+          if (scheduledTimerId !== null) return;
+          if (scheduledFrameId !== null) {
+            window.cancelAnimationFrame(scheduledFrameId);
+            ownedFrames.delete(scheduledFrameId);
+            scheduledFrameId = null;
+          }
+          scheduledTimerId = later(() => {
+            scheduledTimerId = null;
+            check();
+          }, 50);
+          return;
+        }
+        if (scheduledFrameId !== null || scheduledTimerId !== null) return;
+        scheduledFrameId = frame(() => {
+          scheduledFrameId = null;
+          check();
+        });
+      };
+      const observer = new MutationObserver((records) => {
+        if (settled || !hasExternalMutation(records)) return;
+        scheduleCheck();
+      });
       ownedObservers.add(observer);
       pendingWork.add(cancel);
       timeoutId = later(() => {
+        if (settled) return;
         cleanup();
         reject(createCodedError('WAIT_TIMEOUT', `Zapia did not render ${description}.`, { description }));
       }, timeoutMs);
@@ -5095,27 +5147,27 @@
 
     if (htmlDialog) return htmlDialog;
 
-    return [
-      ...document.querySelectorAll('flt-semantics'),
-    ]
-      .filter(isVisible)
-      .find((group) => {
-        const labels = [
-          ...group.querySelectorAll(
-            ':scope flt-semantics[role="button"]',
-          ),
-        ].map(semanticLabel);
+    for (const group of document.querySelectorAll('flt-semantics')) {
+      if (!/excluir conversa\?|delete conversation\?/i.test(normalizeSpace(group.textContent))) {
+        continue;
+      }
+      if (!isVisible(group)) continue;
 
-        return /excluir conversa\?|delete conversation\?/i.test(
-          normalizeSpace(group.textContent),
-        )
-          && labels.some((label) =>
-            /^(?:excluir|delete)$/i.test(label),
-          )
-          && labels.some((label) =>
-            /^(?:cancelar|cancel)$/i.test(label),
-          );
-      }) ?? null;
+      let hasConfirm = false;
+      let hasCancel = false;
+      for (const button of group.querySelectorAll(':scope flt-semantics[role="button"]')) {
+        const label = semanticLabel(button);
+        if (!hasConfirm && /^(?:excluir|delete)$/i.test(label)) {
+          hasConfirm = true;
+        }
+        if (!hasCancel && /^(?:cancelar|cancel)$/i.test(label)) {
+          hasCancel = true;
+        }
+        if (hasConfirm && hasCancel) return group;
+      }
+    }
+
+    return null;
   }
 
   function nativeDeleteDialogOpen() {
