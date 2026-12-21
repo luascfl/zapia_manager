@@ -544,6 +544,16 @@ export class MockElement extends MockNode {
         })
         : node;
       if (!child || typeof child !== 'object') continue;
+      if (child.nodeType === 11) {
+        const moved = [...child.childNodes];
+        child.childNodes = [];
+        for (const fragChild of moved) {
+          fragChild.parentNode = this;
+          if (this._trackConnectedFlag) fragChild._connectedFlag = this.isConnected;
+          this.childNodes.push(fragChild);
+        }
+        continue;
+      }
       if (child.parentNode && typeof child.remove === 'function') {
         child.remove();
       }
@@ -560,7 +570,21 @@ export class MockElement extends MockNode {
 
   insertBefore(node, ref) {
     this._hooks?.onWrite?.();
+    this._hooks?.onInsertBefore?.(this);
     if (!node || typeof node !== 'object') return node;
+    if (node.nodeType === 11) {
+      const moved = [...node.childNodes];
+      node.childNodes = [];
+      const insertIdx = ref ? this.childNodes.indexOf(ref) : -1;
+      for (let i = 0; i < moved.length; i += 1) {
+        const fragChild = moved[i];
+        fragChild.parentNode = this;
+        if (this._trackConnectedFlag) fragChild._connectedFlag = this.isConnected;
+        if (insertIdx < 0) this.childNodes.push(fragChild);
+        else this.childNodes.splice(insertIdx + i, 0, fragChild);
+      }
+      return node;
+    }
     if (node.parentNode) {
       const oldIdx = node.parentNode.childNodes.indexOf(node);
       if (oldIdx >= 0) node.parentNode.childNodes.splice(oldIdx, 1);
@@ -1099,6 +1123,11 @@ export function createFakeDocumentEnv({
     },
     createTextNode(text) {
       return new BoundMockText(text);
+    },
+    createDocumentFragment() {
+      const frag = new BoundMockElement('#document-fragment');
+      frag.nodeType = 11;
+      return frag;
     },
     querySelector(selector) {
       if (disableQueries) return null;

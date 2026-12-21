@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Zapia Manager
 // @namespace    https://github.com/luascfl/userscripts
-// @version      0.5.76
+// @version      0.5.82
 // @description  Enhance Zapia's sidebar with a searchable chat catalogue, filters, selection, native actions and configurable shortcuts.
 // @updateURL    https://raw.githubusercontent.com/luascfl/zapia_manager/main/zapia-manager.user.js
 // @downloadURL  https://raw.githubusercontent.com/luascfl/zapia_manager/main/zapia-manager.user.js
@@ -17,7 +17,7 @@
 (() => {
   'use strict';
 
-  const SCRIPT_VERSION = '0.5.76';
+  const SCRIPT_VERSION = '0.5.82';
 
   const DEFAULT_PREFERENCES = Object.freeze({
     locale: 'auto',
@@ -455,6 +455,18 @@
     return String(value ?? '').replace(/\s+/gu, ' ').trim();
   }
 
+  function dedupeSemanticLabel(value) {
+    const label = normalizeSpace(value);
+    if (label.length >= 3 && (label.length & 1) === 1) {
+      const mid = (label.length - 1) >>> 1;
+      if (label.charCodeAt(mid) === 32) {
+        const half = label.slice(0, mid);
+        if (label.endsWith(half)) return half;
+      }
+    }
+    return label;
+  }
+
   function isPrimaryNavigationLabel(label) {
     const normalized = normalizeSpace(label);
     return PRIMARY_NAVIGATION_LABELS.has(normalized)
@@ -472,6 +484,7 @@
   const THREAD_CACHE_DB = 'basechatsbox';
   const THREAD_CACHE_STORE = 'box';
   const STALE_BACKUP_KEY = 'zapia_manager_stale_thread_backup_v1';
+  const BASE64_PATTERN = /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/;
   const REPLY_STATUS_DB = 'threadreplystatusbox';
 
   const CHAT_HEADER_BOTTOM = 70;
@@ -672,20 +685,31 @@
     return String(value ?? '').replace(/\uFE0F/gu, '');
   }
 
-  function chatMatchesFilter(title, filter, prefixes) {
+  function normalizeFilterPrefixes(prefixes) {
+    const source = Array.isArray(prefixes) ? prefixes : [];
+    return {
+      normalized: source.map(normalizeEmoji),
+      allNormalized: [...DEFAULT_PREFERENCES.prefixes, ...source].map(normalizeEmoji),
+    };
+  }
+
+  function chatMatchesFilter(title, filter, prefixes, preparedPrefixes = null) {
     const plain = normalizeEmoji(title).trimStart();
 
     if (filter === 'numbered') {
-      const prefix = [...DEFAULT_PREFERENCES.prefixes, ...prefixes]
-        .map(normalizeEmoji)
-        .find((emoji) => plain.startsWith(emoji));
+      const candidates = preparedPrefixes?.allNormalized
+        ?? [...DEFAULT_PREFERENCES.prefixes, ...prefixes].map(normalizeEmoji);
+      const prefix = candidates.find((emoji) => plain.startsWith(emoji));
       return /^\[\d+\]/u.test((prefix ? plain.slice(prefix.length) : plain).trimStart());
     }
 
     const index = filter === 'prefix-0' ? 0 : filter === 'prefix-1' ? 1 : -1;
+    if (index < 0) return false;
+    const target = preparedPrefixes?.normalized && index < preparedPrefixes.normalized.length
+      ? preparedPrefixes.normalized[index]
+      : normalizeEmoji(prefixes[index]);
 
-    return index >= 0
-      && plain.startsWith(normalizeEmoji(prefixes[index]));
+    return plain.startsWith(target);
   }
 
   function normalizeSearchText(value) {
@@ -716,10 +740,11 @@
     if (!hasTypeFilters && filters.size > (unreadOnly ? 1 : 0)) {
       hasTypeFilters = true;
     }
+    const preparedPrefixes = normalizeFilterPrefixes(prefixes);
     for (const chat of chats) {
-      const completed = chatMatchesFilter(chat.title, 'prefix-0', prefixes);
-      const agent = chatMatchesFilter(chat.title, 'prefix-1', prefixes);
-      const numbered = chatMatchesFilter(chat.title, 'numbered', prefixes);
+      const completed = chatMatchesFilter(chat.title, 'prefix-0', prefixes, preparedPrefixes);
+      const agent = chatMatchesFilter(chat.title, 'prefix-1', prefixes, preparedPrefixes);
+      const numbered = chatMatchesFilter(chat.title, 'numbered', prefixes, preparedPrefixes);
       const unprefixed = chat.pinned || !(completed || agent || numbered);
       if (hasTypeFilters || view.onlyUnprefixed) {
         const matchesTypeFilter = (hasPrefix0Filter && completed)
@@ -807,6 +832,178 @@
   function excludeHiddenChats(chats, hiddenChats = preferences.hiddenChats) {
     const hiddenIds = new Set((hiddenChats ?? []).map((item) => (typeof item === 'string' ? item : item.id)));
     return chats.filter((chat) => !hiddenIds.has(chat.id));
+  }
+
+  function formatCauseList(items) {
+    if (!Array.isArray(items) || !items.length) return '';
+    if (items.length === 1) return items[0];
+    if (items.length === 2) return `${items[0]} and ${items[1]}`;
+    return `${items.slice(0, -1).join(', ')}, and ${items[items.length - 1]}`;
+  }
+
+  function describeEmptyChatListState({
+    scanning = false,
+    knownCount = 0,
+    hiddenCount = 0,
+    searchQuery = '',
+    activeFilters = new Set(),
+    view = DEFAULT_PREFERENCES.view,
+    prefixes = DEFAULT_PREFERENCES.prefixes,
+  } = {}) {
+    if (scanning) {
+      return {
+        kind: 'loading',
+        title: 'Loading chats…',
+        detail: '',
+        causes: [],
+        actions: [],
+      };
+    }
+
+    if (knownCount <= 0) {
+      return {
+        kind: 'no-chats',
+        title: 'No chats found yet.',
+        detail: 'Refresh to check Zapia for conversations.',
+        causes: [],
+        actions: [
+          {
+            key: 'refresh',
+            label: 'Refresh chats',
+            title: 'Refresh the complete chat list',
+            focusKey: 'empty:refresh',
+          },
+        ],
+      };
+    }
+
+    const trimmedQuery = normalizeSpace(searchQuery);
+    const hasSearch = Boolean(trimmedQuery);
+    const filterSet = activeFilters instanceof Set ? activeFilters : new Set(activeFilters ?? []);
+    const activeFilterLabels = [];
+    if (view?.onlyUnprefixed) activeFilterLabels.push('Plain');
+    if (filterSet.has('numbered')) activeFilterLabels.push('[nº]');
+    if (filterSet.has('prefix-0')) activeFilterLabels.push(prefixes[0]);
+    if (filterSet.has('prefix-1')) activeFilterLabels.push(prefixes[1]);
+    if (filterSet.has('unread')) activeFilterLabels.push('Unread');
+    if (view?.hideCompleted) activeFilterLabels.push(`Hide ${prefixes[0]} chats`);
+
+    const hasFilters = activeFilterLabels.length > 0;
+    const effectiveHiddenCount = Math.max(0, Math.min(knownCount, hiddenCount));
+    const allHidden = effectiveHiddenCount >= knownCount;
+
+    const causes = [];
+    if (hasSearch) causes.push(`search "${trimmedQuery}"`);
+    causes.push(...activeFilterLabels);
+    if (effectiveHiddenCount > 0) {
+      causes.push(`${effectiveHiddenCount} hidden chat${effectiveHiddenCount === 1 ? '' : 's'}`);
+    }
+
+    if (allHidden && !hasSearch && !hasFilters) {
+      return {
+        kind: 'all-hidden',
+        title: knownCount === 1
+          ? 'Your known chat is hidden.'
+          : `All ${knownCount} known chats are hidden.`,
+        detail: 'Open Settings to unhide chats in Zapia Manager.',
+        causes,
+        actions: [
+          {
+            key: 'open-settings',
+            label: 'Open settings',
+            title: 'Open Zapia Manager settings to manage hidden chats',
+            focusKey: 'empty:open-settings',
+          },
+        ],
+      };
+    }
+
+    if (hasSearch || hasFilters) {
+      const actions = [];
+      if (hasSearch) {
+        actions.push({
+          key: 'clear-search',
+          label: 'Clear search',
+          title: 'Clear the chat search query',
+          focusKey: 'empty:clear-search',
+        });
+      }
+      if (hasFilters) {
+        actions.push({
+          key: 'reset-filters',
+          label: 'Reset filters',
+          title: 'Clear active filter chips, Plain mode, and hidden completed chats',
+          focusKey: 'empty:reset-filters',
+        });
+      }
+      if (allHidden) {
+        actions.push({
+          key: 'open-settings',
+          label: 'Open settings',
+          title: 'Open Zapia Manager settings to manage hidden chats',
+          focusKey: 'empty:open-settings',
+        });
+      }
+      return {
+        kind: 'filtered',
+        title: 'No matching chats.',
+        detail: `0 of ${knownCount} known chat${knownCount === 1 ? '' : 's'} match ${formatCauseList(causes)}.`,
+        causes,
+        actions,
+      };
+    }
+
+    return {
+      kind: 'no-chats',
+      title: 'No chats found.',
+      detail: '',
+      causes: [],
+      actions: [
+        {
+          key: 'refresh',
+          label: 'Refresh chats',
+          title: 'Refresh the complete chat list',
+          focusKey: 'empty:refresh',
+        },
+      ],
+    };
+  }
+
+  function formatPanelSummaryText({
+    batchProgress = '',
+    chatScanRunning = false,
+    selectedCount = 0,
+    visibleCount = 0,
+    totalCount = 0,
+    activeFilters = new Set(),
+    view = DEFAULT_PREFERENCES.view,
+    searchQuery = '',
+    translate = null,
+  } = {}) {
+    if (batchProgress) return `${batchProgress}…`;
+    if (chatScanRunning) return translate ? translate('panel.loading') : 'Loading…';
+    if (selectedCount > 0) {
+      if (translate) {
+        return selectedCount === 1
+          ? translate('panel.selectedOne')
+          : translate('panel.selected', { count: selectedCount });
+      }
+      return `${selectedCount} selected`;
+    }
+    const filterSize = activeFilters instanceof Set ? activeFilters.size : (activeFilters?.length ?? 0);
+    const hasNarrowing = Boolean(
+      filterSize
+      || view?.onlyUnprefixed
+      || view?.hideCompleted
+      || normalizeSpace(searchQuery)
+      || visibleCount < totalCount,
+    );
+    if (hasNarrowing) {
+      return translate
+        ? translate('panel.filteredCount', { shown: visibleCount, total: totalCount })
+        : `${visibleCount} of ${totalCount}`;
+    }
+    return String(totalCount);
   }
 
   const SPECIAL_THREAD_KEY = /^ape@(?:home|notifications)_/u;
@@ -1338,16 +1535,47 @@
 
   let preferencesVersion = 0;
 
+  function isQuotaExceededError(error) {
+    if (!error) return false;
+    return (
+      error.name === 'QuotaExceededError'
+      || error.name === 'NS_ERROR_DOM_QUOTA_REACHED'
+      || error.code === 22
+      || error.code === 1014
+      || /quota/i.test(String(error.message ?? ''))
+    );
+  }
+
   function savePreferences(next, storage) {
-    preferences = loadPreferences({
+    const normalized = loadPreferences({
       getItem: () => JSON.stringify(next),
     });
-    preferencesVersion += 1;
 
-    storage.setItem(
-      PREFERENCES_STORAGE_KEY,
-      JSON.stringify(preferences),
-    );
+    try {
+      storage.setItem(
+        PREFERENCES_STORAGE_KEY,
+        JSON.stringify(normalized),
+      );
+    } catch (error) {
+      if (isQuotaExceededError(error)) {
+        return {
+          ok: false,
+          code: 'QUOTA_EXCEEDED',
+          error,
+          message: 'Browser storage is full. Clear the stale-cache backup in Zapia Manager settings and try saving again.',
+        };
+      }
+      return {
+        ok: false,
+        code: 'STORAGE_ERROR',
+        error,
+        message: `Could not save settings: ${error?.message || 'storage error'}.`,
+      };
+    }
+
+    preferences = normalized;
+    preferencesVersion += 1;
+    return { ok: true, preferences };
   }
 
   function shouldPassThroughShortcutKey(event) {
@@ -1756,12 +1984,15 @@
     feedback.append(statusNode, alertNode);
 
     let trigger = null;
+    let shouldRestoreFocus = true;
 
     dialog.addEventListener(
       'close',
       () => {
         dialog.remove();
-        focusIfAvailable(trigger, doc);
+        if (shouldRestoreFocus) {
+          focusIfAvailable(trigger, doc);
+        }
       },
       { once: true },
     );
@@ -1786,11 +2017,13 @@
         clearLiveRegion(dialog);
       },
       open() {
+        shouldRestoreFocus = true;
         trigger = doc.activeElement ?? null;
         doc.body.append(dialog);
         dialog.showModal();
       },
-      close() {
+      close({ restoreFocus = true } = {}) {
+        shouldRestoreFocus = Boolean(restoreFocus);
         dialog.close();
       },
     };
@@ -2725,10 +2958,7 @@
       svg.append(path);
     };
 
-    if (type === 'bell') {
-      addPath('M15 8a5 5 0 0 0-10 0c0 4.5-2 6-2 6h14s-2-1.5-2-6');
-      addPath('M8.5 17a1.8 1.8 0 0 0 3 0');
-    } else if (type === 'close') {
+    if (type === 'close') {
       addPath('M5 5l10 10');
       addPath('M15 5 5 15');
     } else if (type === 'pin') {
@@ -2899,7 +3129,7 @@
         const overflowBtn = makeButton(
           overflowLabel,
           'Open notification history',
-          () => openDrawer({ focusOnOpen: true, opener: overflowBtn }),
+          () => openDrawer({ focusOnOpen: true, trigger: overflowBtn }),
         );
         overflowBtn.classList.add('zapia-manager-toast-overflow');
         const dismissAllBtn = makeButton('Dismiss all', 'Dismiss all active notifications', dismissAll);
@@ -3280,6 +3510,7 @@
       ) {
         return;
       }
+      if (target?.closest?.('.zapia-manager-view-options-notifications')) return;
       if (target?.closest?.('.zapia-manager-toast-overflow')) return;
       closeDrawer({ restoreFocus: false });
     }
@@ -3322,15 +3553,6 @@
       drawer.style.top = `${top}px`;
     }
 
-    function resolveDrawerRestoreTarget(opener) {
-      if (opener?.isConnected) return opener;
-      const overflowTrigger = doc.querySelector('.zapia-manager-toast-overflow');
-      if (overflowTrigger?.isConnected) return overflowTrigger;
-      const settingsTrigger = doc.querySelector('.zapia-manager-settings-trigger');
-      if (settingsTrigger?.isConnected) return settingsTrigger;
-      return null;
-    }
-
     function closeDrawer({ restoreFocus = false } = {}) {
       detachDrawerDocumentListeners();
       const previousTrigger = drawerTrigger;
@@ -3347,17 +3569,21 @@
       }
     }
 
-    function openDrawer({ focusOnOpen = true, opener = null } = {}) {
+    function openDrawer({ focusOnOpen = true, trigger = null, returnFocusTo = null, opener = null } = {}) {
       if (isDisposed() || !doc?.body) return;
+      const explicitTrigger = returnFocusTo ?? trigger ?? opener ?? null;
       if (drawerOpen) {
-        renderDrawer();
+        if (explicitTrigger) {
+          drawerTrigger = explicitTrigger;
+          lastDrawerOpener = explicitTrigger.isConnected ? explicitTrigger : null;
+        }
+        renderDrawer({ focusOnOpen });
         return;
       }
-      const candidateOpener = opener ?? (
-        doc.activeElement && doc.activeElement !== doc.body ? doc.activeElement : null
-      );
+      const active = doc.activeElement ?? null;
+      const candidateOpener = explicitTrigger ?? (active && active !== doc.body ? active : null);
       lastDrawerOpener = candidateOpener?.isConnected ? candidateOpener : null;
-      drawerTrigger = lastDrawerOpener;
+      drawerTrigger = candidateOpener;
       drawerOpen = true;
       attachDrawerDocumentListeners();
       renderDrawer({ focusOnOpen });
@@ -3491,11 +3717,11 @@
       }
     }
 
-    function toggleDrawer() {
+    function toggleDrawer(options = {}) {
       if (drawerOpen) {
         closeDrawer({ restoreFocus: true });
       } else {
-        openDrawer({ focusOnOpen: true });
+        openDrawer({ focusOnOpen: true, ...options });
       }
     }
 
@@ -3635,6 +3861,7 @@
       .zapia-manager-view-options input { flex: 0 0 auto; inline-size: 14px; block-size: 14px; margin: 0; accent-color: #32bfa6; }
       .zapia-manager-view-options-note { margin: 4px 0 3px; color: #a4abaa; font-size: 11px; line-height: 1.3; }
       .zapia-manager-view-options-note[hidden] { display: none; }
+      .zapia-manager-view-options-notifications { display: block; inline-size: 100%; margin: 6px 0 4px; text-align: left; font-size: 11px; min-block-size: 26px; padding: 4px 8px; }
       .zapia-manager-selection-bar {
         flex: 0 0 auto; display: flex; align-items: center; justify-content: space-between; gap: 8px;
         padding: 4px 12px; border-bottom: 1px solid #292b2b; background: var(--zm-surface-elevated);
@@ -3693,11 +3920,15 @@
       .zapia-manager-row-menu button.is-danger { color: #f28b82; margin-top: 2px; border-top: 1px solid #333737; border-radius: 0 0 5px 5px; }
       .zapia-manager-row-menu button.is-danger:hover:not(:disabled),
       .zapia-manager-row-menu button.is-danger:focus { background: #4a2222; }
-      .zapia-manager-empty { display: block; padding: 12px 8px; color: #a4abaa; }
+      .zapia-manager-empty { display: flex; flex-direction: column; gap: 8px; padding: 14px 10px; color: #a4abaa; }
+      .zapia-manager-empty-title { margin: 0; color: #f2f3f3; font-size: 12px; font-weight: 600; line-height: 1.4; }
+      .zapia-manager-empty-detail { margin: 0; color: #a4abaa; font-size: 12px; line-height: 1.45; overflow-wrap: anywhere; }
+      .zapia-manager-empty-actions { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 2px; }
+      .zapia-manager-empty-action { font-size: 12px; color: #f2f3f3; background: var(--zm-surface-elevated); min-block-size: 28px; padding: 4px 9px; }
       .zapia-manager-panel-actions { flex: 0 0 auto; display: grid; grid-template-columns: 1fr 1fr; gap: 5px; padding: 8px; border-top: 1px solid #292b2b; font-size: 11px; }
       .zapia-manager-panel-actions button.is-danger { color: #f28b82; border-color: var(--zm-border-danger); background: rgba(121, 0, 7, 0.22); }
       .zapia-manager-panel-actions button.is-danger:hover:not(:disabled) { background: rgba(121, 0, 7, 0.38); }
-      .zapia-manager-settings { z-index: 2147483647; inline-size: min(360px, calc(100vw - 32px)); border: 1px solid var(--zm-border-control); border-radius: 10px; background: var(--zm-surface); color: #f2f3f3; box-shadow: 0 16px 40px #0008; font: 14px/1.35 Inter, system-ui, sans-serif; }
+      .zapia-manager-settings { z-index: 2147483647; inline-size: min(360px, calc(100vw - 32px)); max-block-size: calc(100vh - 32px); overflow-y: auto; border: 1px solid var(--zm-border-control); border-radius: 10px; background: var(--zm-surface); color: #f2f3f3; box-shadow: 0 16px 40px #0008; font: 14px/1.35 Inter, system-ui, sans-serif; }
       .zapia-manager-settings::backdrop { background: #0009; }
       .zapia-manager-settings h2 { margin: 0 0 12px; font-size: 16px; }
       .zapia-manager-settings-fields { display: grid; gap: 10px; }
@@ -3716,12 +3947,18 @@
       .zapia-manager-dialog-status.zapia-manager-toast-warning:not(:empty) { background: #3a2e12; border-color: #f0b65a; }
       .zapia-manager-dialog-alert { color: #ffd6d6; font-weight: 600; }
       .zapia-manager-dialog-alert:not(:empty) { padding: 6px 8px; border-radius: 5px; background: #3b1818; border: 1px solid #f28b82; }
-      .zapia-manager-settings-actions { display: flex; justify-content: flex-end; gap: 7px; margin-top: 14px; }
+      .zapia-manager-settings-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; align-items: center; gap: 7px; margin-top: 14px; }
+      .zapia-manager-settings-notifications { justify-self: start; font-size: 12px; }
       .zapia-manager-settings-hidden-section { margin-top: 14px; padding-top: 10px; border-top: 1px solid #373b3b; }
       .zapia-manager-settings-hidden-section h3 { margin: 0 0 8px; font-size: 13px; color: #f0b65a; }
       .zapia-manager-settings-hidden-list { display: grid; gap: 6px; max-block-size: 140px; overflow: auto; }
       .zapia-manager-settings-hidden-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; font-size: 12px; padding: 3px 0; border-bottom: 1px dashed #2a2e2e; }
       .zapia-manager-settings-hidden-row span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-inline-size: 200px; }
+      .zapia-manager-settings-backup-section { margin-top: 14px; padding-top: 10px; border-top: 1px solid #373b3b; }
+      .zapia-manager-settings-backup-section h3 { margin: 0 0 6px; font-size: 13px; color: #f0b65a; }
+      .zapia-manager-settings-backup-summary { margin: 0 0 8px; font-size: 12px; color: #cbd4dc; line-height: 1.4; }
+      .zapia-manager-settings-backup-warning { margin: 0 0 8px; font-size: 12px; color: #ffd6d6; line-height: 1.4; padding: 6px 8px; border-radius: 5px; background: #3b1818; border: 1px solid #f28b82; }
+      .zapia-manager-settings-backup-actions { display: flex; flex-wrap: wrap; gap: 7px; }
       .zapia-manager-toast-region { position: fixed; z-index: 2147483647 !important; right: 16px; bottom: 16px; display: grid; gap: 6px; max-inline-size: min(340px, calc(100vw - 32px)); pointer-events: none; }
       .zapia-manager-toast-container {
         position: fixed; z-index: 2147483647 !important; right: 16px; bottom: 16px;
@@ -4000,6 +4237,7 @@
     selectedChatTextForCopy,
     chatMatchesFilter,
     normalizeSearchText,
+    dedupeSemanticLabel,
     filterChatsByQuery,
     mergeChatList,
     catalogueView,
@@ -4008,6 +4246,9 @@
     validatePreferencesInput,
     pinnedBetweenSections,
     excludeHiddenChats,
+    formatCauseList,
+    describeEmptyChatListState,
+    formatPanelSummaryText,
     threadListFromPages,
     extractThreadLabelFromPayload,
     threadLabelRequest,
@@ -4031,6 +4272,17 @@
     readPendingThreadIdsFromDb,
     readStaleThreadTitles,
     removeStaleThreadsFromCacheWithDb,
+    bytesToBase64,
+    base64ToBytes,
+    formatBackupSize,
+    formatBackupTimestamp,
+    inspectStaleThreadBackup,
+    clearStaleThreadBackup,
+    restoreStaleThreadsToCacheWithDb,
+    buildStalePurgeDescription,
+    isQuotaExceededError,
+    savePreferences,
+    STALE_BACKUP_KEY,
     reconcileChatList,
     chatRangeIds,
     chatIdFromTitle,
@@ -4174,8 +4426,14 @@
   let pendingChatInfoTitleHit = null;
   let layoutGeometryObserver = null;
   let syncLoopTimer = null;
+  let semanticsRevision = 0;
+  let chatIdButtonPlanCache = null;
 
   function invalidateLayoutGeometryCache(scope = 'all') {
+    semanticsRevision += 1;
+    if (scope === 'all') {
+      chatIdButtonPlanCache = null;
+    }
     if (scope === 'all' || scope === 'sidebar') {
       layoutGeometryCache.viewport = undefined;
       layoutGeometryCache.navRect = undefined;
@@ -4248,7 +4506,26 @@
     return DEFAULT_NAV_RIGHT;
   }
 
-  function getCachedComposerTop() {
+  function hasNestedSemantics(node) {
+    if (!node) return false;
+    const children = node.children;
+    if (children) {
+      if (children.length === 0) return false;
+      for (let i = 0; i < children.length; i += 1) {
+        if (children[i].tagName === 'FLT-SEMANTICS') return true;
+      }
+    }
+    return Boolean(node.querySelector?.('flt-semantics'));
+  }
+
+  function readLeafOrAriaLabel(node) {
+    const ariaLabel = node.getAttribute('aria-label') || '';
+    if (ariaLabel) return ariaLabel;
+    if (hasNestedSemantics(node)) return '';
+    return node.textContent || '';
+  }
+
+  function getCachedComposerTop(allSemantics = null) {
     syncGeometryRoute();
     if (
       layoutGeometryCache.composerTop !== undefined
@@ -4258,8 +4535,11 @@
     }
     let minTop = Infinity;
     let composerNode = null;
-    for (const node of document.querySelectorAll('flt-semantics')) {
-      const raw = node.textContent || node.getAttribute('aria-label') || '';
+    const nodes = allSemantics ?? document.querySelectorAll('flt-semantics');
+    for (const node of nodes) {
+      if (hasNestedSemantics(node)) continue;
+      const ariaLabel = node.getAttribute('aria-label') || '';
+      const raw = ariaLabel || node.textContent || '';
       if (!raw.includes('Adicionar anexo')) continue;
       if (!semanticLabel(node).startsWith('Adicionar anexo')) continue;
       const top = node.getBoundingClientRect().top;
@@ -4280,8 +4560,22 @@
     if (mutation.type === 'attributes') {
       return mutation.target instanceof Element && mutation.target.tagName === 'FLT-SEMANTICS';
     }
+    if (mutation.type === 'characterData') {
+      const parent = mutation.target instanceof Element
+        ? mutation.target
+        : mutation.target?.parentElement;
+      if (!parent || parent.closest('[data-zapia-manager-control]')) return false;
+      return Boolean(parent.closest('flt-semantics, h1, h2, h3'));
+    }
     if (mutation.type === 'childList') {
-      for (const node of [...mutation.addedNodes, ...mutation.removedNodes]) {
+      if (
+        mutation.target instanceof Element
+        && mutation.target.tagName === 'FLT-SEMANTICS'
+        && (mutation.addedNodes?.length || mutation.removedNodes?.length)
+      ) {
+        return true;
+      }
+      for (const node of [...(mutation.addedNodes ?? []), ...(mutation.removedNodes ?? [])]) {
         if (!(node instanceof Element)) continue;
         if (node.closest('[data-zapia-manager-control]')) continue;
         if (
@@ -4337,6 +4631,7 @@
       subtree: true,
       attributes: true,
       attributeFilter: ['aria-label'],
+      characterData: true,
     });
   }
 
@@ -4358,6 +4653,7 @@
     invalidateLayoutGeometryCache('all');
     syncLoopTimer = null;
     actionRefreshTimer = null;
+    cancelSearchDebounce();
     queuedThreadSync = null;
     pendingRenames.clear();
     activeActionCursors = null;
@@ -4373,6 +4669,7 @@
     ownedIntervals.clear();
     ownedFrames.clear();
     ownedObservers.clear();
+    panelShell?.rowPool?.clear();
     panelShell = null;
     document.querySelectorAll('[data-zapia-manager-control], [data-zapia-manager-style]')
       .forEach((element) => element.remove());
@@ -4781,12 +5078,10 @@
   }
 
   function semanticLabel(element) {
-    const label = normalizeSpace(
+    return dedupeSemanticLabel(
       element.textContent
       || element.getAttribute('aria-label'),
     );
-
-    return label.replace(/^(.+?)\s+\1$/u, '$1');
   }
 
   function semanticButtons() {
@@ -4830,13 +5125,7 @@
     const buttons = buttonNodes ?? [...document.querySelectorAll('flt-semantics[role="button"]')];
 
     const candidates = buttons
-      .map((node) =>
-        normalizeSpace(
-          node.textContent
-          || node.getAttribute('aria-label')
-          || '',
-        ).replace(/^(.+?)\s+\1$/u, '$1'),
-      )
+      .map((node) => semanticLabel(node))
       .filter((label) =>
         label.startsWith(prefix)
         && label.slice(prefix.length).trim(),
@@ -5251,6 +5540,24 @@
     return isEnabledButton(semanticAction) ? semanticAction : null;
   }
 
+  function formatNotificationHistoryLabel(count) {
+    return count > 0 ? `Notification history (${count})` : 'Notification history';
+  }
+
+  function syncViewOptionsNotificationButton(shell = panelShell) {
+    if (!shell?.viewOptionsNotificationsBtn) return;
+    const { historyCount, drawerOpen } = notificationCenter.getState();
+    const label = formatNotificationHistoryLabel(historyCount);
+    if (shell.lastNotificationHistoryLabel !== label) {
+      shell.viewOptionsNotificationsBtn.textContent = label;
+      shell.lastNotificationHistoryLabel = label;
+    }
+    const expanded = String(Boolean(drawerOpen));
+    if (shell.viewOptionsNotificationsBtn.getAttribute('aria-expanded') !== expanded) {
+      shell.viewOptionsNotificationsBtn.setAttribute('aria-expanded', expanded);
+    }
+  }
+
   const notificationCenter = createNotificationCenter({
     doc: document,
     win: window,
@@ -5272,6 +5579,9 @@
         },
         window.localStorage,
       );
+    },
+    onStateChange: () => {
+      syncViewOptionsNotificationButton();
     },
     protectSurface: (element) => protectManagedSurface(element),
     setTimeoutFn: (callback, delay) => later(callback, delay),
@@ -5340,10 +5650,6 @@
     toast(formatUserError(error), 'error');
   }
 
-  function chatInfoSemanticTitleNode() {
-    return chatInfoSemanticTitleEntry()?.node ?? null;
-  }
-
   function chatInfoTitleNode() {
     return getCachedChatInfoTitle()?.node ?? null;
   }
@@ -5404,10 +5710,6 @@
     return entry && pointInRect(entry.rect, event.clientX, event.clientY)
       ? entry
       : null;
-  }
-
-  function isChatInfoTitleEvent(event) {
-    return chatInfoTitleHit(event)?.node ?? null;
   }
 
   let chatInfoTitleCopyButton = null;
@@ -5713,39 +6015,88 @@
     buttonNodes = null,
   } = {}) {
     if (lifetime.signal.aborted) return null;
+    syncGeometryRoute();
+    const href = location.href;
     const navRight = viewport?.navRect?.right ?? 280;
-    const nodes = allSemantics ?? [...document.querySelectorAll('flt-semantics')];
-    const composerTops = nodes
-      .filter((node) => semanticLabel(node).startsWith('Adicionar anexo'))
-      .map((node) => node.getBoundingClientRect().top);
     const activeTitle = title !== undefined ? title : currentChatHeaderTitle(buttonNodes);
     const renameMenuOpen = hasRenameMenu !== undefined
       ? hasRenameMenu
       : Boolean(visibleMenuAction(MENU_RENAME_ACTION, buttonNodes));
-    if (!composerTops.length || !activeTitle || radarOpen || renameMenuOpen) {
-      return { remove: true };
+    const isRadarOpen = Boolean(radarOpen);
+    const nodeCount = allSemantics ? allSemantics.length : null;
+    if (
+      chatIdButtonPlanCache
+      && chatIdButtonPlanCache.revision === semanticsRevision
+      && chatIdButtonPlanCache.href === href
+      && chatIdButtonPlanCache.navRight === navRight
+      && chatIdButtonPlanCache.title === activeTitle
+      && chatIdButtonPlanCache.radarOpen === isRadarOpen
+      && chatIdButtonPlanCache.hasRenameMenu === renameMenuOpen
+      && (nodeCount === null || chatIdButtonPlanCache.nodeCount === null || chatIdButtonPlanCache.nodeCount === nodeCount)
+      && (!layoutGeometryCache.composerNode || layoutGeometryCache.composerNode.isConnected)
+      && (!chatIdButtonPlanCache.lastMessageNode || (
+        chatIdButtonPlanCache.lastMessageNode.isConnected
+        && readLeafOrAriaLabel(chatIdButtonPlanCache.lastMessageNode) === chatIdButtonPlanCache.lastMessageLabel
+      ))
+    ) {
+      return chatIdButtonPlanCache.plan;
     }
-    const composerTop = Math.min(...composerTops);
-    const messages = nodes
-      .filter((node) => (node.getAttribute('aria-label') || node.textContent || '').trim().startsWith('Mensagem de Zapia'))
-      .map((node) => ({ node, rect: node.getBoundingClientRect() }))
-      .filter(({ rect }) => rect.left >= navRight && rect.bottom > CHAT_HEADER_BOTTOM && rect.top < composerTop)
-      .sort((a, b) => a.rect.top - b.rect.top);
-    const labels = messages.map(({ node }) => node.getAttribute('aria-label') || node.textContent || '');
+
+    const cachePlan = (plan, lastMessageNode = null, lastMessageLabel = '', resolvedNodeCount = nodeCount) => {
+      chatIdButtonPlanCache = {
+        revision: semanticsRevision,
+        href,
+        navRight,
+        title: activeTitle,
+        radarOpen: isRadarOpen,
+        hasRenameMenu: renameMenuOpen,
+        nodeCount: resolvedNodeCount,
+        lastMessageNode,
+        lastMessageLabel,
+        plan,
+      };
+      return plan;
+    };
+
+    if (!activeTitle || isRadarOpen || renameMenuOpen) {
+      return cachePlan({ remove: true });
+    }
+    const composerTop = getCachedComposerTop(allSemantics);
+    if (composerTop === null) {
+      return cachePlan({ remove: true });
+    }
+    const nodes = allSemantics ?? [...document.querySelectorAll('flt-semantics')];
+    const messages = [];
+    for (const node of nodes) {
+      const label = readLeafOrAriaLabel(node);
+      if (!label || !label.trim().startsWith('Mensagem de Zapia')) continue;
+      const rect = node.getBoundingClientRect();
+      if (rect.left >= navRight && rect.bottom > CHAT_HEADER_BOTTOM && rect.top < composerTop) {
+        messages.push({ node, rect, label });
+      }
+    }
+    messages.sort((a, b) => a.rect.top - b.rect.top);
+    const labels = messages.map(({ label }) => label);
     const id = latestChatIdMention(labels);
-    const rawRoute = new URL(location.href).searchParams.get('pulsusNumber');
+    const rawRoute = new URL(href).searchParams.get('pulsusNumber');
     const route = isValidThreadId(rawRoute) ? rawRoute : null;
     const signature = labels.map((label) => `${label.length}:${label.slice(-60)}`).join('|');
     const right = messages.length ? Math.max(...messages.map(({ rect }) => rect.right)) : window.innerWidth - 24;
-    return {
-      remove: false,
-      title: activeTitle,
-      id,
-      route,
-      signature,
-      composerTop,
-      right,
-    };
+    const lastMessage = messages.at(-1);
+    return cachePlan(
+      {
+        remove: false,
+        title: activeTitle,
+        id,
+        route,
+        signature,
+        composerTop,
+        right,
+      },
+      lastMessage?.node ?? null,
+      lastMessage?.label ?? '',
+      nodes.length,
+    );
   }
 
   function applyChatIdButtonPlan(plan) {
@@ -6402,6 +6753,27 @@
     const actions = document.createElement('div');
     actions.className = 'zapia-manager-settings-actions';
 
+    const notificationHistoryBtn = textButton(
+      formatNotificationHistoryLabel(notificationCenter.getState().historyCount),
+      'Open notification history',
+      () => {
+        const dialogTrigger = managed.getTrigger();
+        const returnFocusTarget = (
+          dialogTrigger
+          && dialogTrigger !== document.body
+          && dialogTrigger.isConnected
+        )
+          ? dialogTrigger
+          : document.querySelector('.zapia-manager-settings-trigger');
+        managed.close({ restoreFocus: false });
+        notificationCenter.openDrawer({
+          focusOnOpen: true,
+          trigger: returnFocusTarget,
+        });
+      },
+      { className: 'zapia-manager-settings-notifications' },
+    );
+
     const cancel = textButton(
       t('settings.cancel'),
       t('settings.cancelTooltip'),
@@ -6440,7 +6812,7 @@
 
         const wasSettingsTrigger = managed.getTrigger()?.classList?.contains('zapia-manager-settings-trigger');
 
-        savePreferences(
+        const saveResult = savePreferences(
           {
             ...preferences,
             locale: languageSelect.value,
@@ -6455,6 +6827,10 @@
           },
           window.localStorage,
         );
+        if (!saveResult.ok) {
+          managed.announce(saveResult.message, 'error');
+          return;
+        }
         notificationCenter.setAutoHideInfo(autoHideInfo.checked);
 
         closeRowMenu();
@@ -6467,6 +6843,75 @@
         }
       },
     );
+
+    let backupSection = null;
+    const staleBackup = inspectStaleThreadBackup(window.localStorage);
+    if (staleBackup) {
+      backupSection = document.createElement('div');
+      backupSection.className = 'zapia-manager-settings-backup-section';
+
+      const backupTitle = document.createElement('h3');
+      backupTitle.textContent = 'Stale cache backup';
+
+      const backupSummary = document.createElement('p');
+      if (staleBackup.valid) {
+        backupSummary.className = 'zapia-manager-settings-backup-summary';
+        backupSummary.textContent = `Saved ${formatBackupTimestamp(staleBackup.savedAt)} · ${staleBackup.entryCount} chat${staleBackup.entryCount === 1 ? '' : 's'} · ${formatBackupSize(staleBackup.byteSize)}`;
+      } else {
+        backupSummary.className = 'zapia-manager-settings-backup-warning';
+        backupSummary.textContent = 'The stored stale-cache backup is corrupted or unreadable and cannot be restored. Clear it to free browser storage.';
+      }
+
+      const backupActions = document.createElement('div');
+      backupActions.className = 'zapia-manager-settings-backup-actions';
+
+      let restoreBackupBtn = null;
+      let clearBackupBtn = null;
+
+      restoreBackupBtn = textButton(
+        'Restore backup',
+        'Restore backed-up chats to this browser cache and reload',
+        async () => {
+          if (!staleBackup.valid || staleBackup.entryCount === 0) return;
+          const choice = await showConfirmDialog({
+            title: 'Restore stale-cache backup?',
+            description: `Restore ${staleBackup.entryCount} backed-up chat${staleBackup.entryCount === 1 ? '' : 's'} from ${formatBackupTimestamp(staleBackup.savedAt)} into this browser's Zapia cache and reload the page?`,
+            actions: [
+              { id: 'cancel', label: 'Cancel', title: 'Cancel backup restore', isCancel: true },
+              { id: 'restore', label: 'Restore backup', title: 'Restore backed-up chats and reload', variant: 'danger' },
+            ],
+          });
+          if (choice !== 'restore') return;
+
+          restoreBackupBtn.disabled = true;
+          clearBackupBtn.disabled = true;
+          try {
+            await restoreStaleThreadsFromBackup();
+          } catch (error) {
+            restoreBackupBtn.disabled = !staleBackup.valid || staleBackup.entryCount === 0;
+            clearBackupBtn.disabled = false;
+            managed.announce(`Could not restore backup: ${error?.message || 'unknown error'}`, 'error');
+            return;
+          }
+          window.location.reload();
+        },
+      );
+      restoreBackupBtn.disabled = !staleBackup.valid || staleBackup.entryCount === 0;
+
+      clearBackupBtn = textButton(
+        'Clear backup',
+        'Delete the stored stale-cache backup from browser storage',
+        () => {
+          clearStaleThreadBackup(window.localStorage);
+          backupSection.remove();
+          save.focus();
+          managed.announce('Cleared stale-cache backup from browser storage.', 'info');
+        },
+      );
+
+      backupActions.append(restoreBackupBtn, clearBackupBtn);
+      backupSection.append(backupTitle, backupSummary, backupActions);
+    }
 
     let hiddenSection = null;
     if (preferences.hiddenChats?.length) {
@@ -6483,7 +6928,11 @@
         applyUserContentLang(label);
         label.textContent = hidden.title || hidden.id;
         const restore = textButton(t('settings.restore'), t('settings.restoreTooltip'), () => {
-          unhideChat(hidden.id);
+          const result = unhideChat(hidden.id);
+          if (result && !result.ok) {
+            managed.announce(result.message, 'error');
+            return;
+          }
           row.remove();
           if (!hiddenList.children.length) hiddenSection.remove();
         });
@@ -6493,8 +6942,12 @@
       hiddenSection.append(hiddenTitle, hiddenList);
     }
 
+    fields.append(notificationHistoryBtn);
     actions.append(cancel, save);
     dialog.append(heading, fields, feedback, actions);
+    if (backupSection) {
+      dialog.append(backupSection);
+    }
     if (hiddenSection) {
       dialog.append(hiddenSection);
     }
@@ -6629,6 +7082,7 @@
   let chatListVersion = 0;
   let normalizedTitleCache = new Map();
   let normalizedTitleCacheVersion = -1;
+  let baseCatalogueCache = { key: null, chats: [] };
   let filteredChatsCache = { key: null, chats: [] };
   let chatScanRunning = false;
   let scanFoundCount = 0;
@@ -6693,6 +7147,7 @@
     knownChats = next;
     chatListVersion += 1;
     rebuildNormalizedTitleCache(knownChats);
+    pruneRowPool();
   }
 
   function pruneSelection() {
@@ -6703,21 +7158,33 @@
     }
   }
 
-  function filteredChatsCacheKey() {
-    return `${chatListVersion}|${preferencesVersion}|${filtersVersion}|${catalogueSearchQuery}|${unreadVersion}|${pendingVersion}|${threadsVersion}`;
+  function baseCatalogueCacheKey() {
+    return `${chatListVersion}|${preferencesVersion}|${filtersVersion}|${unreadVersion}|${pendingVersion}|${threadsVersion}`;
   }
 
-  function filteredChats() {
-    const key = filteredChatsCacheKey();
-    if (filteredChatsCache.key === key) return filteredChatsCache.chats;
+  function filteredChatsCacheKey() {
+    return `${baseCatalogueCacheKey()}|${catalogueSearchQuery}`;
+  }
+
+  function baseCatalogueChats() {
+    const key = baseCatalogueCacheKey();
+    if (baseCatalogueCache.key === key) return baseCatalogueCache.chats;
     const visibleKnownChats = excludeHiddenChats(knownChats, preferences.hiddenChats)
       .map((chat) => ({
         ...chat,
         unread: chat.threadId ? (unreadByThreadId.get(chat.threadId) ?? 0) : unreadCountForTitle(chat.title),
         pending: chat.threadId ? pendingThreadIds.has(chat.threadId) : isReplyPendingForTitle(chat.title),
       }));
+    const chats = catalogueView(visibleKnownChats, activeFilters, preferences.prefixes, preferences.view);
+    baseCatalogueCache = { key, chats };
+    return chats;
+  }
+
+  function filteredChats() {
+    const key = filteredChatsCacheKey();
+    if (filteredChatsCache.key === key) return filteredChatsCache.chats;
     const chats = filterChatsByQuery(
-      catalogueView(visibleKnownChats, activeFilters, preferences.prefixes, preferences.view),
+      baseCatalogueChats(),
       catalogueSearchQuery,
       normalizedSearchKeyForChat,
     );
@@ -7024,8 +7491,12 @@
       scanFoundCount = 0;
       chatListVersion += 1;
       if (!lifetime.signal.aborted) {
-        if (aborted) renderManagerPanel();
-        else mountControls();
+        if (aborted) {
+          renderManagerPanel();
+        } else {
+          mountControls();
+          if (panelShell) renderManagerPanel();
+        }
       }
     }
   }
@@ -7257,6 +7728,7 @@
       );
     }
 
+    cancelSearchDebounce();
     catalogueSearchQuery = snapshot.searchQuery;
 
     const chats = filteredChats();
@@ -7336,11 +7808,12 @@
 
   function unhideChat(chatId) {
     const current = preferences.hiddenChats ?? [];
-    savePreferences(
+    const result = savePreferences(
       { ...preferences, hiddenChats: current.filter((c) => c.id !== chatId) },
       window.localStorage,
     );
-    renderManagerPanel();
+    if (result.ok) renderManagerPanel();
+    return result;
   }
 
   async function attemptUnavailableChatDelete(chat) {
@@ -7438,8 +7911,44 @@
     renderManagerPanel();
   }
 
+  const SEARCH_DEBOUNCE_MS = 120;
+  let searchDebounceTimer = null;
+
+  function cancelSearchDebounce() {
+    if (searchDebounceTimer === null) return;
+    window.clearTimeout(searchDebounceTimer);
+    ownedTimeouts.delete(searchDebounceTimer);
+    searchDebounceTimer = null;
+  }
+
+  function scheduleCatalogueSearchQuery(query) {
+    if (panelShell) {
+      const hasInput = Boolean(query);
+      if (panelShell.searchClearBtn.hidden === hasInput) {
+        panelShell.searchClearBtn.hidden = !hasInput;
+      }
+    }
+    cancelSearchDebounce();
+    searchDebounceTimer = later(() => {
+      searchDebounceTimer = null;
+      setCatalogueSearchQuery(query);
+    }, SEARCH_DEBOUNCE_MS);
+  }
+
   function clearCatalogueSearch() {
-    if (!catalogueSearchQuery) return;
+    const hadPendingDebounce = searchDebounceTimer !== null;
+    cancelSearchDebounce();
+    const hasInputValue = Boolean(panelShell?.searchInput?.value);
+    if (!catalogueSearchQuery && !hadPendingDebounce && !hasInputValue) return;
+    if (!catalogueSearchQuery) {
+      isSearchComposing = false;
+      if (panelShell) {
+        panelShell.searchInput.value = '';
+        panelShell.searchClearBtn.hidden = true;
+        panelShell.searchInput.focus();
+      }
+      return;
+    }
     const undoSnapshot = captureViewSelectionSnapshot();
     catalogueSearchQuery = '';
     isSearchComposing = false;
@@ -7450,7 +7959,49 @@
     renderManagerPanel(chats, { focusKey: 'filter:search-input' });
   }
 
+  function resetCatalogueFilters() {
+    const hasChips = activeFilters.size > 0;
+    const hasViewFilters = Boolean(preferences.view.onlyUnprefixed || preferences.view.hideCompleted);
+    if (!hasChips && !hasViewFilters) return;
+    const undoSnapshot = captureViewSelectionSnapshot();
+    if (hasChips) {
+      activeFilters.clear();
+      filtersVersion += 1;
+    }
+    if (hasViewFilters) {
+      savePreferences(
+        {
+          ...preferences,
+          view: {
+            ...preferences.view,
+            onlyUnprefixed: false,
+            hideCompleted: false,
+          },
+        },
+        window.localStorage,
+      );
+    }
+    const chats = pruneHiddenSelection(filteredChats(), {
+      undoSnapshot,
+      reason: 'resetting filters',
+    });
+    const focusKey = chats.length
+      ? `row:open:${chats[0].id}`
+      : (catalogueSearchQuery ? 'filter:search-input' : 'filter:unprefixed');
+    renderManagerPanel(chats, { focusKey });
+  }
+
   function setCatalogueSearchQuery(query) {
+    cancelSearchDebounce();
+    if (catalogueSearchQuery === query) {
+      if (panelShell) {
+        const hasSearchQuery = Boolean(catalogueSearchQuery);
+        if (panelShell.searchClearBtn.hidden === hasSearchQuery) {
+          panelShell.searchClearBtn.hidden = !hasSearchQuery;
+        }
+      }
+      return;
+    }
     const undoSnapshot = captureViewSelectionSnapshot();
     catalogueSearchQuery = query;
     const chats = pruneHiddenSelection(filteredChats(), {
@@ -7853,47 +8404,160 @@
     }
   }
 
+  function pruneRowPool(shell = panelShell) {
+    if (!shell?.rowPool) return;
+    const pruneKey = `${chatListVersion}|${preferencesVersion}`;
+    if (!shell.rowPool.size) {
+      shell.lastRowPoolPruneKey = pruneKey;
+      return;
+    }
+    const hiddenIds = new Set(
+      (preferences.hiddenChats ?? []).map((item) => (typeof item === 'string' ? item : item.id)),
+    );
+    const liveIds = new Set();
+    for (const chat of knownChats) {
+      if (!hiddenIds.has(chat.id)) liveIds.add(chat.id);
+    }
+    for (const id of shell.rowPool.keys()) {
+      if (!liveIds.has(id)) shell.rowPool.delete(id);
+    }
+    shell.lastRowPoolPruneKey = pruneKey;
+  }
+
   function reconcileChatListRows(shell, chats, busy) {
-    const { list, rowsById, emptyEl } = shell;
+    const { list, rowsById, rowPool, emptyEl, emptyTitleEl, emptyDetailEl, emptyActionsEl } = shell;
+    const pruneKey = `${chatListVersion}|${preferencesVersion}`;
     if (!chats.length) {
-      for (const record of rowsById.values()) record.el.remove();
+      for (const [id, record] of rowsById) {
+        record.el.remove();
+        rowPool.set(id, record);
+      }
       rowsById.clear();
+      if (shell.lastRowPoolPruneKey !== pruneKey) pruneRowPool(shell);
       if (activeRowMenu) closeRowMenu({ restoreFocus: false });
-      const emptyText = chatScanRunning ? t('panel.loadingChats') : t('panel.noChats');
-      if (emptyEl.textContent !== emptyText) emptyEl.textContent = emptyText;
+      const visibleKnownCount = excludeHiddenChats(knownChats, preferences.hiddenChats).length;
+      const hiddenCount = Math.max(0, knownChats.length - visibleKnownCount);
+      const descriptor = describeEmptyChatListState({
+        scanning: chatScanRunning,
+        knownCount: knownChats.length,
+        hiddenCount,
+        searchQuery: catalogueSearchQuery,
+        activeFilters,
+        view: preferences.view,
+        prefixes: preferences.prefixes,
+      });
+      const emptyKey = JSON.stringify([
+        descriptor.kind,
+        descriptor.title,
+        descriptor.detail,
+        descriptor.actions.map((action) => action.key),
+      ]);
+      if (shell.lastEmptyKey !== emptyKey) {
+        emptyEl.dataset.emptyKind = descriptor.kind;
+        emptyTitleEl.textContent = descriptor.title;
+        if (emptyTitleEl.parentNode !== emptyEl) emptyEl.append(emptyTitleEl);
+        if (descriptor.detail) {
+          emptyDetailEl.textContent = descriptor.detail;
+          if (emptyDetailEl.parentNode !== emptyEl) {
+            if (emptyActionsEl.parentNode === emptyEl) {
+              emptyEl.insertBefore(emptyDetailEl, emptyActionsEl);
+            } else {
+              emptyEl.append(emptyDetailEl);
+            }
+          }
+        } else if (emptyDetailEl.parentNode === emptyEl) {
+          emptyDetailEl.remove();
+        }
+        while (emptyActionsEl.firstChild) emptyActionsEl.firstChild.remove();
+        const actionHandlers = {
+          'clear-search': clearCatalogueSearch,
+          'reset-filters': resetCatalogueFilters,
+          'open-settings': configurePreferences,
+          refresh: scanAllChats,
+        };
+        const buttons = [];
+        for (const action of descriptor.actions) {
+          const handler = actionHandlers[action.key];
+          if (!handler) continue;
+          const btn = textButton(action.label, action.title, handler, {
+            className: 'zapia-manager-empty-action',
+            focusKey: action.focusKey,
+          });
+          btn.dataset.emptyAction = action.key;
+          btn.disabled = busy;
+          emptyActionsEl.append(btn);
+          buttons.push(btn);
+        }
+        shell.emptyActionButtons = buttons;
+        if (buttons.length) {
+          if (emptyActionsEl.parentNode !== emptyEl) emptyEl.append(emptyActionsEl);
+        } else if (emptyActionsEl.parentNode === emptyEl) {
+          emptyActionsEl.remove();
+        }
+        shell.lastEmptyKey = emptyKey;
+      } else {
+        for (const btn of shell.emptyActionButtons) {
+          btn.disabled = busy;
+        }
+      }
       if (emptyEl.parentNode !== list) list.append(emptyEl);
       return;
     }
 
     if (emptyEl.parentNode === list) emptyEl.remove();
+    shell.emptyActionButtons = [];
+    shell.lastEmptyKey = null;
 
     const nextIds = new Set(chats.map((chat) => chat.id));
     for (const [id, record] of rowsById) {
       if (!nextIds.has(id)) {
         record.el.remove();
         rowsById.delete(id);
+        rowPool.set(id, record);
       }
     }
+    if (shell.lastRowPoolPruneKey !== pruneKey) pruneRowPool(shell);
     if (activeRowMenu && !nextIds.has(activeRowMenu.dataset.chatId)) {
       closeRowMenu({ restoreFocus: false });
     }
 
+    const useFragment = typeof document.createDocumentFragment === 'function';
     let cursor = list.firstChild;
+    let fragment = null;
+    const flushFragment = (beforeNode) => {
+      if (!fragment) return;
+      list.insertBefore(fragment, beforeNode);
+      fragment = null;
+    };
+
     for (let rowIndex = 0; rowIndex < chats.length; rowIndex += 1) {
       const chat = chats[rowIndex];
       let record = rowsById.get(chat.id);
       if (!record) {
-        record = createChatRow(chat, busy, rowIndex);
+        record = rowPool.get(chat.id);
+        if (record) {
+          rowPool.delete(chat.id);
+          patchChatRow(record, chat, busy, rowIndex);
+        } else {
+          record = createChatRow(chat, busy, rowIndex);
+        }
         rowsById.set(chat.id, record);
       } else {
         patchChatRow(record, chat, busy, rowIndex);
       }
       if (record.el !== cursor) {
-        list.insertBefore(record.el, cursor);
+        if (useFragment) {
+          if (!fragment) fragment = document.createDocumentFragment();
+          fragment.append(record.el);
+        } else {
+          list.insertBefore(record.el, cursor);
+        }
       } else {
+        flushFragment(cursor);
         cursor = cursor.nextSibling;
       }
     }
+    flushFragment(cursor);
   }
 
   function syncProgressBanner(shell) {
@@ -7992,10 +8656,10 @@
     });
     searchInput.addEventListener('input', () => {
       if (isSearchComposing) return;
-      setCatalogueSearchQuery(searchInput.value);
+      scheduleCatalogueSearchQuery(searchInput.value);
     });
     searchInput.addEventListener('keydown', (event) => {
-      if (event.key !== 'Escape' || !catalogueSearchQuery) return;
+      if (event.key !== 'Escape' || (!catalogueSearchQuery && !searchInput.value && searchDebounceTimer === null)) return;
       event.preventDefault();
       clearCatalogueSearch();
     });
@@ -8105,7 +8769,22 @@
     viewOptionsNote.className = 'zapia-manager-view-options-note';
     viewOptionsNote.textContent = 'Priority sorting pauses while Plain is active.';
     viewOptionsNote.hidden = !preferences.view.onlyUnprefixed;
-    advanced.append(viewOptionsNote);
+    const initialHistoryLabel = formatNotificationHistoryLabel(notificationCenter.getState().historyCount);
+    const viewOptionsNotificationsBtn = textButton(
+      initialHistoryLabel,
+      'Open notification history',
+      () => notificationCenter.openDrawer({
+        focusOnOpen: true,
+        trigger: viewOptionsNotificationsBtn,
+      }),
+      {
+        className: 'zapia-manager-view-options-notifications',
+        focusKey: 'view:notifications',
+      },
+    );
+    viewOptionsNotificationsBtn.setAttribute('aria-controls', notificationCenter.DRAWER_ID);
+    viewOptionsNotificationsBtn.setAttribute('aria-expanded', String(Boolean(notificationCenter.getState().drawerOpen)));
+    advanced.append(viewOptionsNote, viewOptionsNotificationsBtn);
 
     const selectionBar = document.createElement('div');
     selectionBar.className = 'zapia-manager-selection-bar';
@@ -8127,6 +8806,12 @@
     list.setAttribute('role', 'list');
     const empty = document.createElement('li');
     empty.className = 'zapia-manager-empty';
+    const emptyTitleEl = document.createElement('p');
+    emptyTitleEl.className = 'zapia-manager-empty-title';
+    const emptyDetailEl = document.createElement('p');
+    emptyDetailEl.className = 'zapia-manager-empty-detail';
+    const emptyActionsEl = document.createElement('div');
+    emptyActionsEl.className = 'zapia-manager-empty-actions';
 
     const actions = document.createElement('div');
     actions.className = 'zapia-manager-panel-actions';
@@ -8199,11 +8884,18 @@
       advancedTitle,
       viewOptionControls,
       viewOptionsNote,
+      viewOptionsNotificationsBtn,
+      lastNotificationHistoryLabel: initialHistoryLabel,
       selectionBar,
       selectAllCheckbox,
       selectionCount,
       list,
       emptyEl: empty,
+      emptyTitleEl,
+      emptyDetailEl,
+      emptyActionsEl,
+      emptyActionButtons: [],
+      lastEmptyKey: null,
       actions,
       copyContextBtn,
       prefixOk,
@@ -8212,6 +8904,8 @@
       removeBtn,
       clearBtn,
       rowsById: new Map(),
+      rowPool: new Map(),
+      lastRowPoolPruneKey: null,
       renderedChats: [],
       savedScrollTop: restoredState?.listScroll ?? 0,
       initialScrollPending: Boolean(restoredState?.listScroll),
@@ -8341,26 +9035,22 @@
     return shell;
   }
 
-  function formatSummaryText(shownCount) {
-    if (batchProgress) return `${batchProgress}…`;
-    if (chatScanRunning) return t('panel.loading');
-    if (selectedChatIds.size) {
-      return selectedChatIds.size === 1
-        ? t('panel.selectedOne')
-        : t('panel.selected', { count: selectedChatIds.size });
-    }
-    if (activeFilters.size || preferences.view.onlyUnprefixed || catalogueSearchQuery) {
-      return t('panel.filteredCount', { shown: shownCount, total: knownChats.length });
-    }
-    return String(knownChats.length);
-  }
-
   function updateBatchProgress() {
     if (!panelShell) {
       renderManagerPanel();
       return;
     }
-    const summaryText = formatSummaryText(panelShell.renderedChats.length);
+    const summaryText = formatPanelSummaryText({
+      batchProgress,
+      chatScanRunning,
+      selectedCount: selectedChatIds.size,
+      visibleCount: panelShell.renderedChats.length,
+      totalCount: knownChats.length,
+      activeFilters,
+      view: preferences.view,
+      searchQuery: catalogueSearchQuery,
+      translate: t,
+    });
     if (panelShell.lastSummaryText !== summaryText) {
       panelShell.summary.textContent = summaryText;
       panelShell.lastSummaryText = summaryText;
@@ -8460,7 +9150,17 @@
         shell.lastLocale = locale;
       }
 
-      const summaryText = formatSummaryText(chats.length);
+      const summaryText = formatPanelSummaryText({
+        batchProgress,
+        chatScanRunning,
+        selectedCount: selectedChatIds.size,
+        visibleCount: chats.length,
+        totalCount: knownChats.length,
+        activeFilters,
+        view: preferences.view,
+        searchQuery: catalogueSearchQuery,
+        translate: t,
+      });
       if (shell.lastSummaryText !== summaryText) {
         shell.summary.textContent = summaryText;
         shell.lastSummaryText = summaryText;
@@ -8523,10 +9223,10 @@
       }
 
       // Filters / Search bar section
-      if (!isSearchComposing && shell.searchInput.value !== catalogueSearchQuery) {
+      if (!isSearchComposing && searchDebounceTimer === null && shell.searchInput.value !== catalogueSearchQuery) {
         shell.searchInput.value = catalogueSearchQuery;
       }
-      const hasSearchQuery = Boolean(catalogueSearchQuery);
+      const hasSearchQuery = Boolean((isSearchComposing || searchDebounceTimer !== null) ? shell.searchInput.value : catalogueSearchQuery);
       if (shell.searchClearBtn.hidden === hasSearchQuery) {
         shell.searchClearBtn.hidden = !hasSearchQuery;
       }
@@ -8581,6 +9281,7 @@
         shell.viewOptionsNote.hidden = !preferences.view.onlyUnprefixed;
         shell.lastViewOptionsKey = viewOptionsKey;
       }
+      syncViewOptionsNotificationButton(shell);
 
       // Chat list section
       const workingChatId = activeRowAction?.chatId ?? null;
@@ -8605,6 +9306,9 @@
               record.open.disabled = locks.rowActionLocked;
               record.menu.disabled = locks.rowActionLocked;
             }
+          }
+          for (const btn of shell.emptyActionButtons) {
+            btn.disabled = busy;
           }
         }
         if (shell.lastWorkingChatId !== workingChatId) {
@@ -8739,7 +9443,9 @@
   }
 
   function removeManagerPanel() {
+    cancelSearchDebounce();
     closeRowMenu();
+    panelShell?.rowPool?.clear();
     panelShell?.panel.remove();
     panelShell = null;
     document.querySelector(
@@ -9957,6 +10663,177 @@
     return btoa(binary);
   }
 
+  function base64ToBytes(base64) {
+    if (typeof base64 !== 'string' || !BASE64_PATTERN.test(base64)) {
+      throw new Error('Invalid base64 backup data.');
+    }
+    const binary = atob(base64);
+    const bytes = new Uint8Array(binary.length);
+    for (let i = 0; i < binary.length; i += 1) {
+      bytes[i] = binary.charCodeAt(i);
+    }
+    return bytes;
+  }
+
+  function formatBackupSize(bytes) {
+    const size = Math.max(0, Number(bytes) || 0);
+    if (size < 1024) return `${Math.round(size)} B`;
+    if (size < 1024 * 1024) return `${(size / 1024).toFixed(1)} KB`;
+    return `${(size / (1024 * 1024)).toFixed(2)} MB`;
+  }
+
+  function formatBackupTimestamp(isoString) {
+    const parsed = Date.parse(isoString);
+    if (!isoString || Number.isNaN(parsed)) return String(isoString ?? '');
+    try {
+      return new Date(parsed).toLocaleString();
+    } catch {
+      return String(isoString);
+    }
+  }
+
+  function inspectStaleThreadBackup(
+    storage = typeof window !== 'undefined' ? window.localStorage : null,
+    { backupKey = STALE_BACKUP_KEY } = {},
+  ) {
+    if (!storage || typeof storage.getItem !== 'function') return null;
+    let raw;
+    try {
+      raw = storage.getItem(backupKey);
+    } catch {
+      return {
+        exists: true,
+        valid: false,
+        savedAt: null,
+        entryCount: 0,
+        byteSize: 0,
+        entries: [],
+        error: 'The stored stale-cache backup could not be read.',
+      };
+    }
+    if (raw === null || raw === undefined) return null;
+
+    const rawText = String(raw);
+    const byteSize = typeof TextEncoder !== 'undefined'
+      ? new TextEncoder().encode(rawText).byteLength
+      : rawText.length;
+
+    try {
+      const parsed = JSON.parse(rawText);
+      if (
+        !parsed
+        || typeof parsed !== 'object'
+        || Array.isArray(parsed)
+        || typeof parsed.savedAt !== 'string'
+        || Number.isNaN(Date.parse(parsed.savedAt))
+        || !Array.isArray(parsed.entries)
+      ) {
+        return {
+          exists: true,
+          valid: false,
+          savedAt: null,
+          entryCount: 0,
+          byteSize,
+          entries: [],
+          error: 'The stored stale-cache backup is corrupted or unreadable.',
+        };
+      }
+
+      for (const entry of parsed.entries) {
+        if (
+          !entry
+          || typeof entry !== 'object'
+          || typeof entry.id !== 'string'
+          || !entry.id
+          || typeof entry.base64 !== 'string'
+          || !BASE64_PATTERN.test(entry.base64)
+        ) {
+          return {
+            exists: true,
+            valid: false,
+            savedAt: null,
+            entryCount: 0,
+            byteSize,
+            entries: [],
+            error: 'The stored stale-cache backup contains invalid chat records.',
+          };
+        }
+      }
+
+      return {
+        exists: true,
+        valid: true,
+        savedAt: parsed.savedAt,
+        entryCount: parsed.entries.length,
+        byteSize,
+        entries: parsed.entries,
+        error: null,
+      };
+    } catch {
+      return {
+        exists: true,
+        valid: false,
+        savedAt: null,
+        entryCount: 0,
+        byteSize,
+        entries: [],
+        error: 'The stored stale-cache backup is corrupted or unreadable.',
+      };
+    }
+  }
+
+  function clearStaleThreadBackup(
+    storage = typeof window !== 'undefined' ? window.localStorage : null,
+    { backupKey = STALE_BACKUP_KEY } = {},
+  ) {
+    if (!storage || typeof storage.removeItem !== 'function') return false;
+    storage.removeItem(backupKey);
+    return true;
+  }
+
+  async function restoreStaleThreadsToCacheWithDb(db, {
+    storage = typeof window !== 'undefined' ? window.localStorage : null,
+    storeName = THREAD_CACHE_STORE,
+    backupKey = STALE_BACKUP_KEY,
+  } = {}) {
+    const backup = inspectStaleThreadBackup(storage, { backupKey });
+    if (!backup) {
+      throw new Error('No stale-cache backup found.');
+    }
+    if (!backup.valid) {
+      throw new Error(backup.error || 'The stored stale-cache backup is corrupted or unreadable.');
+    }
+    const decoded = backup.entries.map((entry) => ({
+      id: entry.id,
+      bytes: base64ToBytes(entry.base64),
+    }));
+    await new Promise((resolve, reject) => {
+      const tx = db.transaction(storeName, 'readwrite');
+      const os = tx.objectStore(storeName);
+      for (const { id, bytes } of decoded) {
+        os.put(bytes, id);
+      }
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error || new Error('Failed to restore backup into Zapia cache.'));
+      tx.onabort = () => reject(tx.error || new Error('Backup restore transaction was aborted.'));
+    });
+    clearStaleThreadBackup(storage, { backupKey });
+    return { restoredCount: decoded.length };
+  }
+
+  async function restoreStaleThreadsFromBackup() {
+    return withThreadCache(THREAD_CACHE_DB, (db) => restoreStaleThreadsToCacheWithDb(db));
+  }
+
+  function buildStalePurgeDescription(count, existingBackup) {
+    const base = `${count} chat${count === 1 ? ' is' : 's are'} still listed by Zapia but ${count === 1 ? 'does' : 'do'} not exist on its servers. Removing ${count === 1 ? 'it' : 'them'} clears this browser's Zapia cache (a backup is kept in local storage) and reloads the page.`;
+    if (!existingBackup) return base;
+    if (existingBackup.valid) {
+      return `${base} Warning: a previous backup from ${formatBackupTimestamp(existingBackup.savedAt)} (${existingBackup.entryCount} chat${existingBackup.entryCount === 1 ? '' : 's'}) is already saved in local storage. Continuing will overwrite it.`;
+    }
+    return `${base} Warning: an unreadable backup is currently stored in local storage. Continuing will replace it.`;
+  }
+
   // Backs the raw entries up to localStorage first; nothing is deleted if that fails.
   async function removeStaleThreadsFromCacheWithDb(db, ids, {
     storage = typeof window !== 'undefined' ? window.localStorage : null,
@@ -10050,9 +10927,10 @@
       .map(({ id, title }) => title ?? t('stale.titleNotFound', { shortId: id.slice(-8) }));
     const moreCount = Math.max(0, resolved.length - 12);
 
+    const existingBackup = inspectStaleThreadBackup(window.localStorage);
     const choice = await showConfirmDialog({
       title: 'Clean stale Zapia cache?',
-      description: `${ids.length} chat${ids.length === 1 ? ' is' : 's are'} still listed by Zapia but ${ids.length === 1 ? 'does' : 'do'} not exist on its servers. Removing ${ids.length === 1 ? 'it' : 'them'} clears this browser's Zapia cache (a backup is kept in local storage) and reloads the page.`,
+      description: buildStalePurgeDescription(ids.length, existingBackup),
       items,
       itemsMoreCount: moreCount,
       actions: [
@@ -10066,7 +10944,12 @@
       await removeStaleThreadsFromCache(ids);
     } catch (error) {
       console.error('[Zapia Manager] Failed to clean stale Zapia cache:', error);
-      toast(t('error.cacheCleanFailed'), 'error');
+      toast(
+        isQuotaExceededError(error)
+          ? 'Could not clean the Zapia cache: browser storage is full. Clear the existing backup in Zapia Manager settings and try again.'
+          : t('error.cacheCleanFailed'),
+        'error',
+      );
       return;
     }
     window.location.reload();
