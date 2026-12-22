@@ -4896,8 +4896,52 @@
     return layoutGeometryCache.composerTop;
   }
 
+  function isHeadingElement(node) {
+    return node instanceof Element && (node.tagName === 'H1' || node.tagName === 'H2' || node.tagName === 'H3');
+  }
+
+  function isComposerAttachmentNode(node) {
+    if (!(node instanceof Element) || node.tagName !== 'FLT-SEMANTICS') return false;
+    const ariaLabel = node.getAttribute('aria-label') || '';
+    if (ariaLabel) return ariaLabel.includes('Adicionar anexo');
+    if (hasNestedSemantics(node)) return false;
+    return (node.textContent || '').includes('Adicionar anexo');
+  }
+
+  function isChatInfoHeaderLabelNode(node) {
+    if (!(node instanceof Element)) return false;
+    const ariaLabel = node.getAttribute('aria-label') || '';
+    if (/informações do chat/iu.test(ariaLabel)) return true;
+    const ariaDescription = node.getAttribute('aria-description') || '';
+    if (/informações do chat/iu.test(ariaDescription)) return true;
+    if (node.tagName === 'FLT-SEMANTICS' && (ariaLabel || hasNestedSemantics(node))) return false;
+    return /informações do chat/iu.test(node.textContent || '');
+  }
+
+  function subtreeContainsComposer(node, composerNode) {
+    if (!(node instanceof Element)) return false;
+    if (composerNode && (node === composerNode || node.contains?.(composerNode))) return true;
+    if (isComposerAttachmentNode(node)) return true;
+    if (node.tagName === 'FLT-SEMANTICS' || node.tagName === 'FLUTTER-VIEW' || node.querySelector?.('flt-semantics')) {
+      for (const sem of node.querySelectorAll?.('flt-semantics') ?? []) {
+        if (isComposerAttachmentNode(sem)) return true;
+      }
+    }
+    return false;
+  }
+
+  function subtreeAffectsTabTitle(node) {
+    if (!(node instanceof Element)) return false;
+    if (isHeadingElement(node) || isChatInfoHeaderLabelNode(node)) return true;
+    if (node.querySelector?.('h1, h2, h3')) return true;
+    for (const btn of node.querySelectorAll?.('flt-semantics[role="button"]') ?? []) {
+      if (isChatInfoHeaderLabelNode(btn)) return true;
+    }
+    return false;
+  }
+
   function isRelevantGeometryMutation(mutation) {
-    if (mutation.target instanceof Element && mutation.target.closest('[data-zapia-manager-control]')) {
+    if (isManagedNode(mutation.target)) {
       return false;
     }
     if (mutation.type === 'attributes') {
@@ -4907,7 +4951,7 @@
       const parent = mutation.target instanceof Element
         ? mutation.target
         : mutation.target?.parentElement;
-      if (!parent || parent.closest('[data-zapia-manager-control]')) return false;
+      if (!parent || isManagedNode(parent)) return false;
       return Boolean(parent.closest('flt-semantics, h1, h2, h3'));
     }
     if (mutation.type === 'childList') {
@@ -4920,7 +4964,7 @@
       }
       for (const node of [...(mutation.addedNodes ?? []), ...(mutation.removedNodes ?? [])]) {
         if (!(node instanceof Element)) continue;
-        if (node.closest('[data-zapia-manager-control]')) continue;
+        if (isManagedNode(node)) continue;
         if (
           node.tagName === 'FLT-SEMANTICS'
           || node.tagName === 'FLUTTER-VIEW'
@@ -4936,6 +4980,125 @@
     return false;
   }
 
+  function classifyMutationBatch(mutations) {
+    const result = {
+      invalidateSidebar: false,
+      invalidateComposer: false,
+      invalidateChatInfoTitle: false,
+      bumpSemantics: false,
+      scheduleTabTitle: false,
+      scheduleChatInfoCopy: false,
+    };
+    const onChatInfo = isChatInfoPath(location.pathname);
+    const navNode = layoutGeometryCache.viewport?.nav ?? null;
+    const hasSidebarCache = layoutGeometryCache.viewport !== undefined || layoutGeometryCache.navRight !== undefined;
+    const composerNode = layoutGeometryCache.composerNode;
+    const hasComposerCache = layoutGeometryCache.composerTop !== undefined;
+    const chatInfoNode = layoutGeometryCache.chatInfoTitle?.node ?? null;
+    const hasChatInfoCache = layoutGeometryCache.chatInfoTitle !== undefined;
+
+    for (const mutation of mutations) {
+      if (isManagedNode(mutation.target)) continue;
+      let externalChangedNodes = null;
+      if (mutation.type === 'childList') {
+        const changedNodes = [
+          ...(mutation.addedNodes ?? []),
+          ...(mutation.removedNodes ?? []),
+        ];
+        if (changedNodes.length > 0) {
+          externalChangedNodes = changedNodes.filter((node) => !isManagedNode(node));
+          if (externalChangedNodes.length === 0) continue;
+        } else {
+          externalChangedNodes = [];
+        }
+      }
+
+      if (onChatInfo && !document.hidden) {
+        result.scheduleChatInfoCopy = true;
+      }
+
+      const targetEl = mutation.target instanceof Element
+        ? mutation.target
+        : (mutation.target?.parentElement ?? null);
+
+      const relevantGeometry = isRelevantGeometryMutation(mutation);
+      if (relevantGeometry) {
+        result.bumpSemantics = true;
+
+        if (hasSidebarCache && !result.invalidateSidebar) {
+          if (
+            !navNode
+            || !navNode.isConnected
+            || targetEl === navNode
+            || (navNode.contains?.(targetEl) && mutation.type === 'childList')
+          ) {
+            result.invalidateSidebar = true;
+          }
+        }
+
+        if (hasComposerCache && !result.invalidateComposer) {
+          if (!composerNode || !composerNode.isConnected) {
+            result.invalidateComposer = true;
+          } else if (
+            targetEl === composerNode
+            || composerNode.contains?.(targetEl)
+            || isComposerAttachmentNode(targetEl)
+          ) {
+            result.invalidateComposer = true;
+          } else if (
+            mutation.type === 'childList'
+            && externalChangedNodes?.some((node) => subtreeContainsComposer(node, composerNode))
+          ) {
+            result.invalidateComposer = true;
+          }
+        }
+
+        if (onChatInfo && hasChatInfoCache && !result.invalidateChatInfoTitle) {
+          if (
+            !chatInfoNode
+            || !chatInfoNode.isConnected
+            || mutation.type === 'childList'
+            || targetEl === chatInfoNode
+            || chatInfoNode.contains?.(targetEl)
+            || isHeadingElement(targetEl)
+          ) {
+            result.invalidateChatInfoTitle = true;
+          }
+        }
+      }
+
+      if (browserTabTitleSyncActive && !document.hidden && !result.scheduleTabTitle) {
+        if (mutation.type === 'attributes') {
+          if (
+            mutation.attributeName === 'role'
+            || isHeadingElement(targetEl)
+            || isChatInfoHeaderLabelNode(targetEl)
+          ) {
+            result.scheduleTabTitle = true;
+          }
+        } else if (mutation.type === 'characterData') {
+          if (
+            targetEl?.closest?.('h1, h2, h3')
+            || isChatInfoHeaderLabelNode(targetEl)
+            || /informações do chat/iu.test(mutation.target?.textContent || '')
+          ) {
+            result.scheduleTabTitle = true;
+          }
+        } else if (mutation.type === 'childList') {
+          if (
+            targetEl?.closest?.('h1, h2, h3')
+            || isChatInfoHeaderLabelNode(targetEl)
+            || externalChangedNodes?.some((node) => subtreeAffectsTabTitle(node))
+          ) {
+            result.scheduleTabTitle = true;
+          }
+        }
+      }
+    }
+
+    return result;
+  }
+
   function installLayoutGeometryInvalidation() {
     layoutGeometryCache.route = location.href;
     const handleViewportChange = () => {
@@ -4948,24 +5111,28 @@
 
     if (layoutGeometryObserver || !document.documentElement) return;
     layoutGeometryObserver = new MutationObserver((mutations) => {
-      let invalidateContent = false;
-      let invalidateSidebar = false;
-      for (const mutation of mutations) {
-        if (!isRelevantGeometryMutation(mutation)) continue;
-        invalidateContent = true;
-        if (
-          !layoutGeometryCache.viewport?.nav
-          || !layoutGeometryCache.viewport.nav.isConnected
-          || mutation.target === layoutGeometryCache.viewport.nav
-        ) {
-          invalidateSidebar = true;
+      const scope = classifyMutationBatch(mutations);
+      if (scope.bumpSemantics || scope.invalidateSidebar || scope.invalidateComposer || scope.invalidateChatInfoTitle) {
+        semanticsRevision += 1;
+        if (scope.invalidateSidebar) {
+          layoutGeometryCache.viewport = undefined;
+          layoutGeometryCache.navRect = undefined;
+          layoutGeometryCache.navRight = undefined;
+        }
+        if (scope.invalidateComposer) {
+          layoutGeometryCache.composerTop = undefined;
+          layoutGeometryCache.composerNode = null;
+        }
+        if (scope.invalidateChatInfoTitle) {
+          layoutGeometryCache.chatInfoTitle = undefined;
+          pendingChatInfoTitleHit = null;
         }
       }
-      if (invalidateSidebar) {
-        invalidateLayoutGeometryCache('all');
-      } else if (invalidateContent) {
-        invalidateLayoutGeometryCache('composer');
-        invalidateLayoutGeometryCache('chatInfoTitle');
+      if (scope.scheduleTabTitle) {
+        scheduleBrowserTabTitleSync();
+      }
+      if (scope.scheduleChatInfoCopy) {
+        scheduleChatInfoTitleCopySync();
       }
     });
     ownedObservers.add(layoutGeometryObserver);
@@ -4973,7 +5140,7 @@
       childList: true,
       subtree: true,
       attributes: true,
-      attributeFilter: ['aria-label'],
+      attributeFilter: ['aria-label', 'role'],
       characterData: true,
     });
   }
@@ -5001,8 +5168,12 @@
     queuedThreadSync = null;
     pendingRenames.clear();
     activeActionCursors = null;
+    browserTabTitleSyncActive = false;
     browserTabTitleTimer = null;
     browserTabTitleScheduled = false;
+    cancelChatInfoTitleCopyFrame();
+    lastChatInfoCopyLeft = null;
+    lastChatInfoCopyTop = null;
     notificationCenter.dispose();
     for (const id of ownedTimeouts) window.clearTimeout(id);
     for (const id of ownedIntervals) window.clearInterval(id);
@@ -5440,7 +5611,7 @@
   }
 
   const BROWSER_TAB_TITLE_THROTTLE_MS = 250;
-  let browserTabTitleObserver = null;
+  let browserTabTitleSyncActive = false;
   let browserTabTitleScheduled = false;
   let browserTabTitleTimer = null;
   let lastBrowserTabTitleSyncAt = 0;
@@ -5524,39 +5695,9 @@
   }
 
   function installBrowserTabTitleSync() {
-    if (browserTabTitleObserver) return;
-
-    const start = () => {
-      const target = document.querySelector('flt-semantics-host') || document.body;
-      if (!target) {
-        later(start, 50);
-        return;
-      }
-
-      browserTabTitleObserver = new MutationObserver((records) => {
-        if (document.hidden || !hasExternalMutation(records)) return;
-        scheduleBrowserTabTitleSync();
-      });
-      ownedObservers.add(browserTabTitleObserver);
-
-      browserTabTitleObserver.observe(
-        target,
-        {
-          childList: true,
-          subtree: true,
-          characterData: true,
-          attributes: true,
-          attributeFilter: [
-            'aria-label',
-            'role',
-          ],
-        },
-      );
-
-      scheduleBrowserTabTitleSync();
-    };
-
-    start();
+    if (browserTabTitleSyncActive) return;
+    browserTabTitleSyncActive = true;
+    scheduleBrowserTabTitleSync();
   }
 
   function semanticMenuButton() {
@@ -6057,8 +6198,38 @@
   }
 
   let chatInfoTitleCopyButton = null;
+  let chatInfoTitleCopyFrameId = null;
+  let lastChatInfoCopyLeft = null;
+  let lastChatInfoCopyTop = null;
+
+  function cancelChatInfoTitleCopyFrame() {
+    if (chatInfoTitleCopyFrameId === null) return;
+    window.cancelAnimationFrame(chatInfoTitleCopyFrameId);
+    ownedFrames.delete(chatInfoTitleCopyFrameId);
+    chatInfoTitleCopyFrameId = null;
+  }
+
+  function scheduleChatInfoTitleCopySync() {
+    if (
+      chatInfoTitleCopyFrameId !== null
+      || lifetime.signal.aborted
+      || document.hidden
+      || !isChatInfoPath(location.pathname)
+    ) {
+      return;
+    }
+    chatInfoTitleCopyFrameId = frame(() => {
+      chatInfoTitleCopyFrameId = null;
+      if (!document.hidden && isChatInfoPath(location.pathname)) {
+        syncChatInfoTitleCopyButton();
+      }
+    });
+  }
 
   function removeChatInfoTitleCopyButton() {
+    cancelChatInfoTitleCopyFrame();
+    lastChatInfoCopyLeft = null;
+    lastChatInfoCopyTop = null;
     if (!chatInfoTitleCopyButton) return;
     chatInfoTitleCopyButton.remove();
     chatInfoTitleCopyButton = null;
@@ -6107,6 +6278,8 @@
         event.stopPropagation();
         chatInfoTitleCopyButton.click();
       });
+      lastChatInfoCopyLeft = null;
+      lastChatInfoCopyTop = null;
       document.body.append(chatInfoTitleCopyButton);
     } else {
       if (chatInfoTitleCopyButton.textContent !== buttonText) {
@@ -6124,8 +6297,16 @@
       window.innerWidth,
     );
     if (pos) {
-      chatInfoTitleCopyButton.style.left = `${pos.left}px`;
-      chatInfoTitleCopyButton.style.top = `${pos.top}px`;
+      const nextLeft = `${pos.left}px`;
+      const nextTop = `${pos.top}px`;
+      if (lastChatInfoCopyLeft !== nextLeft) {
+        chatInfoTitleCopyButton.style.left = nextLeft;
+        lastChatInfoCopyLeft = nextLeft;
+      }
+      if (lastChatInfoCopyTop !== nextTop) {
+        chatInfoTitleCopyButton.style.top = nextTop;
+        lastChatInfoCopyTop = nextTop;
+      }
     }
   }
 
@@ -6167,15 +6348,9 @@
 
     window.addEventListener('resize', syncChatInfoTitleCopyButton, { passive: true, signal: lifetime.signal });
     window.addEventListener('popstate', syncChatInfoTitleCopyButton, { signal: lifetime.signal });
-
-    if (document.body && typeof MutationObserver !== 'undefined') {
-      const observer = new MutationObserver((records) => {
-        if (document.hidden || !isChatInfoPath(location.pathname) || !hasExternalMutation(records)) return;
-        syncChatInfoTitleCopyButton();
-      });
-      observer.observe(document.body, { childList: true, subtree: true });
-      ownedObservers.add(observer);
-    }
+    document.addEventListener('visibilitychange', () => {
+      if (document.hidden) cancelChatInfoTitleCopyFrame();
+    }, { signal: lifetime.signal });
 
     syncChatInfoTitleCopyButton();
   }
