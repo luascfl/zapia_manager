@@ -5105,7 +5105,7 @@ test('60Hz streaming mutations through the tab-title observer trigger at most 4 
 
 function bootUserscriptHarness(
   chats,
-  { listScroll = 0, fetchImpl = null, pathname = '/chat', setupDom = null, indexedDB: customIndexedDB = null, clock = null, initialLocalStorage = null, transformSource = null } = {},
+  { listScroll = 0, activeCatalogueId = null, fetchImpl = null, pathname = '/chat', setupDom = null, indexedDB: customIndexedDB = null, clock = null, initialLocalStorage = null, transformSource = null } = {},
 ) {
   const metrics = {
     createdElements: 0,
@@ -5145,7 +5145,7 @@ function bootUserscriptHarness(
         filters: [],
         selection: [],
         sidebarTopOffset: 200,
-        activeCatalogueId: null,
+        activeCatalogueId,
         activeCatalogueUrl: 'https://app.zapia.com/chat',
         listScroll,
         complete: true,
@@ -5605,7 +5605,7 @@ test('zapia-manager.user.js contains zero window.confirm calls and gates delete/
   const source = readFileSync(new URL('../zapia-manager.user.js', import.meta.url), 'utf8');
   assert.equal(/\bwindow\.confirm\s*\(/.test(source), false, 'window.confirm must not be used');
   assert.match(source, /async function deleteSelectedChats\(\)[\s\S]*?confirmChatDeletion/);
-  assert.match(source, /async function runCurrentChatShortcut\(action\)[\s\S]*?confirmChatDeletion/);
+  assert.match(source, /async function runCurrentChatShortcut\(action\)[\s\S]*?confirmChatDeletion[\s\S]*?deleteChat\s*\(\s*null\s*,\s*currentTitle\s*\)/);
   assert.match(source, /const deleteItem = textButton\(t\('menu\.delete'\)[\s\S]*?confirmChatDeletion/);
   assert.match(source, /async function promptUnavailableChatRecovery\(chatId\)[\s\S]*?showConfirmDialog/);
   assert.match(source, /async function purgeStaleThreads\(\)[\s\S]*?showConfirmDialog/);
@@ -6435,6 +6435,121 @@ test('Alt+X delete shortcut requires confirmation when chats are selected and do
     await new Promise((resolve) => setTimeout(resolve, 0));
     const infoToasts = [...env.doc.querySelectorAll('.zapia-manager-toast-info .zapia-manager-toast-message')].map((el) => el.textContent);
     assert.ok(infoToasts.some((msg) => msg.includes('targets the open chat')));
+  } finally {
+    env.sandbox.__zapiaManager.dispose();
+  }
+});
+
+test('Alt+X delete shortcut invokes deleteChat after confirmation, triggers native deletion, and removes chat from catalogue', async () => {
+  const chats = [
+    { id: 'c1', threadId: 't1', title: '✔ First', pinned: false },
+    { id: 'c2', threadId: 't2', title: 'Second', pinned: false },
+  ];
+  const calls = [];
+  let nativeMenu = null;
+  let nativeDialog = null;
+
+  const env = bootUserscriptHarness(chats, {
+    activeCatalogueId: 'c2',
+    setupDom: (doc) => {
+      const header = doc.createElement('h2');
+      header.textContent = 'Second';
+      header.getBoundingClientRect = () => ({ left: 320, top: 12, right: 560, bottom: 52, width: 240, height: 40 });
+      doc.body.appendChild(header);
+
+      const menuBtn = doc.createElement('flt-semantics');
+      menuBtn.setAttribute('role', 'button');
+      menuBtn.setAttribute('aria-label', 'Mais ações');
+      menuBtn.getBoundingClientRect = () => ({ left: 900, top: 12, right: 940, bottom: 52, width: 40, height: 40 });
+      menuBtn.addEventListener('click', () => {
+        calls.push('open-native-menu');
+        if (nativeMenu) return;
+        nativeMenu = doc.createElement('div');
+        nativeMenu.setAttribute('role', 'menu');
+        nativeMenu.getBoundingClientRect = () => ({ left: 820, top: 56, right: 940, bottom: 140, width: 120, height: 84 });
+
+        const deleteMenuItem = doc.createElement('button');
+        deleteMenuItem.setAttribute('role', 'menuitem');
+        deleteMenuItem.textContent = 'Excluir';
+        deleteMenuItem.getBoundingClientRect = () => ({ left: 824, top: 60, right: 936, bottom: 96, width: 112, height: 36 });
+        deleteMenuItem.addEventListener('click', () => {
+          calls.push('click-native-delete');
+          nativeMenu?.remove();
+          nativeMenu = null;
+
+          nativeDialog = doc.createElement('div');
+          nativeDialog.setAttribute('role', 'dialog');
+          nativeDialog.textContent = 'Excluir conversa?';
+          nativeDialog.getBoundingClientRect = () => ({ left: 360, top: 220, right: 720, bottom: 420, width: 360, height: 200 });
+
+          const confirmNativeBtn = doc.createElement('button');
+          confirmNativeBtn.textContent = 'Excluir';
+          confirmNativeBtn.getBoundingClientRect = () => ({ left: 600, top: 360, right: 700, bottom: 400, width: 100, height: 40 });
+          confirmNativeBtn.addEventListener('click', () => {
+            calls.push('confirm-native-delete');
+            nativeDialog?.remove();
+            nativeDialog = null;
+          });
+          nativeDialog.appendChild(confirmNativeBtn);
+          doc.body.appendChild(nativeDialog);
+        });
+
+        nativeMenu.appendChild(deleteMenuItem);
+        doc.body.appendChild(nativeMenu);
+      });
+      doc.body.appendChild(menuBtn);
+    },
+  });
+
+  try {
+    const panel = env.doc.querySelector('[data-zapia-manager-panel]');
+    assert.equal(panel.querySelectorAll('.zapia-manager-chat-option').length, 2);
+
+    const keydownListeners = env.doc._listeners.get('keydown') ?? [];
+    assert.ok(keydownListeners.length > 0);
+    for (const fn of keydownListeners) {
+      fn({
+        altKey: true,
+        shiftKey: false,
+        ctrlKey: false,
+        metaKey: false,
+        code: 'KeyX',
+        key: 'x',
+        defaultPrevented: false,
+        target: env.doc.body,
+        preventDefault() {},
+        stopPropagation() {},
+      });
+    }
+    await Promise.resolve();
+
+    const dialog = env.doc.querySelector('dialog[open]');
+    assert.ok(dialog, 'Alt+X should open the custom confirmation dialog');
+    assert.match(dialog.textContent, /Second/);
+
+    const confirmBtn = [...dialog.querySelectorAll('button')].find(
+      (btn) => btn.textContent === 'Delete' || btn.textContent === 'Excluir',
+    );
+    assert.ok(confirmBtn, 'confirmation dialog should expose a delete button');
+    confirmBtn.dispatchEvent({ type: 'click', bubbles: true });
+
+    // Let async waitFor/deleteChat microtasks settle
+    for (let i = 0; i < 10; i += 1) {
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    }
+
+    assert.deepEqual(calls, [
+      'open-native-menu',
+      'click-native-delete',
+      'confirm-native-delete',
+    ]);
+    assert.equal(nativeDialog, null);
+
+    const remainingTitles = [...panel.querySelectorAll('.zapia-manager-chat-title')].map((el) => el.textContent);
+    assert.deepEqual(remainingTitles, ['✔ First']);
+
+    const errorToasts = [...env.doc.querySelectorAll('.zapia-manager-toast-error .zapia-manager-toast-message')];
+    assert.equal(errorToasts.length, 0);
   } finally {
     env.sandbox.__zapiaManager.dispose();
   }
@@ -9149,6 +9264,75 @@ test('zero known chats after scan renders No chats found yet with working Refres
     }
   } finally {
     sim.dispose();
+  }
+});
+
+test('unread filter chip localizes visible label and tooltip on boot and locale switches without overwriting aria-label', () => {
+  assert.equal(manager.MESSAGES.en['panel.filterUnreadLabel'], 'Unread');
+  assert.equal(manager.MESSAGES['pt-BR']['panel.filterUnreadLabel'], 'Não lidas');
+
+  const env = bootUserscriptHarness([
+    { id: 'c1', threadId: 't1', title: 'Alpha', pinned: false, unreadCount: 2 },
+  ]);
+  try {
+    const panel = env.doc.querySelector('[data-zapia-manager-panel]');
+    const unreadChip = panel.querySelector('.zapia-manager-unread-filter');
+    const numberedChip = panel.querySelector('[data-focus-key="filter:numbered"]');
+    const prefix0Chip = panel.querySelector('[data-focus-key="filter:prefix-0"]');
+    const prefix1Chip = panel.querySelector('[data-focus-key="filter:prefix-1"]');
+    assert.ok(unreadChip);
+    assert.ok(numberedChip);
+    assert.ok(prefix0Chip);
+    assert.ok(prefix1Chip);
+
+    // Initial boot in default pt-BR localizes visible label and hint without setting aria-label.
+    assert.equal(unreadChip.textContent, 'Não lidas');
+    assert.equal(unreadChip.title, manager.MESSAGES['pt-BR']['panel.filterUnread']);
+    assert.equal(unreadChip.getAttribute('aria-description'), manager.MESSAGES['pt-BR']['panel.filterUnread']);
+    assert.equal(unreadChip.getAttribute('aria-label'), null);
+
+    const switchLocale = (nextLocale) => {
+      panel.querySelector('.zapia-manager-settings-trigger').dispatchEvent({ type: 'click', bubbles: true });
+      const dialog = env.doc.querySelector('dialog[open].zapia-manager-settings');
+      assert.ok(dialog);
+      const select = dialog.querySelector('select');
+      assert.ok(select);
+      select.value = nextLocale;
+      dialog.querySelectorAll('.zapia-manager-settings-actions button')[1].dispatchEvent({ type: 'click', bubbles: true });
+    };
+
+    // Simulate a stale aria-label on the unread chip before switching locale to verify it is cleared.
+    unreadChip.setAttribute('aria-label', 'Stale label');
+
+    // Switch to English
+    switchLocale('en');
+    assert.equal(unreadChip.textContent, 'Unread');
+    assert.equal(unreadChip.title, manager.MESSAGES.en['panel.filterUnread']);
+    assert.equal(unreadChip.getAttribute('aria-description'), manager.MESSAGES.en['panel.filterUnread']);
+    assert.equal(unreadChip.getAttribute('aria-label'), null);
+    assert.equal(numberedChip.title, manager.MESSAGES.en['panel.filterNumbered']);
+    assert.equal(numberedChip.getAttribute('aria-description'), manager.MESSAGES.en['panel.filterNumbered']);
+    assert.equal(numberedChip.getAttribute('aria-label'), null);
+    assert.equal(prefix0Chip.title, manager.MESSAGES.en['panel.filterPrefixFirst']);
+    assert.equal(prefix0Chip.getAttribute('aria-label'), manager.MESSAGES.en['panel.filterPrefixFirst']);
+    assert.equal(prefix1Chip.title, manager.MESSAGES.en['panel.filterPrefixSecond']);
+    assert.equal(prefix1Chip.getAttribute('aria-label'), manager.MESSAGES.en['panel.filterPrefixSecond']);
+
+    // Switch back to pt-BR
+    switchLocale('pt-BR');
+    assert.equal(unreadChip.textContent, 'Não lidas');
+    assert.equal(unreadChip.title, manager.MESSAGES['pt-BR']['panel.filterUnread']);
+    assert.equal(unreadChip.getAttribute('aria-description'), manager.MESSAGES['pt-BR']['panel.filterUnread']);
+    assert.equal(unreadChip.getAttribute('aria-label'), null);
+    assert.equal(numberedChip.title, manager.MESSAGES['pt-BR']['panel.filterNumbered']);
+    assert.equal(numberedChip.getAttribute('aria-description'), manager.MESSAGES['pt-BR']['panel.filterNumbered']);
+    assert.equal(numberedChip.getAttribute('aria-label'), null);
+    assert.equal(prefix0Chip.title, manager.MESSAGES['pt-BR']['panel.filterPrefixFirst']);
+    assert.equal(prefix0Chip.getAttribute('aria-label'), manager.MESSAGES['pt-BR']['panel.filterPrefixFirst']);
+    assert.equal(prefix1Chip.title, manager.MESSAGES['pt-BR']['panel.filterPrefixSecond']);
+    assert.equal(prefix1Chip.getAttribute('aria-label'), manager.MESSAGES['pt-BR']['panel.filterPrefixSecond']);
+  } finally {
+    env.sandbox.__zapiaManager.dispose();
   }
 });
 
