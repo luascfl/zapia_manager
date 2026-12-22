@@ -649,7 +649,9 @@
     if (!doc) return null;
     const docLang = normalizeLocaleTag(doc.documentElement?.lang || doc.documentElement?.getAttribute?.('lang'));
     if (docLang === 'pt-BR') return 'pt-BR';
-    if (doc.querySelector?.('flt-semantics[aria-label="Menu de navegação"]')) return 'pt-BR';
+    for (const locale of ['pt-BR', 'en']) {
+      if (findHostNavigationByLocale(locale, null, doc)) return locale;
+    }
     return docLang;
   }
 
@@ -699,41 +701,195 @@
     if (key) return t(key, error.details ?? {}, locale);
     return t('error.generic', {}, locale);
   }
-  const NAVIGATION_ACTION_LABELS = new Set([
-    'Novo Chat',
-    'Novo chat',
-    'Buscar',
-    'Artefatos',
-    'Rotinas',
-    'Agendados',
-    'Radar',
-    'Conectar',
-    'Conectores',
-    'Ganhe',
-    'Compartilhe e ganhe',
-    'Indique e ganhe',
-    'Fixados',
-    'Conversas',
-    'Abrir notificações',
-  ]);
+  // Centralized bilingual (en / pt-BR) registry for Zapia Web host DOM labels and patterns.
+  const HOST_SELECTORS = Object.freeze({
+    navigationContainer: Object.freeze({
+      'pt-BR': Object.freeze(['Menu de navegação']),
+      en: Object.freeze(['Navigation menu', 'Navigation Menu', 'Navigation', 'Sidebar']),
+    }),
+    primaryNavigation: Object.freeze({
+      'pt-BR': Object.freeze([
+        'Novo Chat',
+        'Novo chat',
+        'Buscar',
+        'Artefatos',
+        'Rotinas',
+        'Agendados',
+        'Radar',
+        'Conectar',
+        'Conectores',
+        'Ganhe',
+        'Compartilhe e ganhe',
+        'Indique e ganhe',
+      ]),
+      en: Object.freeze([
+        'New Chat',
+        'New chat',
+        'Search',
+        'Artifacts',
+        'Routines',
+        'Scheduled',
+        'Radar',
+        'Connect',
+        'Connectors',
+        'Earn',
+        'Share and earn',
+        'Refer and earn',
+        'Invite and earn',
+      ]),
+    }),
+    sections: Object.freeze({
+      pinned: Object.freeze({
+        'pt-BR': Object.freeze(['Fixados']),
+        en: Object.freeze(['Pinned']),
+      }),
+      chats: Object.freeze({
+        'pt-BR': Object.freeze(['Conversas']),
+        en: Object.freeze(['Chats', 'Conversations']),
+      }),
+    }),
+    notifications: Object.freeze({
+      'pt-BR': Object.freeze(['Abrir notificações']),
+      en: Object.freeze(['Open notifications', 'Notifications']),
+    }),
+    brandLogo: Object.freeze({
+      'pt-BR': Object.freeze(['Logo Zapia']),
+      en: Object.freeze(['Zapia Logo', 'Zapia logo']),
+    }),
+    newChatPattern: Object.freeze({
+      'pt-BR': /^novo chat$/iu,
+      en: /^new chat$/iu,
+      combined: /^(?:novo chat|new chat)$/iu,
+    }),
+    promoNavigationPattern: Object.freeze({
+      'pt-BR': /^(?:ganhe o zapia pro\b|ganhe$)/iu,
+      en: /^(?:get zapia pro\b|earn zapia pro\b|earn$)/iu,
+      combined: /^(?:ganhe o zapia pro\b|ganhe$|get zapia pro\b|earn zapia pro\b|earn$)/iu,
+    }),
+    radarNavigationPattern: Object.freeze({
+      'pt-BR': /^Radar(?:\s+\d+(?:\s+não\s+lidas?)?)?$/iu,
+      en: /^Radar(?:\s+\d+(?:\s+unread(?:\s+messages?)?)?)?$/iu,
+      combined: /^Radar(?:\s+\d+(?:\s+(?:não\s+lidas?|unread(?:\s+messages?)?))?)?$/iu,
+    }),
+    unreadSuffixPattern: Object.freeze({
+      'pt-BR': /\s+\d+\s+não\s+lidas?$/iu,
+      en: /\s+\d+\s+unread(?:\s+messages?)?$/iu,
+      combined: /\s+\d+\s+(?:não\s+lidas?|unread(?:\s+messages?)?)$/iu,
+    }),
+    composerAttachment: Object.freeze({
+      'pt-BR': Object.freeze(['Adicionar anexo']),
+      en: Object.freeze(['Add attachment', 'Attach file']),
+      containsPattern: /(?:adicionar anexo|add attachment|attach file)/iu,
+      prefixPattern: /^(?:adicionar anexo|add attachment|attach file)/iu,
+    }),
+    chatInfo: Object.freeze({
+      'pt-BR': Object.freeze(['Informações do chat']),
+      en: Object.freeze(['Chat information', 'Chat info']),
+      descriptionPattern: /(?:informações do chat|chat info(?:rmation)?)/iu,
+      prefixPattern: /^(?:informações do chat|chat information|chat info)(?:\s*[:\-–—]?\s+)(.+)$/iu,
+    }),
+    backButton: Object.freeze({
+      'pt-BR': Object.freeze(['Voltar']),
+      en: Object.freeze(['Back', 'Go back']),
+    }),
+    radar: Object.freeze({
+      promptPattern: Object.freeze({
+        'pt-BR': /^(?:Diz-me|Me diga) o que fazer$/iu,
+        en: /^Tell me what to do$/iu,
+        combined: /^(?:(?:Diz-me|Me diga) o que fazer|Tell me what to do)$/iu,
+      }),
+      close: Object.freeze({
+        'pt-BR': Object.freeze(['Fechar']),
+        en: Object.freeze(['Close']),
+      }),
+      actions: Object.freeze({
+        'pt-BR': Object.freeze(['Ações do radar']),
+        en: Object.freeze(['Radar actions']),
+      }),
+      header: Object.freeze({
+        'pt-BR': Object.freeze(['Seu radar de hoje']),
+        en: Object.freeze(["Your radar today", "Today's radar", "Your today's radar"]),
+      }),
+      cardPattern: Object.freeze({
+        'pt-BR': /^Cartão \d+ de \d+$/iu,
+        en: /^Card \d+ of \d+$/iu,
+        combined: /^(?:Cartão \d+ de \d+|Card \d+ of \d+)$/iu,
+      }),
+      discardPattern: Object.freeze({
+        'pt-BR': /^Conclu[ií]do$/iu,
+        en: /^(?:Done|Completed|Dismiss)$/iu,
+        combined: /^(?:Conclu[ií]do|Done|Completed|Dismiss)$/iu,
+      }),
+      previousPattern: /^(?:anterior|voltar|previous|back)$/iu,
+      nextPattern: /^(?:pr[oó]xim[ao]|next|avançar|avancar)$/iu,
+    }),
+    titleSuggestion: Object.freeze({
+      titleKeywordPattern: Object.freeze({
+        'pt-BR': /(?:t[ií]tulo|nome|renomear)/iu,
+        en: /\b(?:title|name|renam(?:e|ing))\b/iu,
+        combined: /(?:t[ií]tulo|nome|renomear|\b(?:title|name|renam(?:e|ing))\b)/iu,
+      }),
+      suggestionStemPattern: Object.freeze({
+        'pt-BR': /(?:sugeri|sugest|sugiro|recomend)/iu,
+        en: /\b(?:suggest\w*|recommend\w*|propos\w*)\b/iu,
+        combined: /(?:sugeri|sugest|sugiro|recomend|\b(?:suggest\w*|recommend\w*|propos\w*)\b)/iu,
+      }),
+    }),
+  });
 
-  const PRIMARY_NAVIGATION_LABELS = new Set([
-    'Novo Chat',
-    'Novo chat',
-    'Buscar',
-    'Artefatos',
-    'Rotinas',
-    'Agendados',
-    'Radar',
-    'Conectar',
-    'Conectores',
-    'Ganhe',
-    'Compartilhe e ganhe',
-    'Indique e ganhe',
+  function collectBilingualLabels(entry) {
+    return [...(entry?.['pt-BR'] ?? []), ...(entry?.en ?? [])];
+  }
+
+  function buildNormalizedLabelSet(labels) {
+    return new Set(labels.map((label) => normalizeSpace(label).toLowerCase()));
+  }
+
+  const PRIMARY_NAVIGATION_LABELS = new Set(collectBilingualLabels(HOST_SELECTORS.primaryNavigation));
+  const PRIMARY_NAVIGATION_LABELS_LOWER = buildNormalizedLabelSet([...PRIMARY_NAVIGATION_LABELS]);
+
+  const NAVIGATION_ACTION_LABELS = new Set([
+    ...PRIMARY_NAVIGATION_LABELS,
+    ...collectBilingualLabels(HOST_SELECTORS.sections.pinned),
+    ...collectBilingualLabels(HOST_SELECTORS.sections.chats),
+    ...collectBilingualLabels(HOST_SELECTORS.notifications),
   ]);
-  const NEW_CHAT_LABEL_PATTERN = /^novo chat$/iu;
-  const PROMO_NAVIGATION_PATTERN = /^(?:ganhe o zapia pro\b|ganhe$)/iu;
-  const RADAR_NAVIGATION_PATTERN = /^Radar(?:\s+\d+(?:\s+não\s+lidas?)?)?$/u;
+  const NAVIGATION_ACTION_LABELS_LOWER = buildNormalizedLabelSet([...NAVIGATION_ACTION_LABELS]);
+
+  const PINNED_SECTION_LABELS_LOWER = buildNormalizedLabelSet(
+    collectBilingualLabels(HOST_SELECTORS.sections.pinned),
+  );
+  const CHATS_SECTION_LABELS_LOWER = buildNormalizedLabelSet(
+    collectBilingualLabels(HOST_SELECTORS.sections.chats),
+  );
+  const BRAND_LOGO_LABELS_LOWER = collectBilingualLabels(HOST_SELECTORS.brandLogo)
+    .map((label) => normalizeSpace(label).toLowerCase());
+  const BACK_BUTTON_LABELS_LOWER = buildNormalizedLabelSet(
+    collectBilingualLabels(HOST_SELECTORS.backButton),
+  );
+  const RADAR_CLOSE_LABELS_LOWER = buildNormalizedLabelSet(
+    collectBilingualLabels(HOST_SELECTORS.radar.close),
+  );
+  const RADAR_ACTIONS_LABELS_LOWER = buildNormalizedLabelSet(
+    collectBilingualLabels(HOST_SELECTORS.radar.actions),
+  );
+  const RADAR_HEADER_LABELS_LOWER = new Set(
+    collectBilingualLabels(HOST_SELECTORS.radar.header).map((label) => (
+      normalizeSpace(label).replace(/[‘’]/gu, "'").toLowerCase()
+    )),
+  );
+  const NAVIGATION_CONTAINER_LABELS_BY_LOCALE = Object.freeze({
+    'pt-BR': HOST_SELECTORS.navigationContainer['pt-BR'],
+    en: HOST_SELECTORS.navigationContainer.en,
+  });
+  const NAVIGATION_CONTAINER_LOWER_BY_LOCALE = Object.freeze({
+    'pt-BR': buildNormalizedLabelSet(HOST_SELECTORS.navigationContainer['pt-BR']),
+    en: buildNormalizedLabelSet(HOST_SELECTORS.navigationContainer.en),
+  });
+
+  const NEW_CHAT_LABEL_PATTERN = HOST_SELECTORS.newChatPattern.combined;
+  const PROMO_NAVIGATION_PATTERN = HOST_SELECTORS.promoNavigationPattern.combined;
+  const RADAR_NAVIGATION_PATTERN = HOST_SELECTORS.radarNavigationPattern.combined;
 
   const EMAIL_PATTERN = /\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b/u;
   const MENU_BUTTON_PATTERN = /^(?:menu|more|options|opções|mais ações|actions)$/i;
@@ -770,6 +926,7 @@
   function isPrimaryNavigationLabel(label) {
     const normalized = normalizeSpace(label);
     return PRIMARY_NAVIGATION_LABELS.has(normalized)
+      || PRIMARY_NAVIGATION_LABELS_LOWER.has(normalized.toLowerCase())
       || PROMO_NAVIGATION_PATTERN.test(normalized)
       || RADAR_NAVIGATION_PATTERN.test(normalized);
   }
@@ -778,8 +935,58 @@
     return NEW_CHAT_LABEL_PATTERN.test(normalizeSpace(label));
   }
 
-  // Zapia words the Radar prompt differently across Portuguese locales.
-  const RADAR_PROMPT_PATTERN = /^(?:Diz-me|Me diga) o que fazer$/u;
+  function isPinnedSectionLabel(label) {
+    return PINNED_SECTION_LABELS_LOWER.has(normalizeSpace(label).toLowerCase());
+  }
+
+  function isChatsSectionLabel(label) {
+    return CHATS_SECTION_LABELS_LOWER.has(normalizeSpace(label).toLowerCase());
+  }
+
+  function isBackButtonLabel(label) {
+    return BACK_BUTTON_LABELS_LOWER.has(normalizeSpace(label).toLowerCase());
+  }
+
+  function isRadarCloseLabel(label) {
+    return RADAR_CLOSE_LABELS_LOWER.has(normalizeSpace(label).toLowerCase());
+  }
+
+  function isRadarActionsLabel(label) {
+    return RADAR_ACTIONS_LABELS_LOWER.has(normalizeSpace(label).toLowerCase());
+  }
+
+  function isRadarHeaderLabel(label) {
+    const normalized = normalizeSpace(label).replace(/[‘’]/gu, "'").toLowerCase();
+    return RADAR_HEADER_LABELS_LOWER.has(normalized);
+  }
+
+  function stripChatInfoPrefix(label) {
+    const match = HOST_SELECTORS.chatInfo.prefixPattern.exec(normalizeSpace(label));
+    return match ? match[1].trim() : '';
+  }
+
+  function findHostNavigationByLocale(locale, allSemantics = null, doc = typeof document !== 'undefined' ? document : null) {
+    const labels = NAVIGATION_CONTAINER_LABELS_BY_LOCALE[locale] ?? [];
+    const lowerSet = NAVIGATION_CONTAINER_LOWER_BY_LOCALE[locale];
+    if (!labels.length) return null;
+
+    if (allSemantics) {
+      return allSemantics.find((node) => {
+        const ariaLabel = normalizeSpace(node.getAttribute?.('aria-label') || '');
+        return Boolean(ariaLabel) && lowerSet.has(ariaLabel.toLowerCase());
+      }) ?? null;
+    }
+
+    if (!doc?.querySelector) return null;
+    for (const label of labels) {
+      const found = doc.querySelector(`flt-semantics[aria-label="${label}"]`);
+      if (found) return found;
+    }
+    return null;
+  }
+
+  // Zapia words the Radar prompt differently across Portuguese and English locales.
+  const RADAR_PROMPT_PATTERN = HOST_SELECTORS.radar.promptPattern.combined;
 
   const THREAD_CACHE_DB = 'basechatsbox';
   const THREAD_CACHE_STORE = 'box';
@@ -826,25 +1033,28 @@
 
   function isNavigationActionLabel(label) {
     const normalized = normalizeSpace(label);
+    const lower = normalized.toLowerCase();
 
     if (
       NAVIGATION_ACTION_LABELS.has(normalized)
+      || NAVIGATION_ACTION_LABELS_LOWER.has(lower)
       || PROMO_NAVIGATION_PATTERN.test(normalized)
       || RADAR_NAVIGATION_PATTERN.test(normalized)
     ) {
       return true;
     }
 
-    return normalized.includes('Logo Zapia') || EMAIL_PATTERN.test(normalized);
+    return BRAND_LOGO_LABELS_LOWER.some((brandLabel) => lower.includes(brandLabel))
+      || EMAIL_PATTERN.test(normalized);
   }
 
   function cleanChatTitle(text) {
     return text
       .replace(
-        /\s*(?:Renomear|Excluir|Fixar|Desafixar|Reportar|Mais ações|Compartilhar|Ouvir|Boa Resposta|Resposta ruim|Editar|Opções|Menu|Share|Delete|Rename|Pin|Unpin|Options|\.\.\.)+$/gi,
+        /\s*(?:Renomear|Excluir|Fixar|Desafixar|Reportar|Mais ações|Compartilhar|Ouvir|Boa Resposta|Resposta ruim|Editar|Opções|Menu|Share|Delete|Rename|Pin|Unpin|Report|More actions|Listen|Good response|Bad response|Edit|Options|\.\.\.)+$/gi,
         '',
       )
-      .replace(/\s+\d+\s+não\s+lidas?$/iu, '')
+      .replace(HOST_SELECTORS.unreadSuffixPattern.combined, '')
       .trim();
   }
 
@@ -945,6 +1155,7 @@
 
   // A title the assistant proposes for the conversation, e.g.
   //   Título sugerido para esta conversa: **[1] Seminário | Psicologia**
+  //   Suggested title for this conversation: **[1] Q3 Planning | Product**
   // The title is the bold text, and the words right before it must say it is a suggestion
   // (not just any bold text, such as the title of a task that was updated).
   function suggestedTitleFromText(text) {
@@ -953,7 +1164,10 @@
     for (const match of source.matchAll(/\*\*([^*\n]{3,200}?)\*\*/gu)) {
       const before = source.slice(Math.max(0, match.index - 160), match.index);
       const sentence = before.split(/\n|[.!?]\s/u).pop();
-      if (/(?:t[ií]tulo|nome|renomear)/iu.test(sentence) && /(?:sugeri|sugest|sugiro|recomend)/iu.test(sentence)) {
+      if (
+        HOST_SELECTORS.titleSuggestion.titleKeywordPattern.combined.test(sentence)
+        && HOST_SELECTORS.titleSuggestion.suggestionStemPattern.combined.test(sentence)
+      ) {
         const raw = match[1].trim();
         const wrapped = /^["“”'‘’][\s\S]*["“”'‘’]$/u.test(raw) && raw.length > 2 ? raw.slice(1, -1) : raw;
         const title = wrapped.replace(/[.:;]+$/u, '').trim();
@@ -2143,8 +2357,8 @@
   function isRadarNavigationCandidate({ candidate, card, direction, label }) {
     if (!candidate || !card || !direction) return false;
     const normalized = normalizeSpace(label);
-    if (direction === 'previous' && /^(?:anterior|voltar|previous|back)$/iu.test(normalized)) return true;
-    if (direction === 'next' && /^(?:pr[oó]xim[ao]|next|avançar|avancar)$/iu.test(normalized)) return true;
+    if (direction === 'previous' && HOST_SELECTORS.radar.previousPattern.test(normalized)) return true;
+    if (direction === 'next' && HOST_SELECTORS.radar.nextPattern.test(normalized)) return true;
 
     const candidateCenter = (candidate.top + candidate.bottom) / 2;
     const cardCenter = (card.top + card.bottom) / 2;
@@ -4814,6 +5028,8 @@
     findStaleThreadIds,
     mergeUnreadCounts,
     parseReplyStatus,
+    HOST_SELECTORS,
+    detectHostLang,
     RADAR_PROMPT_PATTERN,
     mergeMessagePages,
     formatChatContext,
@@ -5038,6 +5254,86 @@
     return viewport;
   }
 
+  function isLeftEdgeSidebarRect(rect, viewportWidth, viewportHeight) {
+    if (
+      !rect
+      || !Number.isFinite(rect.left)
+      || !Number.isFinite(rect.right)
+      || !Number.isFinite(rect.width)
+      || !Number.isFinite(rect.height)
+    ) {
+      return false;
+    }
+    const maxSidebarWidth = Math.min(420, Math.max(360, viewportWidth * 0.45));
+    const minSidebarHeight = Math.min(300, viewportHeight * 0.4);
+    return rect.left >= 0
+      && rect.left <= 24
+      && rect.width >= 180
+      && rect.width <= maxSidebarWidth
+      && rect.right <= viewportWidth * 0.55
+      && rect.height >= minSidebarHeight;
+  }
+
+  function findStructuralNavigationContainer(allSemantics = null, doc = typeof document !== 'undefined' ? document : null) {
+    const viewportWidth = Number.isFinite(window?.innerWidth) && window.innerWidth > 0 ? window.innerWidth : 1280;
+    const viewportHeight = Number.isFinite(window?.innerHeight) && window.innerHeight > 0 ? window.innerHeight : 720;
+
+    let overflowNodes = [...(doc?.querySelectorAll?.('flt-semantics-scroll-overflow') ?? [])];
+    if (!overflowNodes.length && allSemantics) {
+      overflowNodes = [];
+      for (const node of allSemantics) {
+        for (const child of node.children ?? []) {
+          if (String(child.tagName ?? '').toUpperCase() === 'FLT-SEMANTICS-SCROLL-OVERFLOW') {
+            overflowNodes.push(child);
+          }
+        }
+      }
+    }
+    if (!overflowNodes.length) return null;
+
+    let bestCandidate = null;
+    let bestScore = -Infinity;
+
+    for (const overflow of overflowNodes) {
+      let current = overflow.parentElement;
+      let outermostSidebar = null;
+      let outermostRect = null;
+
+      while (current && String(current.tagName ?? '').toUpperCase() === 'FLT-SEMANTICS') {
+        if (current.closest?.('[data-zapia-manager-control]')) {
+          outermostSidebar = null;
+          break;
+        }
+        const rect = current.getBoundingClientRect?.();
+        if (isLeftEdgeSidebarRect(rect, viewportWidth, viewportHeight)) {
+          outermostSidebar = current;
+          outermostRect = rect;
+        } else if (outermostSidebar) {
+          break;
+        }
+        current = current.parentElement;
+      }
+
+      if (!outermostSidebar || !outermostRect) continue;
+      const roleBonus = outermostSidebar.getAttribute?.('role') === 'navigation' ? 10_000 : 0;
+      const score = roleBonus + outermostRect.height - outermostRect.left * 10;
+      if (score > bestScore) {
+        bestScore = score;
+        bestCandidate = outermostSidebar;
+      }
+    }
+
+    return bestCandidate;
+  }
+
+  function findNavigationContainer(allSemantics = null, doc = typeof document !== 'undefined' ? document : null) {
+    for (const locale of ['pt-BR', 'en']) {
+      const matched = findHostNavigationByLocale(locale, allSemantics, doc);
+      if (matched) return matched;
+    }
+    return findStructuralNavigationContainer(allSemantics, doc);
+  }
+
   function getNavRight() {
     syncGeometryRoute();
     if (
@@ -5053,9 +5349,7 @@
       layoutGeometryCache.navRight = layoutGeometryCache.navRect.right;
       return layoutGeometryCache.navRight;
     }
-    const nav = document.querySelector(
-      'flt-semantics[aria-label="Menu de navegação"]',
-    );
+    const nav = findNavigationContainer();
     if (nav) {
       const rect = nav.getBoundingClientRect();
       layoutGeometryCache.navRect = rect;
@@ -5101,8 +5395,8 @@
       if (hasNestedSemantics(node)) continue;
       const ariaLabel = node.getAttribute('aria-label') || '';
       const raw = ariaLabel || node.textContent || '';
-      if (!raw.includes('Adicionar anexo')) continue;
-      if (!semanticLabel(node).startsWith('Adicionar anexo')) continue;
+      if (!HOST_SELECTORS.composerAttachment.containsPattern.test(raw)) continue;
+      if (!HOST_SELECTORS.composerAttachment.prefixPattern.test(semanticLabel(node))) continue;
       const top = node.getBoundingClientRect().top;
       if (top < minTop) {
         minTop = top;
@@ -5121,19 +5415,19 @@
   function isComposerAttachmentNode(node) {
     if (!(node instanceof Element) || node.tagName !== 'FLT-SEMANTICS') return false;
     const ariaLabel = node.getAttribute('aria-label') || '';
-    if (ariaLabel) return ariaLabel.includes('Adicionar anexo');
+    if (ariaLabel) return HOST_SELECTORS.composerAttachment.containsPattern.test(ariaLabel);
     if (hasNestedSemantics(node)) return false;
-    return (node.textContent || '').includes('Adicionar anexo');
+    return HOST_SELECTORS.composerAttachment.containsPattern.test(node.textContent || '');
   }
 
   function isChatInfoHeaderLabelNode(node) {
     if (!(node instanceof Element)) return false;
     const ariaLabel = node.getAttribute('aria-label') || '';
-    if (/informações do chat/iu.test(ariaLabel)) return true;
+    if (HOST_SELECTORS.chatInfo.descriptionPattern.test(ariaLabel)) return true;
     const ariaDescription = node.getAttribute('aria-description') || '';
-    if (/informações do chat/iu.test(ariaDescription)) return true;
+    if (HOST_SELECTORS.chatInfo.descriptionPattern.test(ariaDescription)) return true;
     if (node.tagName === 'FLT-SEMANTICS' && (ariaLabel || hasNestedSemantics(node))) return false;
-    return /informações do chat/iu.test(node.textContent || '');
+    return HOST_SELECTORS.chatInfo.descriptionPattern.test(node.textContent || '');
   }
 
   function subtreeContainsComposer(node, composerNode) {
@@ -5298,7 +5592,7 @@
           if (
             targetEl?.closest?.('h1, h2, h3')
             || isChatInfoHeaderLabelNode(targetEl)
-            || /informações do chat/iu.test(mutation.target?.textContent || '')
+            || HOST_SELECTORS.chatInfo.descriptionPattern.test(mutation.target?.textContent || '')
           ) {
             result.scheduleTabTitle = true;
           }
@@ -5677,9 +5971,7 @@
   }
 
   function getChatViewport(allSemantics = null, navButtons = null) {
-    const nav = allSemantics
-      ? allSemantics.find((node) => node.getAttribute('aria-label') === 'Menu de navegação')
-      : document.querySelector('flt-semantics[aria-label="Menu de navegação"]');
+    const nav = findNavigationContainer(allSemantics);
 
     if (!nav) return fallbackSidebarViewport(allSemantics);
 
@@ -5786,6 +6078,7 @@
 
     for (const row of buttons) {
       if (row.closest('[data-zapia-manager-control]')) continue;
+      if (row.hasAttribute?.('aria-expanded')) continue;
       const rawText = normalizeSpace(row.textContent);
       if (rawText.length === 0) continue;
 
@@ -5853,7 +6146,7 @@
 
     const buttons = buttonNodes ?? [...document.querySelectorAll('flt-semantics[role="button"]')];
     const header = buttons.find((element) =>
-      /informações do chat/iu.test(element.getAttribute('aria-description') ?? '')
+      HOST_SELECTORS.chatInfo.descriptionPattern.test(element.getAttribute('aria-description') ?? '')
       && !element.closest('[data-zapia-manager-control]')
       && isVisible(element)
       && isChatHeaderGeometry(element.getBoundingClientRect()),
@@ -5865,24 +6158,18 @@
     const headerTitle = headerTitleOverride ?? currentChatHeaderTitle(buttonNodes);
     if (headerTitle) return headerTitle.slice(0, 120);
 
-    const prefix = 'Informações do chat';
     const buttons = buttonNodes ?? [...document.querySelectorAll('flt-semantics[role="button"]')];
 
     const candidates = buttons
-      .map((node) => semanticLabel(node))
-      .filter((label) =>
-        label.startsWith(prefix)
-        && label.slice(prefix.length).trim(),
-      )
+      .map((node) => stripChatInfoPrefix(semanticLabel(node)))
+      .filter(Boolean)
       .sort((first, second) =>
         first.length - second.length,
       );
 
     if (!candidates.length) return '';
 
-    return cleanChatTitle(
-      candidates[0].slice(prefix.length),
-    ).trim().slice(0, 120);
+    return cleanChatTitle(candidates[0]).trim().slice(0, 120);
   }
 
   function cancelBrowserTabTitleTimer() {
@@ -6323,7 +6610,7 @@
     if (!isChatInfoPath(location.pathname)) return null;
     for (const node of document.querySelectorAll('flt-semantics')) {
       const title = semanticLabel(node);
-      if (title.length < 3 || title === 'Voltar') continue;
+      if (title.length < 3 || isBackButtonLabel(title)) continue;
       if (node.closest('[data-zapia-manager-control]')) continue;
       if (!isVisible(node)) continue;
       const rect = node.getBoundingClientRect();
@@ -7077,7 +7364,7 @@
     for (const button of buttons) {
       const label = semanticLabel(button);
 
-      if (label === 'Fechar') {
+      if (isRadarCloseLabel(label)) {
         hasCloseButton = true;
       }
 
@@ -7111,19 +7398,19 @@
         return 'prompt';
       }
 
-      if (label === 'Fechar') {
+      if (isRadarCloseLabel(label)) {
         return 'close';
       }
 
-      if (label === 'Ações do radar') {
+      if (isRadarActionsLabel(label)) {
         return 'radar-action';
       }
 
-      if (label === 'Seu radar de hoje') {
+      if (isRadarHeaderLabel(label)) {
         return 'radar-header';
       }
 
-      if (/^Cartão \d+ de \d+$/u.test(label)) {
+      if (HOST_SELECTORS.radar.cardPattern.combined.test(label)) {
         return 'radar-card';
       }
 
@@ -7153,7 +7440,7 @@
 
   function radarCard() {
     return [...document.querySelectorAll('flt-semantics')].find(
-      (node) => /^Cartão \d+ de \d+$/u.test(semanticLabel(node)),
+      (node) => HOST_SELECTORS.radar.cardPattern.combined.test(semanticLabel(node)),
     ) ?? null;
   }
 
@@ -7189,7 +7476,7 @@
 
   function radarDiscardButton() {
     return [...document.querySelectorAll('flt-semantics[role="button"], flt-semantics[flt-tappable]')]
-      .find((node) => isVisible(node) && /^(?:Concluído|Concluido)$/u.test(semanticLabel(node)))
+      .find((node) => isVisible(node) && HOST_SELECTORS.radar.discardPattern.combined.test(semanticLabel(node)))
       ?? null;
   }
 
@@ -8016,22 +8303,54 @@
 
   function captureNativeSections(viewport, navButtons = null) {
     if (!viewport?.nav) return;
-    const markers = navButtons
+    const rawMarkers = navButtons
       ? navButtons.filter((node) => (
         node.hasAttribute
           ? node.hasAttribute('aria-expanded')
           : node.getAttribute('aria-expanded') !== null
       ))
-      : viewport.nav.querySelectorAll('flt-semantics[role="button"][aria-expanded]');
+      : [...viewport.nav.querySelectorAll('flt-semantics[role="button"][aria-expanded]')];
+    const markers = rawMarkers.filter((marker) => !marker.closest?.('[data-zapia-manager-control]'));
+    if (!markers.length) return;
+
+    let matchedByLabel = false;
     for (const marker of markers) {
       const label = semanticLabel(marker);
-      if (label !== 'Fixados' && label !== 'Conversas') continue;
+      const isPinned = isPinnedSectionLabel(label);
+      const isChats = !isPinned && isChatsSectionLabel(label);
+      if (!isPinned && !isChats) continue;
       const group = marker.parentElement;
+      if (!group) continue;
       const bounds = nativeSections.get(group) ?? {};
       const rect = marker.getBoundingClientRect();
       const origin = group.getBoundingClientRect().top - group.scrollTop;
-      if (label === 'Fixados') bounds.start = rect.bottom - origin;
+      if (isPinned) bounds.start = rect.bottom - origin;
       else bounds.end = rect.top - origin;
+      nativeSections.set(group, bounds);
+      matchedByLabel = true;
+    }
+
+    if (matchedByLabel) return;
+
+    // Structural fallback when section header labels change: use the first two
+    // expandable markers inside a sidebar group (pinned header, then chats header).
+    const markersByGroup = new Map();
+    for (const marker of markers) {
+      const group = marker.parentElement;
+      if (!group) continue;
+      const list = markersByGroup.get(group) ?? [];
+      list.push({ marker, rect: marker.getBoundingClientRect() });
+      markersByGroup.set(group, list);
+    }
+
+    for (const [group, entries] of markersByGroup) {
+      if (entries.length < 2) continue;
+      entries.sort((first, second) => first.rect.top - second.rect.top);
+      const [pinnedEntry, chatsEntry] = entries;
+      const origin = group.getBoundingClientRect().top - group.scrollTop;
+      const bounds = nativeSections.get(group) ?? {};
+      bounds.start = pinnedEntry.rect.bottom - origin;
+      bounds.end = chatsEntry.rect.top - origin;
       nativeSections.set(group, bounds);
     }
   }
@@ -12572,7 +12891,7 @@
     const buttonNodes = allSemantics.filter((node) => node.getAttribute('role') === 'button');
     refreshRadarOverlayState(buttonNodes);
     const radarOpen = isRadarOverlayOpen();
-    const nav = allSemantics.find((node) => node.getAttribute('aria-label') === 'Menu de navegação') ?? null;
+    const nav = findNavigationContainer(allSemantics);
     const navButtons = nav ? [...nav.querySelectorAll('flt-semantics[role="button"]')] : null;
     const viewport = getChatViewport(allSemantics, navButtons);
     const navAtHome = nativeNavigationAtHome(viewport, navButtons);
