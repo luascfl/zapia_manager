@@ -5133,7 +5133,7 @@ test('60Hz streaming mutations through the tab-title observer trigger at most 4 
 
 function bootUserscriptHarness(
   chats,
-  { listScroll = 0, fetchImpl = null, pathname = '/chat', setupDom = null, indexedDB: customIndexedDB = null, clock = null, initialLocalStorage = null, transformSource = null } = {},
+  { listScroll = 0, activeCatalogueId = null, fetchImpl = null, pathname = '/chat', setupDom = null, indexedDB: customIndexedDB = null, clock = null, initialLocalStorage = null, transformSource = null } = {},
 ) {
   const metrics = {
     createdElements: 0,
@@ -5173,7 +5173,7 @@ function bootUserscriptHarness(
         filters: [],
         selection: [],
         sidebarTopOffset: 200,
-        activeCatalogueId: null,
+        activeCatalogueId,
         activeCatalogueUrl: 'https://app.zapia.com/chat',
         listScroll,
         complete: true,
@@ -5633,7 +5633,7 @@ test('zapia-manager.user.js contains zero window.confirm calls and gates delete/
   const source = readFileSync(new URL('../zapia-manager.user.js', import.meta.url), 'utf8');
   assert.equal(/\bwindow\.confirm\s*\(/.test(source), false, 'window.confirm must not be used');
   assert.match(source, /async function deleteSelectedChats\(\)[\s\S]*?confirmChatDeletion/);
-  assert.match(source, /async function runCurrentChatShortcut\(action\)[\s\S]*?confirmChatDeletion/);
+  assert.match(source, /async function runCurrentChatShortcut\(action\)[\s\S]*?confirmChatDeletion[\s\S]*?deleteChat\s*\(\s*null\s*,\s*currentTitle\s*\)/);
   assert.match(source, /const deleteItem = textButton\(t\('menu\.delete'\)[\s\S]*?confirmChatDeletion/);
   assert.match(source, /async function promptUnavailableChatRecovery\(chatId\)[\s\S]*?showConfirmDialog/);
   assert.match(source, /async function purgeStaleThreads\(\)[\s\S]*?showConfirmDialog/);
@@ -6465,6 +6465,121 @@ test('Alt+X delete shortcut requires confirmation when chats are selected and do
     await new Promise((resolve) => setTimeout(resolve, 0));
     const infoToasts = [...env.doc.querySelectorAll('.zapia-manager-toast-info .zapia-manager-toast-message')].map((el) => el.textContent);
     assert.ok(infoToasts.some((msg) => msg.includes('targets the open chat')));
+  } finally {
+    env.sandbox.__zapiaManager.dispose();
+  }
+});
+
+test('Alt+X delete shortcut invokes deleteChat after confirmation, triggers native deletion, and removes chat from catalogue', async () => {
+  const chats = [
+    { id: 'c1', threadId: 't1', title: '✔ First', pinned: false },
+    { id: 'c2', threadId: 't2', title: 'Second', pinned: false },
+  ];
+  const calls = [];
+  let nativeMenu = null;
+  let nativeDialog = null;
+
+  const env = bootUserscriptHarness(chats, {
+    activeCatalogueId: 'c2',
+    setupDom: (doc) => {
+      const header = doc.createElement('h2');
+      header.textContent = 'Second';
+      header.getBoundingClientRect = () => ({ left: 320, top: 12, right: 560, bottom: 52, width: 240, height: 40 });
+      doc.body.appendChild(header);
+
+      const menuBtn = doc.createElement('flt-semantics');
+      menuBtn.setAttribute('role', 'button');
+      menuBtn.setAttribute('aria-label', 'Mais ações');
+      menuBtn.getBoundingClientRect = () => ({ left: 900, top: 12, right: 940, bottom: 52, width: 40, height: 40 });
+      menuBtn.addEventListener('click', () => {
+        calls.push('open-native-menu');
+        if (nativeMenu) return;
+        nativeMenu = doc.createElement('div');
+        nativeMenu.setAttribute('role', 'menu');
+        nativeMenu.getBoundingClientRect = () => ({ left: 820, top: 56, right: 940, bottom: 140, width: 120, height: 84 });
+
+        const deleteMenuItem = doc.createElement('button');
+        deleteMenuItem.setAttribute('role', 'menuitem');
+        deleteMenuItem.textContent = 'Excluir';
+        deleteMenuItem.getBoundingClientRect = () => ({ left: 824, top: 60, right: 936, bottom: 96, width: 112, height: 36 });
+        deleteMenuItem.addEventListener('click', () => {
+          calls.push('click-native-delete');
+          nativeMenu?.remove();
+          nativeMenu = null;
+
+          nativeDialog = doc.createElement('div');
+          nativeDialog.setAttribute('role', 'dialog');
+          nativeDialog.textContent = 'Excluir conversa?';
+          nativeDialog.getBoundingClientRect = () => ({ left: 360, top: 220, right: 720, bottom: 420, width: 360, height: 200 });
+
+          const confirmNativeBtn = doc.createElement('button');
+          confirmNativeBtn.textContent = 'Excluir';
+          confirmNativeBtn.getBoundingClientRect = () => ({ left: 600, top: 360, right: 700, bottom: 400, width: 100, height: 40 });
+          confirmNativeBtn.addEventListener('click', () => {
+            calls.push('confirm-native-delete');
+            nativeDialog?.remove();
+            nativeDialog = null;
+          });
+          nativeDialog.appendChild(confirmNativeBtn);
+          doc.body.appendChild(nativeDialog);
+        });
+
+        nativeMenu.appendChild(deleteMenuItem);
+        doc.body.appendChild(nativeMenu);
+      });
+      doc.body.appendChild(menuBtn);
+    },
+  });
+
+  try {
+    const panel = env.doc.querySelector('[data-zapia-manager-panel]');
+    assert.equal(panel.querySelectorAll('.zapia-manager-chat-option').length, 2);
+
+    const keydownListeners = env.doc._listeners.get('keydown') ?? [];
+    assert.ok(keydownListeners.length > 0);
+    for (const fn of keydownListeners) {
+      fn({
+        altKey: true,
+        shiftKey: false,
+        ctrlKey: false,
+        metaKey: false,
+        code: 'KeyX',
+        key: 'x',
+        defaultPrevented: false,
+        target: env.doc.body,
+        preventDefault() {},
+        stopPropagation() {},
+      });
+    }
+    await Promise.resolve();
+
+    const dialog = env.doc.querySelector('dialog[open]');
+    assert.ok(dialog, 'Alt+X should open the custom confirmation dialog');
+    assert.match(dialog.textContent, /Second/);
+
+    const confirmBtn = [...dialog.querySelectorAll('button')].find(
+      (btn) => btn.textContent === 'Delete' || btn.textContent === 'Excluir',
+    );
+    assert.ok(confirmBtn, 'confirmation dialog should expose a delete button');
+    confirmBtn.dispatchEvent({ type: 'click', bubbles: true });
+
+    // Let async waitFor/deleteChat microtasks settle
+    for (let i = 0; i < 10; i += 1) {
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    }
+
+    assert.deepEqual(calls, [
+      'open-native-menu',
+      'click-native-delete',
+      'confirm-native-delete',
+    ]);
+    assert.equal(nativeDialog, null);
+
+    const remainingTitles = [...panel.querySelectorAll('.zapia-manager-chat-title')].map((el) => el.textContent);
+    assert.deepEqual(remainingTitles, ['✔ First']);
+
+    const errorToasts = [...env.doc.querySelectorAll('.zapia-manager-toast-error .zapia-manager-toast-message')];
+    assert.equal(errorToasts.length, 0);
   } finally {
     env.sandbox.__zapiaManager.dispose();
   }
@@ -9397,4 +9512,604 @@ test('runtime locale switches in Settings sync lang and localized labels across 
   }
 });
 
+test('Settings dialog hidden-chat restore moves focus to next Restore button, previous Restore button for last row, and Save when emptied', () => {
+  const chats = [
+    { id: 'c1', threadId: 't1', title: 'Alpha', pinned: false },
+    { id: 'c2', threadId: 't2', title: 'Beta', pinned: false },
+    { id: 'c3', threadId: 't3', title: 'Gamma', pinned: false },
+  ];
+  const env = bootUserscriptHarness(chats, {
+    setupDom: (doc) => { doc.documentElement.lang = 'en'; },
+  });
+  const clickEl = (el) => el.dispatchEvent({
+    type: 'click',
+    bubbles: true,
+    preventDefault() {},
+    stopPropagation() {},
+  });
 
+  try {
+    const panel = env.doc.querySelector('[data-zapia-manager-panel]');
+    for (const chatId of ['c1', 'c2', 'c3']) {
+      const row = [...panel.querySelectorAll('.zapia-manager-chat-option')]
+        .find((el) => el.dataset.chatId === chatId);
+      clickEl(row.querySelector('.zapia-manager-chat-menu'));
+      const hideItem = [...env.doc.querySelectorAll('.zapia-manager-row-menu button')]
+        .find((btn) => btn.textContent === 'Hide chat');
+      clickEl(hideItem);
+    }
+
+    const trigger = env.doc.querySelector('.zapia-manager-settings-trigger');
+    clickEl(trigger);
+    const dialog = env.doc.querySelector('dialog[open].zapia-manager-settings');
+    assert.ok(dialog, 'settings dialog must open');
+
+    const saveBtn = [...dialog.querySelectorAll('.zapia-manager-settings-actions button')]
+      .find((btn) => btn.textContent === 'Save');
+    assert.ok(saveBtn, 'Save button must exist in settings dialog');
+
+    const rows = [...dialog.querySelectorAll('.zapia-manager-settings-hidden-row')];
+    assert.equal(rows.length, 3);
+    const [btn0, btn1, btn2] = rows.map((r) => r.querySelector('button'));
+
+    // 1. Restoring a non-last row moves focus to the next row's Restore button.
+    btn0.focus();
+    assert.equal(env.doc.activeElement, btn0);
+    clickEl(btn0);
+    assert.equal(rows[0].isConnected, false);
+    assert.equal(env.doc.activeElement, btn1);
+    assert.equal(dialog.contains(env.doc.activeElement), true);
+
+    // 2. Restoring the last row moves focus to the previous row's Restore button.
+    btn2.focus();
+    assert.equal(env.doc.activeElement, btn2);
+    clickEl(btn2);
+    assert.equal(rows[2].isConnected, false);
+    assert.equal(env.doc.activeElement, btn1);
+    assert.equal(dialog.contains(env.doc.activeElement), true);
+
+    // 3. Restoring the final row removes hiddenSection and moves focus to Save.
+    btn1.focus();
+    assert.equal(env.doc.activeElement, btn1);
+    clickEl(btn1);
+    assert.equal(rows[1].isConnected, false);
+    assert.equal(dialog.querySelector('.zapia-manager-settings-hidden-section'), null);
+    assert.equal(env.doc.activeElement, saveBtn);
+    assert.equal(dialog.contains(env.doc.activeElement), true);
+  } finally {
+    env.sandbox.__zapiaManager.dispose();
+  }
+});
+
+test('Settings dialog hidden-chat restore keeps row mounted and preserves focus when unhideChat fails', () => {
+  const chats = [
+    { id: 'c1', threadId: 't1', title: 'Alpha', pinned: false },
+    { id: 'c2', threadId: 't2', title: 'Beta', pinned: false },
+  ];
+  const env = bootUserscriptHarness(chats, {
+    setupDom: (doc) => { doc.documentElement.lang = 'en'; },
+  });
+  const clickEl = (el) => el.dispatchEvent({
+    type: 'click',
+    bubbles: true,
+    preventDefault() {},
+    stopPropagation() {},
+  });
+
+  try {
+    const panel = env.doc.querySelector('[data-zapia-manager-panel]');
+    for (const chatId of ['c1', 'c2']) {
+      const row = [...panel.querySelectorAll('.zapia-manager-chat-option')]
+        .find((el) => el.dataset.chatId === chatId);
+      clickEl(row.querySelector('.zapia-manager-chat-menu'));
+      const hideItem = [...env.doc.querySelectorAll('.zapia-manager-row-menu button')]
+        .find((btn) => btn.textContent === 'Hide chat');
+      clickEl(hideItem);
+    }
+
+    const trigger = env.doc.querySelector('.zapia-manager-settings-trigger');
+    clickEl(trigger);
+    const dialog = env.doc.querySelector('dialog[open].zapia-manager-settings');
+    assert.ok(dialog);
+
+    const rows = [...dialog.querySelectorAll('.zapia-manager-settings-hidden-row')];
+    assert.equal(rows.length, 2);
+    const btn0 = rows[0].querySelector('button');
+
+    const origSetItem = env.sandbox.localStorage.setItem;
+    env.sandbox.localStorage.setItem = () => {
+      const err = new Error('Storage quota exceeded');
+      err.name = 'QuotaExceededError';
+      throw err;
+    };
+
+    try {
+      btn0.focus();
+      assert.equal(env.doc.activeElement, btn0);
+      clickEl(btn0);
+      assert.equal(rows[0].isConnected, true);
+      assert.equal(dialog.querySelectorAll('.zapia-manager-settings-hidden-row').length, 2);
+      assert.equal(env.doc.activeElement, btn0);
+      const alertNode = dialog.querySelector('.zapia-manager-dialog-alert');
+      assert.ok(alertNode && alertNode.textContent.trim().length > 0, 'error feedback should be announced');
+    } finally {
+      env.sandbox.localStorage.setItem = origSetItem;
+    }
+  } finally {
+    env.sandbox.__zapiaManager.dispose();
+  }
+});
+
+test('unread filter chip localizes visible label and tooltip on boot and locale switches without overwriting aria-label', () => {
+  assert.equal(manager.MESSAGES.en['panel.filterUnreadLabel'], 'Unread');
+  assert.equal(manager.MESSAGES['pt-BR']['panel.filterUnreadLabel'], 'Não lidas');
+
+  const env = bootUserscriptHarness([
+    { id: 'c1', threadId: 't1', title: 'Alpha', pinned: false, unreadCount: 2 },
+  ]);
+  try {
+    const panel = env.doc.querySelector('[data-zapia-manager-panel]');
+    const unreadChip = panel.querySelector('.zapia-manager-unread-filter');
+    const numberedChip = panel.querySelector('[data-focus-key="filter:numbered"]');
+    const prefix0Chip = panel.querySelector('[data-focus-key="filter:prefix-0"]');
+    const prefix1Chip = panel.querySelector('[data-focus-key="filter:prefix-1"]');
+    assert.ok(unreadChip);
+    assert.ok(numberedChip);
+    assert.ok(prefix0Chip);
+    assert.ok(prefix1Chip);
+
+    // Initial boot in default pt-BR localizes visible label and hint without setting aria-label.
+    assert.equal(unreadChip.textContent, 'Não lidas');
+    assert.equal(unreadChip.title, manager.MESSAGES['pt-BR']['panel.filterUnread']);
+    assert.equal(unreadChip.getAttribute('aria-description'), manager.MESSAGES['pt-BR']['panel.filterUnread']);
+    assert.equal(unreadChip.getAttribute('aria-label'), null);
+
+    const switchLocale = (nextLocale) => {
+      panel.querySelector('.zapia-manager-settings-trigger').dispatchEvent({ type: 'click', bubbles: true });
+      const dialog = env.doc.querySelector('dialog[open].zapia-manager-settings');
+      assert.ok(dialog);
+      const select = dialog.querySelector('select');
+      assert.ok(select);
+      select.value = nextLocale;
+      dialog.querySelectorAll('.zapia-manager-settings-actions button')[1].dispatchEvent({ type: 'click', bubbles: true });
+    };
+
+    // Simulate a stale aria-label on the unread chip before switching locale to verify it is cleared.
+    unreadChip.setAttribute('aria-label', 'Stale label');
+
+    // Switch to English
+    switchLocale('en');
+    assert.equal(unreadChip.textContent, 'Unread');
+    assert.equal(unreadChip.title, manager.MESSAGES.en['panel.filterUnread']);
+    assert.equal(unreadChip.getAttribute('aria-description'), manager.MESSAGES.en['panel.filterUnread']);
+    assert.equal(unreadChip.getAttribute('aria-label'), null);
+    assert.equal(numberedChip.title, manager.MESSAGES.en['panel.filterNumbered']);
+    assert.equal(numberedChip.getAttribute('aria-description'), manager.MESSAGES.en['panel.filterNumbered']);
+    assert.equal(numberedChip.getAttribute('aria-label'), null);
+    assert.equal(prefix0Chip.title, manager.MESSAGES.en['panel.filterPrefixFirst']);
+    assert.equal(prefix0Chip.getAttribute('aria-label'), manager.MESSAGES.en['panel.filterPrefixFirst']);
+    assert.equal(prefix1Chip.title, manager.MESSAGES.en['panel.filterPrefixSecond']);
+    assert.equal(prefix1Chip.getAttribute('aria-label'), manager.MESSAGES.en['panel.filterPrefixSecond']);
+
+    // Switch back to pt-BR
+    switchLocale('pt-BR');
+    assert.equal(unreadChip.textContent, 'Não lidas');
+    assert.equal(unreadChip.title, manager.MESSAGES['pt-BR']['panel.filterUnread']);
+    assert.equal(unreadChip.getAttribute('aria-description'), manager.MESSAGES['pt-BR']['panel.filterUnread']);
+    assert.equal(unreadChip.getAttribute('aria-label'), null);
+    assert.equal(numberedChip.title, manager.MESSAGES['pt-BR']['panel.filterNumbered']);
+    assert.equal(numberedChip.getAttribute('aria-description'), manager.MESSAGES['pt-BR']['panel.filterNumbered']);
+    assert.equal(numberedChip.getAttribute('aria-label'), null);
+    assert.equal(prefix0Chip.title, manager.MESSAGES['pt-BR']['panel.filterPrefixFirst']);
+    assert.equal(prefix0Chip.getAttribute('aria-label'), manager.MESSAGES['pt-BR']['panel.filterPrefixFirst']);
+    assert.equal(prefix1Chip.title, manager.MESSAGES['pt-BR']['panel.filterPrefixSecond']);
+    assert.equal(prefix1Chip.getAttribute('aria-label'), manager.MESSAGES['pt-BR']['panel.filterPrefixSecond']);
+  } finally {
+    env.sandbox.__zapiaManager.dispose();
+  }
+});
+
+test('isBatchFatalCopyError, buildCopyContextSummary, and buildCopyDiagnosticReport classify errors and format localized summaries safely', () => {
+  assert.equal(manager.isBatchFatalCopyError(manager.createCodedError('SESSION_EXPIRED', 'expired')), true);
+  assert.equal(manager.isBatchFatalCopyError(manager.createAbortError('canceled')), true);
+  assert.equal(manager.isBatchFatalCopyError(manager.createCodedError('MESSAGES_HTTP_ERROR', '500')), false);
+  assert.equal(manager.isBatchFatalCopyError(manager.createCodedError('MESSAGES_CURSOR_LOOP', 'loop')), false);
+  assert.equal(manager.isBatchFatalCopyError(new TypeError('Failed to fetch')), false);
+  assert.equal(manager.isBatchFatalCopyError(new SyntaxError('Unexpected token')), false);
+
+  const failedFour = [
+    { title: 'Chat A', threadId: 't-a', code: 'MESSAGES_HTTP_ERROR', message: 'Reason EN' },
+    { title: 'Chat B', threadId: 't-b', code: 'MESSAGES_CURSOR_LOOP', message: 'Loop' },
+    { title: 'Chat C', threadId: 't-c', code: null, message: 'Network' },
+    { title: 'Chat D', threadId: 't-d', code: 'MESSAGES_HTTP_ERROR', message: '404' },
+  ];
+
+  const partialEn = manager.buildCopyContextSummary({
+    copied: true,
+    sectionCount: 2,
+    messageCount: 5,
+    failed: failedFour,
+    missing: ['Ghost'],
+    locale: 'en',
+  });
+  assert.equal(partialEn.kind, 'warning');
+  assert.equal(
+    partialEn.text,
+    'Copied 2 chats, 5 messages. Not found in Zapia: Ghost. Failed: "Chat A", "Chat B", "Chat C" and 1 more. Reason EN',
+  );
+
+  const partialPt = manager.buildCopyContextSummary({
+    copied: false,
+    sectionCount: 1,
+    messageCount: 3,
+    failed: failedFour,
+    locale: 'pt-BR',
+  });
+  assert.equal(partialPt.kind, 'warning');
+  assert.equal(
+    partialPt.text,
+    'Preparada 1 conversa, 3 mensagens. Falha em: "Chat A", "Chat B", "Chat C" e mais 1. Reason EN',
+  );
+
+  const allFailedEn = manager.buildCopyContextSummary({
+    copied: false,
+    sectionCount: 0,
+    messageCount: 0,
+    failed: failedFour.slice(0, 2),
+    locale: 'en',
+  });
+  assert.equal(allFailedEn.kind, 'error');
+  assert.equal(
+    allFailedEn.text,
+    'Could not copy context. Failed: "Chat A", "Chat B". Reason EN',
+  );
+
+  const report = manager.buildCopyDiagnosticReport({
+    selectedCount: 6,
+    copiedCount: 2,
+    messageCount: 5,
+    failed: failedFour,
+    missing: ['Ghost'],
+    timestamp: '2026-12-22T00:00:00.000Z',
+  });
+  assert.deepEqual(report, {
+    timestamp: '2026-12-22T00:00:00.000Z',
+    counts: {
+      selected: 6,
+      copied: 2,
+      failed: 4,
+      missing: 1,
+      messages: 5,
+    },
+    failed: [
+      { title: 'Chat A', threadId: 't-a', code: 'MESSAGES_HTTP_ERROR', reason: 'Reason EN' },
+      { title: 'Chat B', threadId: 't-b', code: 'MESSAGES_CURSOR_LOOP', reason: 'Loop' },
+      { title: 'Chat C', threadId: 't-c', code: null, reason: 'Network' },
+      { title: 'Chat D', threadId: 't-d', code: 'MESSAGES_HTTP_ERROR', reason: '404' },
+    ],
+    missing: ['Ghost'],
+  });
+});
+
+test('copySelectedChatsContext isolates per-chat 404/500/cursor-loop/network errors, copies available chats in order, and supports Retry failed and Copy diagnostic', async () => {
+  const chats = [
+    { id: 'chat-0', threadId: 'thread-0', title: 'Alpha', pinned: false },
+    { id: 'chat-1', threadId: 'thread-1', title: 'Beta 404', pinned: false },
+    { id: 'chat-2', threadId: 'thread-2', title: 'Gamma', pinned: false },
+    { id: 'chat-3', threadId: 'thread-3', title: 'Delta 500', pinned: false },
+    { id: 'chat-4', threadId: 'thread-4', title: 'Epsilon Loop', pinned: false },
+    { id: 'chat-5', threadId: 'thread-5', title: 'Zeta Net', pinned: false },
+  ];
+  let failOnFirstRun = true;
+  const fetchedThreads = [];
+  const clipboardWrites = [];
+
+  const env = bootUserscriptHarness(chats, {
+    fetchImpl: async (url) => {
+      const urlStr = String(url);
+      if (urlStr.includes('/messages')) {
+        const match = urlStr.match(/\/threads\/([^/]+)\/messages/);
+        const threadId = match[1];
+        fetchedThreads.push(threadId);
+
+        if (failOnFirstRun) {
+          if (threadId === 'thread-1') {
+            return { ok: false, status: 404, json: async () => ({}), clone() { return this; } };
+          }
+          if (threadId === 'thread-3') {
+            return { ok: false, status: 500, json: async () => ({}), clone() { return this; } };
+          }
+          if (threadId === 'thread-4') {
+            return {
+              ok: true,
+              status: 200,
+              json: async () => ({
+                messages: [{ message_id: 'm-loop', sequence: 1, role: 'user', message_type: 'TEXT', content: 'SECRET_LOOP_BODY' }],
+                has_more: true,
+                next_cursor: 'stuck-cursor',
+              }),
+              clone() { return this; },
+            };
+          }
+          if (threadId === 'thread-5') {
+            throw new TypeError('Failed to fetch');
+          }
+        }
+
+        // Delay thread-0 slightly so thread-2 completes first, verifying order preservation.
+        if (threadId === 'thread-0') {
+          await new Promise((resolve) => setTimeout(resolve, 15));
+        }
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            messages: [{ message_id: `m-${threadId}`, sequence: 1, role: 'user', message_type: 'TEXT', content: `SECRET_BODY_${threadId}` }],
+            has_more: false,
+          }),
+          clone() { return this; },
+        };
+      }
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({ threads: [], threads_pinned: [], has_more: false }),
+        clone() { return this; },
+      };
+    },
+  });
+
+  try {
+    env.sandbox.navigator.clipboard.writeText = async (text) => { clipboardWrites.push(text); };
+    await env.sandbox.fetch('https://app.zapia.com/api/v1/threads?contact_number=1&device_id=2&user_email=a@b.c&auth_token=SUPER_SECRET_TOKEN');
+
+    const panel = env.doc.querySelector('[data-zapia-manager-panel]');
+    for (const cb of panel.querySelectorAll('.zapia-manager-chat-option input[type="checkbox"]')) {
+      cb.checked = true;
+      cb.dispatchEvent({ type: 'click', bubbles: true });
+    }
+
+    const copyBtn = panel.querySelector('.zapia-manager-copy-context');
+    const progressLabels = [];
+    const textContentDesc = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(copyBtn), 'textContent');
+    Object.defineProperty(copyBtn, 'textContent', {
+      configurable: true,
+      get() { return textContentDesc.get.call(this); },
+      set(v) {
+        textContentDesc.set.call(this, v);
+        progressLabels.push(String(v));
+      },
+    });
+
+    copyBtn.dispatchEvent({ type: 'click', bubbles: true });
+    await new Promise((resolve) => setTimeout(resolve, 80));
+
+    // Only Alpha and Gamma succeeded, copied in original selection order.
+    assert.equal(clipboardWrites.length, 1);
+    assert.deepEqual(
+      clipboardWrites[0].split('\n\n---\n\n'),
+      [
+        '# Alpha\n\n**Usuário**\nSECRET_BODY_thread-0',
+        '# Gamma\n\n**Usuário**\nSECRET_BODY_thread-2',
+      ],
+    );
+    // Progress reached 6/6 and button reset.
+    assert.ok(progressLabels.some((label) => label.includes('6/6')));
+    assert.equal(copyBtn.textContent, 'Copiar contexto');
+    assert.equal(copyBtn.disabled, false);
+
+    // Warning toast is shown with capped failed chat names (3 + 1 more) and both action buttons.
+    const toastCard = env.doc.querySelector('.zapia-manager-toast-warning');
+    assert.ok(toastCard, 'expected warning toast on partial failure');
+    const toastText = toastCard.querySelector('.zapia-manager-toast-message').textContent;
+    assert.match(toastText, /Copiadas 2 conversas, 2 mensagens\./);
+    assert.match(toastText, /"Beta 404", "Delta 500", "Epsilon Loop" e mais 1/);
+    assert.match(toastText, /Não foi possível carregar as mensagens da conversa agora/);
+
+    const actionButtons = toastCard.querySelectorAll('.zapia-manager-toast-action');
+    assert.equal(actionButtons.length, 2);
+    assert.equal(actionButtons[0].textContent, 'Tentar falhas novamente');
+    assert.equal(actionButtons[1].textContent, 'Copiar diagnóstico');
+
+    // Click Copy diagnostic and verify sanitized JSON (no message bodies, no auth token).
+    actionButtons[1].dispatchEvent({ type: 'click', bubbles: true, preventDefault() {}, stopPropagation() {} });
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    assert.equal(clipboardWrites.length, 2);
+    const diagRaw = clipboardWrites[1];
+    assert.equal(diagRaw.includes('SUPER_SECRET_TOKEN'), false);
+    assert.equal(diagRaw.includes('SECRET_BODY_'), false);
+    assert.equal(diagRaw.includes('SECRET_LOOP_BODY'), false);
+    const diag = JSON.parse(diagRaw);
+    assert.equal(typeof diag.timestamp, 'string');
+    assert.deepEqual(diag.counts, { selected: 6, copied: 2, failed: 4, missing: 0, messages: 2 });
+    assert.deepEqual(
+      diag.failed.map((f) => ({ title: f.title, threadId: f.threadId, code: f.code })),
+      [
+        { title: 'Beta 404', threadId: 'thread-1', code: 'MESSAGES_HTTP_ERROR' },
+        { title: 'Delta 500', threadId: 'thread-3', code: 'MESSAGES_HTTP_ERROR' },
+        { title: 'Epsilon Loop', threadId: 'thread-4', code: 'MESSAGES_CURSOR_LOOP' },
+        { title: 'Zeta Net', threadId: 'thread-5', code: null },
+      ],
+    );
+
+    // Click Retry failed and verify ONLY the 4 failed threads are fetched and copied in order.
+    failOnFirstRun = false;
+    fetchedThreads.length = 0;
+    actionButtons[0].dispatchEvent({ type: 'click', bubbles: true, preventDefault() {}, stopPropagation() {} });
+    await new Promise((resolve) => setTimeout(resolve, 60));
+
+    assert.deepEqual([...fetchedThreads].sort(), ['thread-1', 'thread-3', 'thread-4', 'thread-5']);
+    assert.equal(clipboardWrites.length, 3);
+    assert.deepEqual(
+      clipboardWrites[2].split('\n\n---\n\n'),
+      [
+        '# Beta 404\n\n**Usuário**\nSECRET_BODY_thread-1',
+        '# Delta 500\n\n**Usuário**\nSECRET_BODY_thread-3',
+        '# Epsilon Loop\n\n**Usuário**\nSECRET_BODY_thread-4',
+        '# Zeta Net\n\n**Usuário**\nSECRET_BODY_thread-5',
+      ],
+    );
+  } finally {
+    env.sandbox.__zapiaManager.dispose();
+  }
+});
+
+test('copySelectedChatsContext writes nothing to clipboard and shows error toast with actions when all resolved chats fail', async () => {
+  const chats = [
+    { id: 'chat-0', threadId: 'thread-0', title: 'Only Fail A', pinned: false },
+    { id: 'chat-1', threadId: 'thread-1', title: 'Only Fail B', pinned: false },
+  ];
+  const clipboardWrites = [];
+  let shouldFail = true;
+
+  const env = bootUserscriptHarness(chats, {
+    fetchImpl: async (url) => {
+      const urlStr = String(url);
+      if (urlStr.includes('/messages')) {
+        const match = urlStr.match(/\/threads\/([^/]+)\/messages/);
+        const threadId = match[1];
+        if (shouldFail) {
+          return { ok: false, status: 500, json: async () => ({}), clone() { return this; } };
+        }
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            messages: [{ message_id: `m-${threadId}`, sequence: 1, role: 'user', message_type: 'TEXT', content: `Recovered ${threadId}` }],
+            has_more: false,
+          }),
+          clone() { return this; },
+        };
+      }
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({ threads: [], threads_pinned: [], has_more: false }),
+        clone() { return this; },
+      };
+    },
+  });
+
+  try {
+    env.sandbox.navigator.clipboard.writeText = async (text) => { clipboardWrites.push(text); };
+    await env.sandbox.fetch('https://app.zapia.com/api/v1/threads?contact_number=1&device_id=2&user_email=a@b.c&auth_token=tok');
+
+    const panel = env.doc.querySelector('[data-zapia-manager-panel]');
+    for (const cb of panel.querySelectorAll('.zapia-manager-chat-option input[type="checkbox"]')) {
+      cb.checked = true;
+      cb.dispatchEvent({ type: 'click', bubbles: true });
+    }
+
+    panel.querySelector('.zapia-manager-copy-context').dispatchEvent({ type: 'click', bubbles: true });
+    await new Promise((resolve) => setTimeout(resolve, 60));
+
+    // Nothing written to clipboard, error toast shown with Retry failed + Copy diagnostic.
+    assert.equal(clipboardWrites.length, 0);
+    const errorToast = env.doc.querySelector('.zapia-manager-toast-error');
+    assert.ok(errorToast, 'expected error toast when all chats fail');
+    const msg = errorToast.querySelector('.zapia-manager-toast-message').textContent;
+    assert.match(msg, /Não foi possível copiar o contexto\./);
+    assert.match(msg, /"Only Fail A", "Only Fail B"/);
+    const actions = errorToast.querySelectorAll('.zapia-manager-toast-action');
+    assert.equal(actions.length, 2);
+
+    // Retry succeeds when server recovers.
+    shouldFail = false;
+    actions[0].dispatchEvent({ type: 'click', bubbles: true, preventDefault() {}, stopPropagation() {} });
+    await new Promise((resolve) => setTimeout(resolve, 60));
+    assert.equal(clipboardWrites.length, 1);
+    assert.match(clipboardWrites[0], /Recovered thread-0/);
+    assert.match(clipboardWrites[0], /Recovered thread-1/);
+  } finally {
+    env.sandbox.__zapiaManager.dispose();
+  }
+});
+
+test('copySelectedChatsContext aborts cleanly on cancelActiveOperation without writing partial output to clipboard', async () => {
+  const chats = [
+    { id: 'chat-0', threadId: 'thread-0', title: 'Fast OK', pinned: false },
+    { id: 'chat-1', threadId: 'thread-1', title: 'Fast 500', pinned: false },
+    { id: 'chat-2', threadId: 'thread-2', title: 'Slow Chat', pinned: false },
+  ];
+  const clipboardWrites = [];
+  const abortedThreads = [];
+
+  const env = bootUserscriptHarness(chats, {
+    fetchImpl: async (url, init = {}) => {
+      const urlStr = String(url);
+      if (urlStr.includes('/messages')) {
+        const match = urlStr.match(/\/threads\/([^/]+)\/messages/);
+        const threadId = match[1];
+        if (threadId === 'thread-0') {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              messages: [{ message_id: 'm-0', sequence: 1, role: 'user', message_type: 'TEXT', content: 'Done early' }],
+              has_more: false,
+            }),
+            clone() { return this; },
+          };
+        }
+        if (threadId === 'thread-1') {
+          return { ok: false, status: 500, json: async () => ({}), clone() { return this; } };
+        }
+        return new Promise((resolve, reject) => {
+          const onAbort = () => {
+            abortedThreads.push(threadId);
+            reject(new DOMException('The operation was aborted.', 'AbortError'));
+          };
+          if (init.signal?.aborted) {
+            onAbort();
+            return;
+          }
+          init.signal?.addEventListener('abort', onAbort, { once: true });
+          setTimeout(() => {
+            init.signal?.removeEventListener('abort', onAbort);
+            resolve({
+              ok: true,
+              status: 200,
+              json: async () => ({ messages: [], has_more: false }),
+              clone() { return this; },
+            });
+          }, 500);
+        });
+      }
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({ threads: [], threads_pinned: [], has_more: false }),
+        clone() { return this; },
+      };
+    },
+  });
+
+  try {
+    env.sandbox.navigator.clipboard.writeText = async (text) => { clipboardWrites.push(text); };
+    await env.sandbox.fetch('https://app.zapia.com/api/v1/threads?contact_number=1&device_id=2&user_email=a@b.c&auth_token=tok');
+
+    const panel = env.doc.querySelector('[data-zapia-manager-panel]');
+    for (const cb of panel.querySelectorAll('.zapia-manager-chat-option input[type="checkbox"]')) {
+      cb.checked = true;
+      cb.dispatchEvent({ type: 'click', bubbles: true });
+    }
+
+    const copyBtn = panel.querySelector('.zapia-manager-copy-context');
+    copyBtn.dispatchEvent({ type: 'click', bubbles: true });
+    await new Promise((resolve) => setTimeout(resolve, 25));
+
+    const cancelBtn = panel.querySelector('.zapia-manager-progress-cancel');
+    assert.ok(cancelBtn, 'expected cancel button in progress banner');
+    cancelBtn.dispatchEvent({ type: 'click', bubbles: true, preventDefault() {}, stopPropagation() {} });
+    await new Promise((resolve) => setTimeout(resolve, 40));
+
+    assert.deepEqual(abortedThreads, ['thread-2']);
+    assert.equal(clipboardWrites.length, 0);
+    assert.equal(copyBtn.textContent, 'Copiar contexto');
+    assert.equal(copyBtn.disabled, false);
+    assert.equal(env.doc.querySelector('.zapia-manager-toast-warning'), null);
+    assert.equal(env.doc.querySelector('.zapia-manager-toast-error'), null);
+  } finally {
+    env.sandbox.__zapiaManager.dispose();
+  }
+});
