@@ -446,7 +446,7 @@ Local commit `b3472de` contains this story. `git push` on 2026-09-06 was rejecte
 - Pedido do usuário: o CLI do Zapia não é userscript e deve pertencer ao hub `browser-automation`, fora do Zapia Manager.
 - Movidos o código `scripts/zapia-cli.mjs`, os testes e a referência operacional para `~/.omp/agent/managed-skills/browser-automation/`. Removidos os comandos e a entrada do CLI dos guias deste repositório; sem cópia ou encaminhador no caminho antigo.
 - O userscript e seu injetor de desenvolvimento permanecem neste repositório, sem alteração de comportamento.
-- Validação: 68 testes passaram, sendo 5 do CLI no novo destino e 63 do Manager. A execução real de `list --limit 1`, a partir de `/home/lucas`, terminou com código 0 e retornou os campos esperados da conversa. Nenhuma mensagem foi enviada nesta migração.
+- Validação: 68 testes passaram, sendo 5 do CLI no novo destino e 63 do Manager. A execução real de `list --limit 1`, a partir do diretório de trabalho local, terminou com código 0 e retornou os campos esperados da conversa. Nenhuma mensagem foi enviada nesta migração.
 
 
 ## Compatibilidade com sidebar sem semântica nativa, 0.5.50
