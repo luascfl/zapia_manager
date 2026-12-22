@@ -432,6 +432,76 @@ test('merging scan windows keeps sidebar order and never duplicates', () => {
 
   assert.deepEqual(list.map((c) => c.id), ['x', 'a', 'b', 'c', 'd', 'e']);
 });
+
+test('mergeChatList returns existing on empty batch, preserves immutability, and reuses unchanged chat objects', () => {
+  const a = { id: 'a', title: 'A', pinned: true, threadId: 't-a' };
+  const b = { id: 'b', title: 'B', pinned: false, threadId: 't-b' };
+  const existing = [a, b];
+
+  // Empty batch returns existing directly without cloning.
+  assert.equal(manager.mergeChatList(existing, []), existing);
+
+  // Matching incoming fields reuse the existing object reference and preserve server-only fields.
+  const unchanged = manager.mergeChatList(existing, [
+    { id: 'a', title: 'A', pinned: true },
+    { id: 'b', title: 'B', pinned: false },
+  ]);
+  assert.notEqual(unchanged, existing);
+  assert.equal(unchanged[0], a);
+  assert.equal(unchanged[1], b);
+  assert.equal(unchanged[0].threadId, 't-a');
+
+  // Changed fields or inserts do not mutate existing.
+  const updated = manager.mergeChatList(existing, [
+    { id: 'b', title: 'B renamed', pinned: false },
+    { id: 'c', title: 'C', pinned: false },
+  ]);
+  assert.deepEqual(existing, [a, b]);
+  assert.equal(updated[0], a);
+  assert.notEqual(updated[1], b);
+  assert.deepEqual(updated[1], { id: 'b', title: 'B renamed', pinned: false, threadId: 't-b' });
+  assert.deepEqual(updated.map((c) => c.id), ['a', 'b', 'c']);
+});
+
+test('mergeChatList handles duplicate ids within one batch and matches stateful createChatListMerger', () => {
+  const existing = [
+    { id: 'p1', title: 'P1', pinned: true },
+    { id: 'a', title: 'A', pinned: false, threadId: 't-a' },
+    { id: 'b', title: 'B', pinned: false },
+  ];
+  const batch = [
+    { id: 'a', title: 'A v1', pinned: false },
+    { id: 'n1', title: 'N1 v1', pinned: false },
+    { id: 'a', title: 'A v2', pinned: false },
+    { id: 'n1', title: 'N1 v2', pinned: false },
+    { id: 'n2', title: 'N2', pinned: false },
+  ];
+
+  const merged = manager.mergeChatList(existing, batch);
+  assert.deepEqual(merged.map((c) => [c.id, c.title, c.threadId ?? null]), [
+    ['p1', 'P1', null],
+    ['a', 'A v2', 't-a'],
+    ['n1', 'N1 v2', null],
+    ['n2', 'N2', null],
+    ['b', 'B', null],
+  ]);
+
+  // Stateful merger across downward and upward windows matches repeated mergeChatList.
+  const windows = [
+    [{ id: 'p1', title: 'P1', pinned: true }, { id: 'a', title: 'A', pinned: false }, { id: 'b', title: 'B', pinned: false }],
+    [{ id: 'b', title: 'B', pinned: false }, { id: 'c', title: 'C', pinned: false }, { id: 'd', title: 'D', pinned: false }],
+    [{ id: 'p0', title: 'P0', pinned: true }, { id: 'p1', title: 'P1', pinned: true }],
+    [{ id: 'a', title: 'A', pinned: false }, { id: 'mid', title: 'Mid', pinned: false }, { id: 'b', title: 'B', pinned: false }],
+  ];
+
+  let sequential = [];
+  const merger = manager.createChatListMerger();
+  for (const win of windows) {
+    sequential = manager.mergeChatList(sequential, win);
+    merger.merge(win);
+  }
+  assert.deepEqual(merger.items, sequential);
+});
 test('withoutChatId removes matching chats and preserves order', () => {
   const chats = [{ id: 'a', title: 'A' }, { id: 'b', title: 'B' }, { id: 'c', title: 'C' }];
   assert.deepEqual(manager.withoutChatId(chats, 'b'), [{ id: 'a', title: 'A' }, { id: 'c', title: 'C' }]);
@@ -1058,6 +1128,71 @@ test('mergeChatList never places a new unpinned chat inside the pinned block', (
   // a new pinned chat still follows its native neighbour
   const pinned = manager.mergeChatList(existing, [{ id: 'p1', title: 'P1', pinned: true }, { id: 'p3', title: 'P3', pinned: true }]);
   assert.deepEqual(pinned.map((chat) => chat.id), ['p1', 'p3', 'p2', 'a']);
+});
+
+test('mergeChatList tracks mid-list inserts and pinned toggles across firstUnpinned boundaries', () => {
+  // Unpinning an item before firstUnpinned moves firstUnpinned earlier.
+  const unpinCase = manager.mergeChatList(
+    [
+      { id: 'p1', title: 'P1', pinned: true },
+      { id: 'p2', title: 'P2', pinned: true },
+      { id: 'u1', title: 'U1', pinned: false },
+    ],
+    [
+      { id: 'p1', title: 'P1', pinned: false },
+      { id: 'new-unpinned', title: 'New', pinned: false },
+    ],
+  );
+  assert.deepEqual(unpinCase.map((c) => c.id), ['p1', 'new-unpinned', 'p2', 'u1']);
+
+  // Pinning the current firstUnpinned advances firstUnpinned past subsequent pinned items.
+  const pinCase = manager.mergeChatList(
+    [
+      { id: 'p1', title: 'P1', pinned: true },
+      { id: 'u1', title: 'U1', pinned: false },
+      { id: 'p2', title: 'P2', pinned: true },
+      { id: 'u2', title: 'U2', pinned: false },
+    ],
+    [
+      { id: 'u1', title: 'U1', pinned: true },
+      { id: 'new-unpinned', title: 'New', pinned: false },
+    ],
+  );
+  assert.deepEqual(pinCase.map((c) => c.id), ['p1', 'u1', 'p2', 'new-unpinned', 'u2']);
+
+  // Pinning the only unpinned item moves firstUnpinned to the end of the list.
+  const allPinnedCase = manager.mergeChatList(
+    [
+      { id: 'p1', title: 'P1', pinned: true },
+      { id: 'u1', title: 'U1', pinned: false },
+    ],
+    [
+      { id: 'u1', title: 'U1', pinned: true },
+      { id: 'tail', title: 'Tail', pinned: false },
+    ],
+  );
+  assert.deepEqual(allPinnedCase.map((c) => c.id), ['p1', 'u1', 'tail']);
+
+  // Mid-list pinned insertion shifts trailing indices so subsequent lookups hit the right entries.
+  const midInsert = manager.mergeChatList(
+    [
+      { id: 'p1', title: 'P1', pinned: true },
+      { id: 'u1', title: 'U1', pinned: false },
+      { id: 'u2', title: 'U2', pinned: false },
+    ],
+    [
+      { id: 'p0', title: 'P0', pinned: true },
+      { id: 'u2', title: 'U2 updated', pinned: false },
+      { id: 'u3', title: 'U3', pinned: false },
+    ],
+  );
+  assert.deepEqual(midInsert.map((c) => [c.id, c.title]), [
+    ['p0', 'P0'],
+    ['p1', 'P1'],
+    ['u1', 'U1'],
+    ['u2', 'U2 updated'],
+    ['u3', 'U3'],
+  ]);
 });
 
 test('chatRangeIds returns the inclusive range in list order, whichever way it was clicked', () => {
@@ -9151,4 +9286,101 @@ test('zero known chats after scan renders No chats found yet with working Refres
     sim.dispose();
   }
 });
+
+test('applyMountControlsPlan skips mergeChatList on unchanged sync ticks and updates when rows or pinned flags change', () => {
+  let mergeCallCount = 0;
+  const harness = createUserscriptVmHarness({
+    vmMode: 'createContext',
+    disableQueries: true,
+    transformSource: (source) => source
+      .replace(
+        'function mergeChatList(existing, found) {',
+        'function mergeChatList(existing, found) { if (window.__onMergeChatList) window.__onMergeChatList();',
+      )
+      .replace(
+        'installThreadListObserver();',
+        `window.__testMountSync = {
+          applyMountControlsPlan,
+          setKnownChats,
+          getKnownChats: () => knownChats,
+          getChatListVersion: () => chatListVersion,
+        };
+        installThreadListObserver();`,
+      ),
+  });
+
+  try {
+    harness.window.__onMergeChatList = () => {
+      mergeCallCount += 1;
+    };
+
+    const api = harness.window.__testMountSync;
+    assert.ok(api);
+
+    const initial = [
+      { id: 'p1', title: 'Pinned 1', pinned: true },
+      { id: 'c1', title: 'Chat 1', pinned: false },
+      { id: 'c2', title: 'Chat 2', pinned: false },
+    ];
+    api.setKnownChats(initial);
+    const versionAfterSet = api.getChatListVersion();
+    const chatsRef = api.getKnownChats();
+
+    const makePlan = (rowRecords) => ({
+      blocked: false,
+      viewport: null,
+      layoutPlan: null,
+      previousScroll: null,
+      hasAccessibilityPlaceholder: false,
+      rows: [],
+      hoverActionOpen: false,
+      rowRecords,
+    });
+
+    // Unchanged visible rows must skip mergeChatList completely.
+    mergeCallCount = 0;
+    api.applyMountControlsPlan(makePlan([
+      { id: 'p1', title: 'Pinned 1', pinned: true },
+      { id: 'c2', title: 'Chat 2', pinned: false },
+    ]));
+    assert.equal(mergeCallCount, 0);
+    assert.equal(api.getKnownChats(), chatsRef);
+    assert.equal(api.getChatListVersion(), versionAfterSet);
+
+    // Changing a pinned flag triggers mergeChatList and updates knownChats + knownChatIndexById.
+    api.applyMountControlsPlan(makePlan([
+      { id: 'c2', title: 'Chat 2', pinned: true },
+    ]));
+    assert.equal(mergeCallCount, 1);
+    assert.equal(api.getKnownChats().find((c) => c.id === 'c2')?.pinned, true);
+    assert.equal(api.getChatListVersion(), versionAfterSet + 1);
+
+    // Subsequent unchanged tick with the updated pinned flag skips mergeChatList again.
+    mergeCallCount = 0;
+    const chatsAfterPin = api.getKnownChats();
+    api.applyMountControlsPlan(makePlan([
+      { id: 'c2', title: 'Chat 2', pinned: true },
+    ]));
+    assert.equal(mergeCallCount, 0);
+    assert.equal(api.getKnownChats(), chatsAfterPin);
+
+    // A brand-new visible row triggers mergeChatList and rebuilds knownChatIndexById.
+    api.applyMountControlsPlan(makePlan([
+      { id: 'c2', title: 'Chat 2', pinned: true },
+      { id: 'c3', title: 'Chat 3', pinned: false },
+    ]));
+    assert.equal(mergeCallCount, 1);
+    assert.deepEqual(Array.from(api.getKnownChats(), (c) => c.id), ['p1', 'c1', 'c2', 'c3']);
+
+    // Next unchanged tick with the new row skips mergeChatList again.
+    mergeCallCount = 0;
+    api.applyMountControlsPlan(makePlan([
+      { id: 'c3', title: 'Chat 3', pinned: false },
+    ]));
+    assert.equal(mergeCallCount, 0);
+  } finally {
+    harness.dispose();
+  }
+});
+
 
