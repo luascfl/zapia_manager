@@ -7492,250 +7492,115 @@ function createWaitForAndDeleteDialogHarness() {
     timeoutScheduled: 0,
     timeoutCancelled: 0,
   };
-  const observers = [];
-  const frames = new Map();
-  const timeouts = new Map();
-  let nextId = 1;
-  let now = 0;
 
-  class MockElement {
-    constructor(tag, { role = null, textContent = '', ariaLabel = '', managed = false, visible = true, radixAlert = false } = {}) {
-      this.tagName = tag.toUpperCase();
-      this.nodeType = 1;
-      this.role = role;
-      this.textContent = textContent;
-      this.ariaLabel = ariaLabel;
-      this.managed = managed;
-      this.visible = visible;
-      this.radixAlert = radixAlert;
-      this.children = [];
-      this.parentElement = null;
-      this.style = {};
-    }
+  let dialogsContainer;
+  let semanticsContainer;
 
-    appendChild(child) {
-      child.parentElement = this;
-      this.children.push(child);
-      return child;
-    }
-
-    getAttribute(name) {
-      if (name === 'role') return this.role;
-      if (name === 'aria-label') return this.ariaLabel;
-      if (name === 'data-radix-alert-dialog-content') return this.radixAlert ? '' : null;
-      return null;
-    }
-
-    hasAttribute(name) {
-      return this.getAttribute(name) !== null;
-    }
-
-    closest(selector) {
-      if (selector === '[data-zapia-manager-control]') {
-        let cur = this;
-        while (cur) {
-          if (cur.managed) return cur;
-          cur = cur.parentElement;
-        }
-      }
-      return null;
-    }
-
-    getClientRects() {
-      counters.getClientRects += 1;
-      return this.visible ? [{ width: 120, height: 32 }] : [];
-    }
-
-    querySelectorAll(selector) {
-      if (selector === ':scope flt-semantics[role="button"]') {
-        counters.descendantButtonQueries += 1;
-        const out = [];
-        const walk = (node) => {
-          for (const child of node.children) {
-            if (child.tagName === 'FLT-SEMANTICS' && child.role === 'button') out.push(child);
-            walk(child);
-          }
-        };
-        walk(this);
-        return out;
-      }
-      if (selector === 'button, [role="button"], flt-semantics[role="button"]') {
-        const out = [];
-        const walk = (node) => {
-          for (const child of node.children) {
-            if (child.tagName === 'BUTTON' || child.role === 'button') out.push(child);
-            walk(child);
-          }
-        };
-        walk(this);
-        return out;
-      }
-      return [];
-    }
-
-    querySelector() { return null; }
-    addEventListener() {}
-    removeEventListener() {}
-  }
-
-  const htmlDialogs = [];
-  const semanticsNodes = [];
-
-  const documentObj = {
-    hidden: false,
-    documentElement: new MockElement('html'),
-    body: null,
-    head: new MockElement('head'),
-    activeElement: null,
-    title: 'Zapia',
-    querySelectorAll(selector) {
-      if (selector === 'dialog, [role="dialog"], [data-radix-alert-dialog-content]') {
-        return [...htmlDialogs];
-      }
-      if (selector === 'flt-semantics') {
-        return [...semanticsNodes];
-      }
-      return [];
-    },
-    querySelector() { return null; },
-    createElement(tag) { return new MockElement(tag); },
-    addEventListener() {},
-    removeEventListener() {},
-  };
-
-  class MockMutationObserver {
-    constructor(cb) {
-      this.cb = cb;
-      this.connected = false;
-      this.target = null;
-      this.options = null;
-      observers.push(this);
-    }
-
-    observe(target, options) {
-      this.connected = true;
-      this.target = target;
-      this.options = options;
-    }
-
-    disconnect() {
-      this.connected = false;
-    }
-  }
-
-  const storage = {
-    getItem() { return null; },
-    setItem() {},
-    removeItem() {},
-  };
-
-  const windowObj = {
-    location: { href: 'https://app.zapia.com/chat', origin: 'https://app.zapia.com', pathname: '/chat', search: '' },
-    document: documentObj,
-    localStorage: storage,
-    sessionStorage: storage,
-    navigator: { clipboard: { writeText: async () => {} } },
+  const harness = createUserscriptVmHarness({
+    vmMode: 'runInNewContext',
     innerWidth: 1400,
     innerHeight: 900,
-    Element: MockElement,
-    MutationObserver: MockMutationObserver,
-    AbortController,
-    DOMException,
-    URL,
-    Event: class {},
-    PopStateEvent: class {},
-    KeyboardEvent: class {},
-    console: { info() {}, warn() {}, error() {}, log() {} },
-    performance,
-    Date,
-    structuredClone,
-    queueMicrotask: () => {},
-    getComputedStyle(element) {
-      counters.getComputedStyle += 1;
-      return element.visible
-        ? { display: 'block', visibility: 'visible' }
-        : { display: 'none', visibility: 'hidden' };
+    sharedStorage: true,
+    transformSource: (scriptSource) => scriptSource.replace(
+      'window.__zapiaManager = Object.freeze({',
+      'window.__waitForTestHooks = { waitFor, nativeDeleteDialog, nativeDeleteDialogOpen, nativeDeleteConfirmAction, ownedFrames, ownedTimeouts, ownedObservers, pendingWork }; window.__zapiaManager = Object.freeze({',
+    ),
+    virtualTimers: {
+      startTime: 0,
+      manualRaf: true,
+      onScheduleTimeout: () => { counters.timeoutScheduled += 1; },
+      onCancelTimeout: () => { counters.timeoutCancelled += 1; },
+      onScheduleRaf: () => { counters.rafScheduled += 1; },
+      onCancelRaf: () => { counters.rafCancelled += 1; },
     },
-    setTimeout(fn, delay = 0) {
-      const id = nextId++;
-      counters.timeoutScheduled += 1;
-      timeouts.set(id, { fn, delay, runAt: now + delay });
-      return id;
-    },
-    clearTimeout(id) {
-      if (timeouts.delete(id)) counters.timeoutCancelled += 1;
-    },
-    setInterval() { return nextId++; },
-    clearInterval() {},
-    requestAnimationFrame(fn) {
-      const id = nextId++;
-      counters.rafScheduled += 1;
-      frames.set(id, fn);
-      return id;
-    },
-    cancelAnimationFrame(id) {
-      if (frames.delete(id)) counters.rafCancelled += 1;
-    },
-    addEventListener() {},
-    removeEventListener() {},
-  };
-  windowObj.window = windowObj;
-  windowObj.globalThis = windowObj;
-
-  const scriptSource = readFileSync(new URL('../zapia-manager.user.js', import.meta.url), 'utf8');
-  const instrumented = scriptSource.replace(
-    'window.__zapiaManager = Object.freeze({',
-    'window.__waitForTestHooks = { waitFor, nativeDeleteDialog, nativeDeleteDialogOpen, nativeDeleteConfirmAction, ownedFrames, ownedTimeouts, ownedObservers, pendingWork }; window.__zapiaManager = Object.freeze({',
-  );
-  vm.runInNewContext(instrumented, windowObj);
-
-  const flushFrames = () => {
-    const entries = [...frames.entries()];
-    frames.clear();
-    for (const [, fn] of entries) fn(now);
-  };
-
-  const advanceTime = (ms) => {
-    const target = now + ms;
-    while (true) {
-      let nextDue = Infinity;
-      let nextEntryId = null;
-      for (const [id, entry] of timeouts) {
-        if (entry.runAt <= target && entry.runAt < nextDue) {
-          nextDue = entry.runAt;
-          nextEntryId = id;
+    hooks: {
+      onClientRects: () => { counters.getClientRects += 1; },
+      onQuerySelectorAll: (selector) => {
+        if (selector === ':scope flt-semantics[role="button"]') {
+          counters.descendantButtonQueries += 1;
         }
+      },
+    },
+    getComputedStyle: (element) => {
+      counters.getComputedStyle += 1;
+      return element?.visible === false
+        ? { display: 'none', visibility: 'hidden' }
+        : { display: 'block', visibility: 'visible' };
+    },
+    windowOverrides: {
+      queueMicrotask: () => {},
+    },
+    setupDom: ({ body, MockElement: DomElement }) => {
+      dialogsContainer = new DomElement('div');
+      semanticsContainer = new DomElement('div');
+      body.append(dialogsContainer, semanticsContainer);
+    },
+  });
+
+  function createElement(tag, {
+    role = null,
+    textContent = '',
+    ariaLabel = '',
+    managed = false,
+    visible = true,
+    radixAlert = false,
+  } = {}) {
+    const attrs = {};
+    if (role !== null) attrs.role = role;
+    if (ariaLabel) attrs['aria-label'] = ariaLabel;
+    if (managed) attrs['data-zapia-manager-control'] = '';
+    if (radixAlert) attrs['data-radix-alert-dialog-content'] = '';
+    const el = new harness.MockElement(tag, {
+      attrs,
+      rect: visible
+        ? { left: 0, top: 0, right: 120, bottom: 32, width: 120, height: 32 }
+        : { left: 0, top: 0, right: 0, bottom: 0, width: 0, height: 0 },
+    });
+    if (textContent) el.append(textContent);
+    el.visible = visible;
+    return el;
+  }
+
+  const createDomBackedList = (container) => {
+    const list = [];
+    const rawPush = list.push.bind(list);
+    const rawPop = list.pop.bind(list);
+    list.push = (...nodes) => {
+      for (const node of nodes) {
+        if (!node.parentNode) container.appendChild(node);
       }
-      if (nextEntryId === null) break;
-      now = nextDue;
-      const entry = timeouts.get(nextEntryId);
-      timeouts.delete(nextEntryId);
-      entry.fn();
-    }
-    now = target;
+      return rawPush(...nodes);
+    };
+    list.pop = () => {
+      const node = rawPop();
+      node?.remove?.();
+      return node;
+    };
+    return list;
   };
+
+  const htmlDialogs = createDomBackedList(dialogsContainer);
+  const semanticsNodes = createDomBackedList(semanticsContainer);
 
   const resetCounters = () => {
     for (const key of Object.keys(counters)) counters[key] = 0;
   };
 
   return {
-    MockElement,
-    window: windowObj,
-    document: documentObj,
-    hooks: windowObj.__waitForTestHooks,
+    MockElement: createElement,
+    window: harness.window,
+    document: harness.document,
+    hooks: harness.window.__waitForTestHooks,
     htmlDialogs,
     semanticsNodes,
-    observers,
-    frames,
-    timeouts,
+    observers: harness.observers,
+    frames: harness.timers.frames,
+    timeouts: harness.timers.timeouts,
     counters,
-    flushFrames,
-    advanceTime,
+    flushFrames: harness.timers.flushFrames,
+    advanceTime: harness.timers.advanceSync,
     resetCounters,
-    dispose() {
-      windowObj.__zapiaManager.dispose();
-    },
+    dispose: harness.dispose,
   };
 }
 
@@ -8137,269 +8002,87 @@ function createChatIdPlanHarness({ messageCount = 3, repeatedPrefix = false, com
     counters.composerRectCalls = 0;
   };
 
-  class MockElement {
-    constructor(tagName, { attrs = {}, text = '', rect = null, kind = 'other' } = {}) {
-      this.tagName = tagName.toUpperCase();
-      this.nodeType = 1;
-      this.attributes = new Map(Object.entries(attrs));
-      this._text = text;
-      this._rect = rect ?? { left: 0, top: 0, right: 0, bottom: 0, width: 0, height: 0 };
-      this._kind = kind;
-      this.children = [];
-      this.parentElement = null;
-      this.parentNode = null;
-      this.style = {};
-      this.dataset = {};
-      this.classList = {
-        _set: new Set(),
-        add(...names) { for (const n of names) if (n) this._set.add(n); },
-        remove(...names) { for (const n of names) this._set.delete(n); },
-        toggle(name, force) {
-          if (force === undefined) {
-            if (this._set.has(name)) { this._set.delete(name); return false; }
-            this._set.add(name); return true;
-          }
-          if (force) { this._set.add(name); return true; }
-          this._set.delete(name); return false;
-        },
-        contains(name) { return this._set.has(name); },
-      };
-      this.isConnected = true;
-    }
-    addEventListener() {}
-    removeEventListener() {}
-    replaceChildren(...nodes) {
-      this.children = [];
-      this.append(...nodes);
-    }
-    get textContent() {
-      if (this._kind === 'ancestor') {
-        counters.ancestorTextReads += 1;
-      }
-      if (this.children.length > 0) {
-        return this.children.map((child) => child.textContent).join(' ');
-      }
-      return this._text;
-    }
-    set textContent(value) {
-      this._text = String(value);
-    }
-    getAttribute(name) {
-      return this.attributes.has(name) ? this.attributes.get(name) : null;
-    }
-    setAttribute(name, value) {
-      this.attributes.set(name, String(value));
-    }
-    removeAttribute(name) {
-      this.attributes.delete(name);
-    }
-    hasAttribute(name) {
-      return this.attributes.has(name);
-    }
-    append(...nodes) {
-      for (const node of nodes) {
-        node.parentElement = this;
-        node.parentNode = this;
-        this.children.push(node);
-      }
-    }
-    remove() {
-      this.isConnected = false;
-      if (!this.parentElement) return;
-      const idx = this.parentElement.children.indexOf(this);
-      if (idx >= 0) this.parentElement.children.splice(idx, 1);
-      this.parentElement = null;
-      this.parentNode = null;
-    }
-    matches(selector) {
-      return selector.split(',').map((s) => s.trim()).some((s) => {
-        if (s === 'flt-semantics') return this.tagName === 'FLT-SEMANTICS';
-        if (s === 'h1' || s === 'h2' || s === 'h3') return this.tagName === s.toUpperCase();
-        if (s === '[data-zapia-manager-control]') return this.hasAttribute('data-zapia-manager-control');
-        if (s === 'flt-semantics[aria-label="Menu de navegação"]') {
-          return this.tagName === 'FLT-SEMANTICS' && this.getAttribute('aria-label') === 'Menu de navegação';
-        }
-        return false;
-      });
-    }
-    closest(selector) {
-      let cur = this;
-      while (cur) {
-        if (cur.matches(selector)) return cur;
-        cur = cur.parentElement;
-      }
-      return null;
-    }
-    querySelectorAll(selector) {
-      const result = [];
-      const walk = (el) => {
-        for (const child of el.children) {
-          if (child.matches(selector)) result.push(child);
-          walk(child);
-        }
-      };
-      walk(this);
-      return result;
-    }
-    querySelector(selector) {
-      const walk = (el) => {
-        for (const child of el.children) {
-          if (child.matches(selector)) return child;
-          const nested = walk(child);
-          if (nested) return nested;
-        }
-        return null;
-      };
-      return walk(this);
-    }
-    getBoundingClientRect() {
-      if (this._kind === 'message') counters.messageRectCalls += 1;
-      if (this._kind === 'composer') counters.composerRectCalls += 1;
-      return this._rect;
-    }
-    getClientRects() {
-      return this._rect.width > 0 && this._rect.height > 0 ? [this._rect] : [];
-    }
-  }
-
-  const body = new MockElement('body');
-  const host = new MockElement('flt-semantics-host');
-  const rootSem = new MockElement('flt-semantics', { kind: 'ancestor' });
-  const conversationWrapper = new MockElement('flt-semantics', { kind: 'ancestor' });
-  const nav = new MockElement('flt-semantics', {
-    attrs: { role: 'navigation', 'aria-label': 'Menu de navegação' },
-    rect: { left: 0, top: 0, right: 280, bottom: 900, width: 280, height: 900 },
-  });
-  const composerAttrs = composerUsesAriaLabel
-    ? { role: 'button', 'aria-label': 'Adicionar anexo' }
-    : { role: 'button' };
-  const composerNode = new MockElement('flt-semantics', {
-    attrs: composerAttrs,
-    text: 'Adicionar anexo',
-    rect: { left: 320, top: 820, right: 360, bottom: 860, width: 40, height: 40 },
-    kind: 'composer',
-  });
-
+  let rootSem;
+  let conversationWrapper;
+  let nav;
+  let composerNode;
   const messageNodes = [];
-  for (let i = 0; i < messageCount; i += 1) {
-    const label = repeatedPrefix
-      ? `Mensagem de Zapia: Atualizacao recorrente do projeto com prefixo repetido item ${i}${i === messageCount - 1 ? ' [42]' : ''}`
-      : `Mensagem de Zapia: Mensagem ${i}${i === messageCount - 1 ? ' [42]' : ''}`;
-    const useLeafTextOnly = !repeatedPrefix && i === messageCount - 1;
-    const top = repeatedPrefix ? 80 + i * 1.4 : 100 + i * 20;
-    const msg = new MockElement('flt-semantics', {
-      attrs: useLeafTextOnly ? {} : { 'aria-label': label },
-      text: label,
-      rect: { left: 320, top, right: 900, bottom: top + 18, width: 580, height: 18 },
-      kind: 'message',
-    });
-    messageNodes.push(msg);
-    conversationWrapper.append(msg);
-  }
 
-  rootSem.append(nav, conversationWrapper, composerNode);
-  host.append(rootSem);
-  body.append(host);
-
-  const observers = [];
-  class MockMutationObserver {
-    constructor(cb) {
-      this.cb = cb;
-      this.target = null;
-      this.options = null;
-      this.disconnected = false;
-      observers.push(this);
-    }
-    observe(target, options) {
-      this.target = target;
-      this.options = options;
-    }
-    disconnect() {
-      this.disconnected = true;
-    }
-  }
-
-  const document = {
-    body,
-    head: new MockElement('head'),
-    documentElement: body,
-    activeElement: body,
-    hidden: false,
-    title: 'Zapia',
-    createElement: (tag) => new MockElement(tag),
-    createTextNode: (text) => ({ nodeType: 3, textContent: String(text) }),
-    querySelector: (s) => body.querySelector(s),
-    querySelectorAll: (s) => body.querySelectorAll(s),
-    addEventListener() {},
-    removeEventListener() {},
-    dispatchEvent() {},
-  };
-
-  const storage = () => {
-    const map = new Map();
-    return {
-      getItem: (k) => (map.has(k) ? map.get(k) : null),
-      setItem: (k, v) => map.set(k, String(v)),
-      removeItem: (k) => map.delete(k),
-    };
-  };
-
-  const sandbox = {
-    document,
-    location: new URL('https://app.zapia.com/chat?pulsusNumber=thread-1'),
+  const harness = createUserscriptVmHarness({
+    vmMode: 'runInNewContext',
+    url: 'https://app.zapia.com/chat?pulsusNumber=thread-1',
     innerWidth: 1280,
     innerHeight: 900,
-    localStorage: storage(),
-    sessionStorage: storage(),
-    history: { pushState() {}, replaceState() {} },
-    console: { info() {}, warn() {}, error() {}, log() {} },
-    Element: MockElement,
-    HTMLInputElement: class {},
-    HTMLTextAreaElement: class {},
-    HTMLSelectElement: class {},
-    MutationObserver: MockMutationObserver,
-    AbortController,
-    DOMException,
-    URL,
-    Event,
-    CustomEvent: Event,
-    WheelEvent: Event,
-    structuredClone,
-    queueMicrotask,
-    TextDecoder,
-    Date,
-    performance,
-    getComputedStyle: () => ({ display: 'block', visibility: 'visible' }),
-    setTimeout: () => 1,
-    clearTimeout() {},
-    setInterval: () => 1,
-    clearInterval() {},
-    requestAnimationFrame: () => 1,
-    cancelAnimationFrame() {},
-    addEventListener() {},
-    removeEventListener() {},
+    queryRoot: 'body',
+    activeElementIsBody: true,
     fetch: async () => ({ ok: false, status: 500, json: async () => ({}) }),
-  };
-  sandbox.window = sandbox;
-  sandbox.globalThis = sandbox;
-
-  const rawSource = readFileSync(new URL('../zapia-manager.user.js', import.meta.url), 'utf8');
-  const injected = rawSource.replace(
-    'window.__zapiaManager = Object.freeze({',
-    `window.__testChatIdPlan = {
+    transformSource: (rawSource) => rawSource.replace(
+      'window.__zapiaManager = Object.freeze({',
+      `window.__testChatIdPlan = {
       semanticLabel,
       getCachedComposerTop,
       readChatIdButtonPlan,
       invalidateLayoutGeometryCache,
     };
     window.__zapiaManager = Object.freeze({`,
-  );
-  vm.runInNewContext(injected, sandbox);
+    ),
+    hooks: {
+      onTextContentRead: (el) => {
+        if (el._kind === 'ancestor') counters.ancestorTextReads += 1;
+      },
+      onRect: (el) => {
+        if (el._kind === 'message') counters.messageRectCalls += 1;
+        if (el._kind === 'composer') counters.composerRectCalls += 1;
+      },
+    },
+    setupDom: ({ body, MockElement: DomElement }) => {
+      const host = new DomElement('flt-semantics-host');
+      rootSem = new DomElement('flt-semantics');
+      rootSem._kind = 'ancestor';
+      conversationWrapper = new DomElement('flt-semantics');
+      conversationWrapper._kind = 'ancestor';
+      nav = new DomElement('flt-semantics', {
+        attrs: { role: 'navigation', 'aria-label': 'Menu de navegação' },
+        rect: { left: 0, top: 0, right: 280, bottom: 900, width: 280, height: 900 },
+      });
+      const composerAttrs = composerUsesAriaLabel
+        ? { role: 'button', 'aria-label': 'Adicionar anexo' }
+        : { role: 'button' };
+      composerNode = new DomElement('flt-semantics', {
+        attrs: composerAttrs,
+        text: 'Adicionar anexo',
+        rect: { left: 320, top: 820, right: 360, bottom: 860, width: 40, height: 40 },
+      });
+      composerNode._kind = 'composer';
 
-  const geometryObserver = observers.find((obs) => obs.target === body);
+      for (let i = 0; i < messageCount; i += 1) {
+        const label = repeatedPrefix
+          ? `Mensagem de Zapia: Atualizacao recorrente do projeto com prefixo repetido item ${i}${i === messageCount - 1 ? ' [42]' : ''}`
+          : `Mensagem de Zapia: Mensagem ${i}${i === messageCount - 1 ? ' [42]' : ''}`;
+        const useLeafTextOnly = !repeatedPrefix && i === messageCount - 1;
+        const top = repeatedPrefix ? 80 + i * 1.4 : 100 + i * 20;
+        const msg = new DomElement('flt-semantics', {
+          attrs: useLeafTextOnly ? {} : { 'aria-label': label },
+          text: label,
+          rect: { left: 320, top, right: 900, bottom: top + 18, width: 580, height: 18 },
+        });
+        msg._kind = 'message';
+        messageNodes.push(msg);
+        conversationWrapper.append(msg);
+      }
+
+      rootSem.append(nav, conversationWrapper, composerNode);
+      host.append(rootSem);
+      body.append(host);
+    },
+  });
+
+  const geometryObserver = harness.observers.find(
+    (obs) => obs.target === harness.document.documentElement && obs.options?.characterData,
+  );
   return {
-    sandbox,
-    document,
+    sandbox: harness.sandbox,
+    document: harness.document,
     rootSem,
     conversationWrapper,
     nav,
@@ -8408,8 +8091,8 @@ function createChatIdPlanHarness({ messageCount = 3, repeatedPrefix = false, com
     geometryObserver,
     counters,
     resetCounters,
-    api: sandbox.__testChatIdPlan,
-    dispose: () => sandbox.__zapiaManager.dispose(),
+    api: harness.sandbox.__testChatIdPlan,
+    dispose: harness.dispose,
   };
 }
 
