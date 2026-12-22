@@ -5228,10 +5228,12 @@ test('syncLoop runs one consolidated 500ms tick with read-then-write ordering an
     assert.equal(intervals500.length, 0);
     assert.equal(timeouts500.length, 1);
 
-    // Tab-title observer targets flt-semantics-host without style/class in attributeFilter
-    const titleObserver = h.observers.find((obs) => obs.target?.tagName === 'FLT-SEMANTICS-HOST');
-    assert.ok(titleObserver);
-    assert.deepEqual([...titleObserver.options.attributeFilter], ['aria-label', 'role']);
+    // Consolidated mutation coordinator observes document.documentElement without class in attributeFilter
+    const activeObservers = h.observers.filter((obs) => obs.connected);
+    assert.equal(activeObservers.length, 1);
+    const titleObserver = activeObservers[0];
+    assert.strictEqual(titleObserver.target, h.document.documentElement);
+    assert.deepEqual([...titleObserver.options.attributeFilter], ['aria-label', 'aria-expanded', 'role', 'style']);
 
     // Idle steady-state 500ms tick skips redundant DOM scans and geometry reads
     h.resetMetrics();
@@ -5278,7 +5280,9 @@ test('visibility gating halts periodic DOM scans while document.hidden is true a
 test('60Hz streaming mutations through the tab-title observer trigger at most 4 title syncs per second', () => {
   const h = createRuntimeHarness();
   try {
-    const titleObserver = h.observers.find((obs) => obs.target?.tagName === 'FLT-SEMANTICS-HOST');
+    const activeObservers = h.observers.filter((obs) => obs.connected);
+    assert.equal(activeObservers.length, 1);
+    const titleObserver = activeObservers[0];
     assert.ok(titleObserver);
 
     // Advance past initial boot sync so throttle window is clean
@@ -7498,250 +7502,115 @@ function createWaitForAndDeleteDialogHarness() {
     timeoutScheduled: 0,
     timeoutCancelled: 0,
   };
-  const observers = [];
-  const frames = new Map();
-  const timeouts = new Map();
-  let nextId = 1;
-  let now = 0;
 
-  class MockElement {
-    constructor(tag, { role = null, textContent = '', ariaLabel = '', managed = false, visible = true, radixAlert = false } = {}) {
-      this.tagName = tag.toUpperCase();
-      this.nodeType = 1;
-      this.role = role;
-      this.textContent = textContent;
-      this.ariaLabel = ariaLabel;
-      this.managed = managed;
-      this.visible = visible;
-      this.radixAlert = radixAlert;
-      this.children = [];
-      this.parentElement = null;
-      this.style = {};
-    }
+  let dialogsContainer;
+  let semanticsContainer;
 
-    appendChild(child) {
-      child.parentElement = this;
-      this.children.push(child);
-      return child;
-    }
-
-    getAttribute(name) {
-      if (name === 'role') return this.role;
-      if (name === 'aria-label') return this.ariaLabel;
-      if (name === 'data-radix-alert-dialog-content') return this.radixAlert ? '' : null;
-      return null;
-    }
-
-    hasAttribute(name) {
-      return this.getAttribute(name) !== null;
-    }
-
-    closest(selector) {
-      if (selector === '[data-zapia-manager-control]') {
-        let cur = this;
-        while (cur) {
-          if (cur.managed) return cur;
-          cur = cur.parentElement;
-        }
-      }
-      return null;
-    }
-
-    getClientRects() {
-      counters.getClientRects += 1;
-      return this.visible ? [{ width: 120, height: 32 }] : [];
-    }
-
-    querySelectorAll(selector) {
-      if (selector === ':scope flt-semantics[role="button"]') {
-        counters.descendantButtonQueries += 1;
-        const out = [];
-        const walk = (node) => {
-          for (const child of node.children) {
-            if (child.tagName === 'FLT-SEMANTICS' && child.role === 'button') out.push(child);
-            walk(child);
-          }
-        };
-        walk(this);
-        return out;
-      }
-      if (selector === 'button, [role="button"], flt-semantics[role="button"]') {
-        const out = [];
-        const walk = (node) => {
-          for (const child of node.children) {
-            if (child.tagName === 'BUTTON' || child.role === 'button') out.push(child);
-            walk(child);
-          }
-        };
-        walk(this);
-        return out;
-      }
-      return [];
-    }
-
-    querySelector() { return null; }
-    addEventListener() {}
-    removeEventListener() {}
-  }
-
-  const htmlDialogs = [];
-  const semanticsNodes = [];
-
-  const documentObj = {
-    hidden: false,
-    documentElement: new MockElement('html'),
-    body: null,
-    head: new MockElement('head'),
-    activeElement: null,
-    title: 'Zapia',
-    querySelectorAll(selector) {
-      if (selector === 'dialog, [role="dialog"], [data-radix-alert-dialog-content]') {
-        return [...htmlDialogs];
-      }
-      if (selector === 'flt-semantics') {
-        return [...semanticsNodes];
-      }
-      return [];
-    },
-    querySelector() { return null; },
-    createElement(tag) { return new MockElement(tag); },
-    addEventListener() {},
-    removeEventListener() {},
-  };
-
-  class MockMutationObserver {
-    constructor(cb) {
-      this.cb = cb;
-      this.connected = false;
-      this.target = null;
-      this.options = null;
-      observers.push(this);
-    }
-
-    observe(target, options) {
-      this.connected = true;
-      this.target = target;
-      this.options = options;
-    }
-
-    disconnect() {
-      this.connected = false;
-    }
-  }
-
-  const storage = {
-    getItem() { return null; },
-    setItem() {},
-    removeItem() {},
-  };
-
-  const windowObj = {
-    location: { href: 'https://app.zapia.com/chat', origin: 'https://app.zapia.com', pathname: '/chat', search: '' },
-    document: documentObj,
-    localStorage: storage,
-    sessionStorage: storage,
-    navigator: { clipboard: { writeText: async () => {} } },
+  const harness = createUserscriptVmHarness({
+    vmMode: 'runInNewContext',
     innerWidth: 1400,
     innerHeight: 900,
-    Element: MockElement,
-    MutationObserver: MockMutationObserver,
-    AbortController,
-    DOMException,
-    URL,
-    Event: class {},
-    PopStateEvent: class {},
-    KeyboardEvent: class {},
-    console: { info() {}, warn() {}, error() {}, log() {} },
-    performance,
-    Date,
-    structuredClone,
-    queueMicrotask: () => {},
-    getComputedStyle(element) {
-      counters.getComputedStyle += 1;
-      return element.visible
-        ? { display: 'block', visibility: 'visible' }
-        : { display: 'none', visibility: 'hidden' };
+    sharedStorage: true,
+    transformSource: (scriptSource) => scriptSource.replace(
+      'window.__zapiaManager = Object.freeze({',
+      'window.__waitForTestHooks = { waitFor, nativeDeleteDialog, nativeDeleteDialogOpen, nativeDeleteConfirmAction, ownedFrames, ownedTimeouts, ownedObservers, pendingWork }; window.__zapiaManager = Object.freeze({',
+    ),
+    virtualTimers: {
+      startTime: 0,
+      manualRaf: true,
+      onScheduleTimeout: () => { counters.timeoutScheduled += 1; },
+      onCancelTimeout: () => { counters.timeoutCancelled += 1; },
+      onScheduleRaf: () => { counters.rafScheduled += 1; },
+      onCancelRaf: () => { counters.rafCancelled += 1; },
     },
-    setTimeout(fn, delay = 0) {
-      const id = nextId++;
-      counters.timeoutScheduled += 1;
-      timeouts.set(id, { fn, delay, runAt: now + delay });
-      return id;
-    },
-    clearTimeout(id) {
-      if (timeouts.delete(id)) counters.timeoutCancelled += 1;
-    },
-    setInterval() { return nextId++; },
-    clearInterval() {},
-    requestAnimationFrame(fn) {
-      const id = nextId++;
-      counters.rafScheduled += 1;
-      frames.set(id, fn);
-      return id;
-    },
-    cancelAnimationFrame(id) {
-      if (frames.delete(id)) counters.rafCancelled += 1;
-    },
-    addEventListener() {},
-    removeEventListener() {},
-  };
-  windowObj.window = windowObj;
-  windowObj.globalThis = windowObj;
-
-  const scriptSource = readFileSync(new URL('../zapia-manager.user.js', import.meta.url), 'utf8');
-  const instrumented = scriptSource.replace(
-    'window.__zapiaManager = Object.freeze({',
-    'window.__waitForTestHooks = { waitFor, nativeDeleteDialog, nativeDeleteDialogOpen, nativeDeleteConfirmAction, ownedFrames, ownedTimeouts, ownedObservers, pendingWork }; window.__zapiaManager = Object.freeze({',
-  );
-  vm.runInNewContext(instrumented, windowObj);
-
-  const flushFrames = () => {
-    const entries = [...frames.entries()];
-    frames.clear();
-    for (const [, fn] of entries) fn(now);
-  };
-
-  const advanceTime = (ms) => {
-    const target = now + ms;
-    while (true) {
-      let nextDue = Infinity;
-      let nextEntryId = null;
-      for (const [id, entry] of timeouts) {
-        if (entry.runAt <= target && entry.runAt < nextDue) {
-          nextDue = entry.runAt;
-          nextEntryId = id;
+    hooks: {
+      onClientRects: () => { counters.getClientRects += 1; },
+      onQuerySelectorAll: (selector) => {
+        if (selector === ':scope flt-semantics[role="button"]') {
+          counters.descendantButtonQueries += 1;
         }
+      },
+    },
+    getComputedStyle: (element) => {
+      counters.getComputedStyle += 1;
+      return element?.visible === false
+        ? { display: 'none', visibility: 'hidden' }
+        : { display: 'block', visibility: 'visible' };
+    },
+    windowOverrides: {
+      queueMicrotask: () => {},
+    },
+    setupDom: ({ body, MockElement: DomElement }) => {
+      dialogsContainer = new DomElement('div');
+      semanticsContainer = new DomElement('div');
+      body.append(dialogsContainer, semanticsContainer);
+    },
+  });
+
+  function createElement(tag, {
+    role = null,
+    textContent = '',
+    ariaLabel = '',
+    managed = false,
+    visible = true,
+    radixAlert = false,
+  } = {}) {
+    const attrs = {};
+    if (role !== null) attrs.role = role;
+    if (ariaLabel) attrs['aria-label'] = ariaLabel;
+    if (managed) attrs['data-zapia-manager-control'] = '';
+    if (radixAlert) attrs['data-radix-alert-dialog-content'] = '';
+    const el = new harness.MockElement(tag, {
+      attrs,
+      rect: visible
+        ? { left: 0, top: 0, right: 120, bottom: 32, width: 120, height: 32 }
+        : { left: 0, top: 0, right: 0, bottom: 0, width: 0, height: 0 },
+    });
+    if (textContent) el.append(textContent);
+    el.visible = visible;
+    return el;
+  }
+
+  const createDomBackedList = (container) => {
+    const list = [];
+    const rawPush = list.push.bind(list);
+    const rawPop = list.pop.bind(list);
+    list.push = (...nodes) => {
+      for (const node of nodes) {
+        if (!node.parentNode) container.appendChild(node);
       }
-      if (nextEntryId === null) break;
-      now = nextDue;
-      const entry = timeouts.get(nextEntryId);
-      timeouts.delete(nextEntryId);
-      entry.fn();
-    }
-    now = target;
+      return rawPush(...nodes);
+    };
+    list.pop = () => {
+      const node = rawPop();
+      node?.remove?.();
+      return node;
+    };
+    return list;
   };
+
+  const htmlDialogs = createDomBackedList(dialogsContainer);
+  const semanticsNodes = createDomBackedList(semanticsContainer);
 
   const resetCounters = () => {
     for (const key of Object.keys(counters)) counters[key] = 0;
   };
 
   return {
-    MockElement,
-    window: windowObj,
-    document: documentObj,
-    hooks: windowObj.__waitForTestHooks,
+    MockElement: createElement,
+    window: harness.window,
+    document: harness.document,
+    hooks: harness.window.__waitForTestHooks,
     htmlDialogs,
     semanticsNodes,
-    observers,
-    frames,
-    timeouts,
+    observers: harness.observers,
+    frames: harness.timers.frames,
+    timeouts: harness.timers.timeouts,
     counters,
-    flushFrames,
-    advanceTime,
+    flushFrames: harness.timers.flushFrames,
+    advanceTime: harness.timers.advanceSync,
     resetCounters,
-    dispose() {
-      windowObj.__zapiaManager.dispose();
-    },
+    dispose: harness.dispose,
   };
 }
 
@@ -8143,269 +8012,87 @@ function createChatIdPlanHarness({ messageCount = 3, repeatedPrefix = false, com
     counters.composerRectCalls = 0;
   };
 
-  class MockElement {
-    constructor(tagName, { attrs = {}, text = '', rect = null, kind = 'other' } = {}) {
-      this.tagName = tagName.toUpperCase();
-      this.nodeType = 1;
-      this.attributes = new Map(Object.entries(attrs));
-      this._text = text;
-      this._rect = rect ?? { left: 0, top: 0, right: 0, bottom: 0, width: 0, height: 0 };
-      this._kind = kind;
-      this.children = [];
-      this.parentElement = null;
-      this.parentNode = null;
-      this.style = {};
-      this.dataset = {};
-      this.classList = {
-        _set: new Set(),
-        add(...names) { for (const n of names) if (n) this._set.add(n); },
-        remove(...names) { for (const n of names) this._set.delete(n); },
-        toggle(name, force) {
-          if (force === undefined) {
-            if (this._set.has(name)) { this._set.delete(name); return false; }
-            this._set.add(name); return true;
-          }
-          if (force) { this._set.add(name); return true; }
-          this._set.delete(name); return false;
-        },
-        contains(name) { return this._set.has(name); },
-      };
-      this.isConnected = true;
-    }
-    addEventListener() {}
-    removeEventListener() {}
-    replaceChildren(...nodes) {
-      this.children = [];
-      this.append(...nodes);
-    }
-    get textContent() {
-      if (this._kind === 'ancestor') {
-        counters.ancestorTextReads += 1;
-      }
-      if (this.children.length > 0) {
-        return this.children.map((child) => child.textContent).join(' ');
-      }
-      return this._text;
-    }
-    set textContent(value) {
-      this._text = String(value);
-    }
-    getAttribute(name) {
-      return this.attributes.has(name) ? this.attributes.get(name) : null;
-    }
-    setAttribute(name, value) {
-      this.attributes.set(name, String(value));
-    }
-    removeAttribute(name) {
-      this.attributes.delete(name);
-    }
-    hasAttribute(name) {
-      return this.attributes.has(name);
-    }
-    append(...nodes) {
-      for (const node of nodes) {
-        node.parentElement = this;
-        node.parentNode = this;
-        this.children.push(node);
-      }
-    }
-    remove() {
-      this.isConnected = false;
-      if (!this.parentElement) return;
-      const idx = this.parentElement.children.indexOf(this);
-      if (idx >= 0) this.parentElement.children.splice(idx, 1);
-      this.parentElement = null;
-      this.parentNode = null;
-    }
-    matches(selector) {
-      return selector.split(',').map((s) => s.trim()).some((s) => {
-        if (s === 'flt-semantics') return this.tagName === 'FLT-SEMANTICS';
-        if (s === 'h1' || s === 'h2' || s === 'h3') return this.tagName === s.toUpperCase();
-        if (s === '[data-zapia-manager-control]') return this.hasAttribute('data-zapia-manager-control');
-        if (s === 'flt-semantics[aria-label="Menu de navegação"]') {
-          return this.tagName === 'FLT-SEMANTICS' && this.getAttribute('aria-label') === 'Menu de navegação';
-        }
-        return false;
-      });
-    }
-    closest(selector) {
-      let cur = this;
-      while (cur) {
-        if (cur.matches(selector)) return cur;
-        cur = cur.parentElement;
-      }
-      return null;
-    }
-    querySelectorAll(selector) {
-      const result = [];
-      const walk = (el) => {
-        for (const child of el.children) {
-          if (child.matches(selector)) result.push(child);
-          walk(child);
-        }
-      };
-      walk(this);
-      return result;
-    }
-    querySelector(selector) {
-      const walk = (el) => {
-        for (const child of el.children) {
-          if (child.matches(selector)) return child;
-          const nested = walk(child);
-          if (nested) return nested;
-        }
-        return null;
-      };
-      return walk(this);
-    }
-    getBoundingClientRect() {
-      if (this._kind === 'message') counters.messageRectCalls += 1;
-      if (this._kind === 'composer') counters.composerRectCalls += 1;
-      return this._rect;
-    }
-    getClientRects() {
-      return this._rect.width > 0 && this._rect.height > 0 ? [this._rect] : [];
-    }
-  }
-
-  const body = new MockElement('body');
-  const host = new MockElement('flt-semantics-host');
-  const rootSem = new MockElement('flt-semantics', { kind: 'ancestor' });
-  const conversationWrapper = new MockElement('flt-semantics', { kind: 'ancestor' });
-  const nav = new MockElement('flt-semantics', {
-    attrs: { role: 'navigation', 'aria-label': 'Menu de navegação' },
-    rect: { left: 0, top: 0, right: 280, bottom: 900, width: 280, height: 900 },
-  });
-  const composerAttrs = composerUsesAriaLabel
-    ? { role: 'button', 'aria-label': 'Adicionar anexo' }
-    : { role: 'button' };
-  const composerNode = new MockElement('flt-semantics', {
-    attrs: composerAttrs,
-    text: 'Adicionar anexo',
-    rect: { left: 320, top: 820, right: 360, bottom: 860, width: 40, height: 40 },
-    kind: 'composer',
-  });
-
+  let rootSem;
+  let conversationWrapper;
+  let nav;
+  let composerNode;
   const messageNodes = [];
-  for (let i = 0; i < messageCount; i += 1) {
-    const label = repeatedPrefix
-      ? `Mensagem de Zapia: Atualizacao recorrente do projeto com prefixo repetido item ${i}${i === messageCount - 1 ? ' [42]' : ''}`
-      : `Mensagem de Zapia: Mensagem ${i}${i === messageCount - 1 ? ' [42]' : ''}`;
-    const useLeafTextOnly = !repeatedPrefix && i === messageCount - 1;
-    const top = repeatedPrefix ? 80 + i * 1.4 : 100 + i * 20;
-    const msg = new MockElement('flt-semantics', {
-      attrs: useLeafTextOnly ? {} : { 'aria-label': label },
-      text: label,
-      rect: { left: 320, top, right: 900, bottom: top + 18, width: 580, height: 18 },
-      kind: 'message',
-    });
-    messageNodes.push(msg);
-    conversationWrapper.append(msg);
-  }
 
-  rootSem.append(nav, conversationWrapper, composerNode);
-  host.append(rootSem);
-  body.append(host);
-
-  const observers = [];
-  class MockMutationObserver {
-    constructor(cb) {
-      this.cb = cb;
-      this.target = null;
-      this.options = null;
-      this.disconnected = false;
-      observers.push(this);
-    }
-    observe(target, options) {
-      this.target = target;
-      this.options = options;
-    }
-    disconnect() {
-      this.disconnected = true;
-    }
-  }
-
-  const document = {
-    body,
-    head: new MockElement('head'),
-    documentElement: body,
-    activeElement: body,
-    hidden: false,
-    title: 'Zapia',
-    createElement: (tag) => new MockElement(tag),
-    createTextNode: (text) => ({ nodeType: 3, textContent: String(text) }),
-    querySelector: (s) => body.querySelector(s),
-    querySelectorAll: (s) => body.querySelectorAll(s),
-    addEventListener() {},
-    removeEventListener() {},
-    dispatchEvent() {},
-  };
-
-  const storage = () => {
-    const map = new Map();
-    return {
-      getItem: (k) => (map.has(k) ? map.get(k) : null),
-      setItem: (k, v) => map.set(k, String(v)),
-      removeItem: (k) => map.delete(k),
-    };
-  };
-
-  const sandbox = {
-    document,
-    location: new URL('https://app.zapia.com/chat?pulsusNumber=thread-1'),
+  const harness = createUserscriptVmHarness({
+    vmMode: 'runInNewContext',
+    url: 'https://app.zapia.com/chat?pulsusNumber=thread-1',
     innerWidth: 1280,
     innerHeight: 900,
-    localStorage: storage(),
-    sessionStorage: storage(),
-    history: { pushState() {}, replaceState() {} },
-    console: { info() {}, warn() {}, error() {}, log() {} },
-    Element: MockElement,
-    HTMLInputElement: class {},
-    HTMLTextAreaElement: class {},
-    HTMLSelectElement: class {},
-    MutationObserver: MockMutationObserver,
-    AbortController,
-    DOMException,
-    URL,
-    Event,
-    CustomEvent: Event,
-    WheelEvent: Event,
-    structuredClone,
-    queueMicrotask,
-    TextDecoder,
-    Date,
-    performance,
-    getComputedStyle: () => ({ display: 'block', visibility: 'visible' }),
-    setTimeout: () => 1,
-    clearTimeout() {},
-    setInterval: () => 1,
-    clearInterval() {},
-    requestAnimationFrame: () => 1,
-    cancelAnimationFrame() {},
-    addEventListener() {},
-    removeEventListener() {},
+    queryRoot: 'body',
+    activeElementIsBody: true,
     fetch: async () => ({ ok: false, status: 500, json: async () => ({}) }),
-  };
-  sandbox.window = sandbox;
-  sandbox.globalThis = sandbox;
-
-  const rawSource = readFileSync(new URL('../zapia-manager.user.js', import.meta.url), 'utf8');
-  const injected = rawSource.replace(
-    'window.__zapiaManager = Object.freeze({',
-    `window.__testChatIdPlan = {
+    transformSource: (rawSource) => rawSource.replace(
+      'window.__zapiaManager = Object.freeze({',
+      `window.__testChatIdPlan = {
       semanticLabel,
       getCachedComposerTop,
       readChatIdButtonPlan,
       invalidateLayoutGeometryCache,
     };
     window.__zapiaManager = Object.freeze({`,
-  );
-  vm.runInNewContext(injected, sandbox);
+    ),
+    hooks: {
+      onTextContentRead: (el) => {
+        if (el._kind === 'ancestor') counters.ancestorTextReads += 1;
+      },
+      onRect: (el) => {
+        if (el._kind === 'message') counters.messageRectCalls += 1;
+        if (el._kind === 'composer') counters.composerRectCalls += 1;
+      },
+    },
+    setupDom: ({ body, MockElement: DomElement }) => {
+      const host = new DomElement('flt-semantics-host');
+      rootSem = new DomElement('flt-semantics');
+      rootSem._kind = 'ancestor';
+      conversationWrapper = new DomElement('flt-semantics');
+      conversationWrapper._kind = 'ancestor';
+      nav = new DomElement('flt-semantics', {
+        attrs: { role: 'navigation', 'aria-label': 'Menu de navegação' },
+        rect: { left: 0, top: 0, right: 280, bottom: 900, width: 280, height: 900 },
+      });
+      const composerAttrs = composerUsesAriaLabel
+        ? { role: 'button', 'aria-label': 'Adicionar anexo' }
+        : { role: 'button' };
+      composerNode = new DomElement('flt-semantics', {
+        attrs: composerAttrs,
+        text: 'Adicionar anexo',
+        rect: { left: 320, top: 820, right: 360, bottom: 860, width: 40, height: 40 },
+      });
+      composerNode._kind = 'composer';
 
-  const geometryObserver = observers.find((obs) => obs.target === body);
+      for (let i = 0; i < messageCount; i += 1) {
+        const label = repeatedPrefix
+          ? `Mensagem de Zapia: Atualizacao recorrente do projeto com prefixo repetido item ${i}${i === messageCount - 1 ? ' [42]' : ''}`
+          : `Mensagem de Zapia: Mensagem ${i}${i === messageCount - 1 ? ' [42]' : ''}`;
+        const useLeafTextOnly = !repeatedPrefix && i === messageCount - 1;
+        const top = repeatedPrefix ? 80 + i * 1.4 : 100 + i * 20;
+        const msg = new DomElement('flt-semantics', {
+          attrs: useLeafTextOnly ? {} : { 'aria-label': label },
+          text: label,
+          rect: { left: 320, top, right: 900, bottom: top + 18, width: 580, height: 18 },
+        });
+        msg._kind = 'message';
+        messageNodes.push(msg);
+        conversationWrapper.append(msg);
+      }
+
+      rootSem.append(nav, conversationWrapper, composerNode);
+      host.append(rootSem);
+      body.append(host);
+    },
+  });
+
+  const geometryObserver = harness.observers.find(
+    (obs) => obs.target === harness.document.documentElement && obs.options?.characterData,
+  );
   return {
-    sandbox,
-    document,
+    sandbox: harness.sandbox,
+    document: harness.document,
     rootSem,
     conversationWrapper,
     nav,
@@ -8414,8 +8101,8 @@ function createChatIdPlanHarness({ messageCount = 3, repeatedPrefix = false, com
     geometryObserver,
     counters,
     resetCounters,
-    api: sandbox.__testChatIdPlan,
-    dispose: () => sandbox.__zapiaManager.dispose(),
+    api: harness.sandbox.__testChatIdPlan,
+    dispose: harness.dispose,
   };
 }
 
@@ -9491,6 +9178,396 @@ test('zero known chats after scan renders No chats found yet with working Refres
   }
 });
 
+test('consolidated mutation coordinator keeps 1 subtree observer on /chat, 0 composer rescans and 0 extra heading queries during 60 streaming tokens on 500-node tree', () => {
+  const createStreamingEnv = () => {
+    const counts = {
+      composerRectReads: 0,
+      headingQueries: 0,
+      observerDeliveries: 0,
+    };
+    const resetCounts = () => {
+      counts.composerRectReads = 0;
+      counts.headingQueries = 0;
+      counts.observerDeliveries = 0;
+    };
+    let composerNode = null;
+    let streamMsgNode = null;
+    let headerHeading = null;
+    const harness = createUserscriptVmHarness({
+      pathname: '/chat',
+      virtualTimers: true,
+      dateMode: 'virtual',
+      hooks: {
+        onRect: (el) => {
+          if (el === composerNode) counts.composerRectReads += 1;
+        },
+        onQuerySelectorAll: (sel) => {
+          if (String(sel).includes('h1')) counts.headingQueries += 1;
+        },
+      },
+      setupDom({ body, MockElement }) {
+        const host = new MockElement('flt-semantics-host');
+        const rootSem = new MockElement('flt-semantics');
+        const nav = new MockElement('flt-semantics', {
+          attrs: { role: 'navigation', 'aria-label': 'Menu de navegação' },
+          rect: { left: 0, top: 0, right: 280, bottom: 900, width: 280, height: 900 },
+        });
+        headerHeading = new MockElement('h1', {
+          text: 'Projeto Streaming',
+          rect: { left: 320, top: 12, right: 620, bottom: 44, width: 300, height: 32 },
+        });
+        composerNode = new MockElement('flt-semantics', {
+          attrs: { role: 'button', 'aria-label': 'Adicionar anexo' },
+          text: 'Adicionar anexo',
+          rect: { left: 320, top: 820, right: 360, bottom: 860, width: 40, height: 40 },
+        });
+        const list = new MockElement('flt-semantics');
+        for (let i = 0; i < 495; i += 1) {
+          const msg = new MockElement('flt-semantics', {
+            attrs: { 'aria-label': `Mensagem de Zapia: Token inicial ${i}` },
+            rect: { left: 320, top: 80 + (i % 10) * 30, right: 900, bottom: 105 + (i % 10) * 30, width: 580, height: 25 },
+          });
+          list.append(msg);
+          if (i === 494) streamMsgNode = msg;
+        }
+        rootSem.append(nav, headerHeading, list, composerNode);
+        host.append(rootSem);
+        body.append(host);
+      },
+    });
+    return { harness, counts, resetCounts, composerNode, streamMsgNode, headerHeading };
+  };
+
+  // Baseline idle measurement over 2000ms
+  const idleEnv = createStreamingEnv();
+  let idleHeadingQueries = 0;
+  try {
+    const activeIdleObservers = idleEnv.harness.observers.filter((obs) => obs.connected);
+    assert.equal(activeIdleObservers.length, 1, 'Expected exactly 1 active long-lived subtree observer on /chat');
+    assert.strictEqual(activeIdleObservers[0].target, idleEnv.harness.document.documentElement);
+    assert.equal(activeIdleObservers[0].options.characterData, true);
+    assert.deepEqual([...activeIdleObservers[0].options.attributeFilter], ['aria-label', 'aria-expanded', 'role', 'style']);
+
+    idleEnv.resetCounts();
+    idleEnv.harness.timers.advanceSync(2000);
+    idleHeadingQueries = idleEnv.counts.headingQueries;
+  } finally {
+    idleEnv.harness.dispose();
+  }
+
+  // Streaming measurement: 60 aria-label token updates over 2000ms
+  const streamEnv = createStreamingEnv();
+  try {
+    const activeObservers = streamEnv.harness.observers.filter((obs) => obs.connected);
+    assert.equal(activeObservers.length, 1);
+
+    streamEnv.resetCounts();
+    const stepMs = 2000 / 60;
+    let elapsed = 0;
+    for (let i = 1; i <= 60; i += 1) {
+      streamEnv.streamMsgNode.setAttribute('aria-label', `Mensagem de Zapia: Streaming token ${i}`);
+      for (const obs of activeObservers) {
+        streamEnv.counts.observerDeliveries += 1;
+        obs.cb([{
+          type: 'attributes',
+          attributeName: 'aria-label',
+          target: streamEnv.streamMsgNode,
+          addedNodes: [],
+          removedNodes: [],
+        }]);
+      }
+      const nextElapsed = Math.round(i * stepMs);
+      streamEnv.harness.timers.advanceSync(nextElapsed - elapsed);
+      elapsed = nextElapsed;
+    }
+
+    assert.ok(streamEnv.counts.observerDeliveries <= 60, `Expected <= 60 deliveries, got ${streamEnv.counts.observerDeliveries}`);
+    assert.equal(streamEnv.counts.composerRectReads, 0, 'Streaming message tokens must not rescan composer rect');
+    assert.equal(
+      idleHeadingQueries,
+      0,
+      `Idle syncLoop ticks should execute 0 h1/h2/h3 queries, got ${idleHeadingQueries}`,
+    );
+    assert.ok(
+      streamEnv.counts.headingQueries <= 4,
+      `Streaming tokens should query h1/h2/h3 at most once per 500ms tick over 2000ms, got ${streamEnv.counts.headingQueries}`,
+    );
+
+    // Heading mutation still schedules browser tab title sync
+    streamEnv.headerHeading.textContent = 'Novo Título';
+    activeObservers[0].cb([{
+      type: 'characterData',
+      target: { parentElement: streamEnv.headerHeading },
+      addedNodes: [],
+      removedNodes: [],
+    }]);
+    streamEnv.harness.timers.advanceSync(300);
+    assert.equal(streamEnv.harness.document.title, 'Novo Título | Zapia');
+
+    // Mutating composerNode itself still invalidates composer cache
+    streamEnv.resetCounts();
+    streamEnv.composerNode._rect.top = 740;
+    activeObservers[0].cb([{
+      type: 'attributes',
+      attributeName: 'aria-label',
+      target: streamEnv.composerNode,
+      addedNodes: [],
+      removedNodes: [],
+    }]);
+    streamEnv.harness.timers.advanceSync(500);
+    assert.ok(streamEnv.counts.composerRectReads >= 1, 'Mutating composerNode must invalidate composer cache');
+  } finally {
+    streamEnv.harness.dispose();
+  }
+});
+
+test('consolidated mutation coordinator coalesces 30 /chat-info bursts into 1 rAF with 0 sync rect reads, 0 redundant style writes, and cancels rAF on hidden and dispose', () => {
+  const metrics = {
+    rectReads: 0,
+    leftWrites: 0,
+    topWrites: 0,
+    rafScheduled: 0,
+    rafCancelled: 0,
+  };
+  let titleHeading = null;
+  let listContainer = null;
+
+  const harness = createUserscriptVmHarness({
+    pathname: '/chat-info',
+    virtualTimers: true,
+    dateMode: 'virtual',
+    hooks: {
+      onRect: () => {
+        metrics.rectReads += 1;
+      },
+    },
+    setupDom({ body, MockElement }) {
+      const host = new MockElement('flt-semantics-host');
+      const rootSem = new MockElement('flt-semantics');
+      titleHeading = new MockElement('h1', {
+        text: 'Detalhes do Projeto',
+        rect: { left: 320, top: 16, right: 560, bottom: 44, width: 240, height: 28 },
+      });
+      listContainer = new MockElement('flt-semantics');
+      rootSem.append(titleHeading, listContainer);
+      host.append(rootSem);
+      body.append(host);
+    },
+  });
+
+  // Wrap rAF / cancelAnimationFrame to count scheduling and cancellation
+  const origRaf = harness.window.requestAnimationFrame;
+  const origCancelRaf = harness.window.cancelAnimationFrame;
+  harness.window.requestAnimationFrame = (cb) => {
+    metrics.rafScheduled += 1;
+    return origRaf(cb);
+  };
+  harness.window.cancelAnimationFrame = (id) => {
+    metrics.rafCancelled += 1;
+    return origCancelRaf(id);
+  };
+
+  try {
+    const activeObservers = harness.observers.filter((obs) => obs.connected);
+    assert.equal(activeObservers.length, 1, 'Expected exactly 1 active long-lived subtree observer on /chat-info');
+    const copyBtn = harness.document.querySelector('.zapia-manager-chat-info-copy-button');
+    assert.ok(copyBtn, 'Copy title button should be mounted on /chat-info');
+
+    // Instrument style.left and style.top writes on the mounted copy button
+    const rawStyle = copyBtn.style;
+    copyBtn.style = new Proxy(rawStyle, {
+      set(target, prop, value, receiver) {
+        if (prop === 'left') metrics.leftWrites += 1;
+        if (prop === 'top') metrics.topWrites += 1;
+        return Reflect.set(target, prop, value, receiver);
+      },
+    });
+
+    // Reset counters after initial boot
+    metrics.rectReads = 0;
+    metrics.leftWrites = 0;
+    metrics.topWrites = 0;
+    metrics.rafScheduled = 0;
+    metrics.rafCancelled = 0;
+
+    // Trigger 30 synchronous childList mutation bursts on /chat-info
+    for (let i = 0; i < 30; i += 1) {
+      const row = new harness.MockElement('flt-semantics', { text: `Item ${i}` });
+      listContainer.append(row);
+      activeObservers[0].cb([{
+        type: 'childList',
+        target: listContainer,
+        addedNodes: [row],
+        removedNodes: [],
+      }]);
+    }
+
+    assert.equal(metrics.rectReads, 0, '0 synchronous getBoundingClientRect calls during mutation burst');
+    assert.equal(metrics.rafScheduled, 1, '30 bursts should coalesce into at most 1 rAF callback');
+    assert.equal(metrics.leftWrites, 0, '0 synchronous style.left writes during burst');
+    assert.equal(metrics.topWrites, 0, '0 synchronous style.top writes during burst');
+
+    // Flush the single coalesced animation frame with unchanged title position
+    harness.timers.advanceSync(16);
+    assert.equal(metrics.leftWrites, 0, '0 redundant style.left writes when position is unchanged');
+    assert.equal(metrics.topWrites, 0, '0 redundant style.top writes when position is unchanged');
+
+    // Moving the title heading updates style.left and style.top on the next rAF
+    titleHeading._rect = { left: 360, top: 24, right: 620, bottom: 52, width: 260, height: 28 };
+    activeObservers[0].cb([{
+      type: 'childList',
+      target: listContainer,
+      addedNodes: [new harness.MockElement('flt-semantics', { text: 'Moved' })],
+      removedNodes: [],
+    }]);
+    harness.timers.advanceSync(16);
+    assert.equal(metrics.leftWrites, 1, 'style.left should update when position changes');
+    assert.equal(metrics.topWrites, 1, 'style.top should update when position changes');
+
+    // Managed-control mutations are ignored and do not schedule rAF
+    metrics.rafScheduled = 0;
+    activeObservers[0].cb([{
+      type: 'childList',
+      target: copyBtn,
+      addedNodes: [new harness.MockElement('span')],
+      removedNodes: [],
+    }]);
+    assert.equal(metrics.rafScheduled, 0, 'Managed control mutations must not schedule rAF');
+
+    // Pending rAF handle is cancelled when document.hidden becomes true
+    metrics.rafScheduled = 0;
+    metrics.rafCancelled = 0;
+    activeObservers[0].cb([{
+      type: 'childList',
+      target: listContainer,
+      addedNodes: [new harness.MockElement('flt-semantics', { text: 'Before hide' })],
+      removedNodes: [],
+    }]);
+    assert.equal(metrics.rafScheduled, 1);
+    harness.setHidden(true);
+    harness.document.dispatchEvent(new Event('visibilitychange'));
+    assert.equal(metrics.rafCancelled, 1, 'Pending rAF should be cancelled when document.hidden becomes true');
+
+    // Pending rAF handle is also cancelled during disposeRuntime()
+    harness.setHidden(false);
+    metrics.rafScheduled = 0;
+    metrics.rafCancelled = 0;
+    activeObservers[0].cb([{
+      type: 'childList',
+      target: listContainer,
+      addedNodes: [new harness.MockElement('flt-semantics', { text: 'Before dispose' })],
+      removedNodes: [],
+    }]);
+    assert.equal(metrics.rafScheduled, 1);
+    harness.dispose();
+    assert.ok(metrics.rafCancelled >= 1, 'Pending rAF should be cancelled during disposeRuntime');
+  } finally {
+    harness.dispose();
+  }
+});
+
+test('readPendingStatusForIdsFromDb checks only targeted IDs in 1 readonly transaction without full scans', async () => {
+  const entries = new Map([
+    ['t1', JSON.stringify({ status: 'pending' })],
+    ['t2', JSON.stringify(JSON.stringify({ status: 'pending', statusText: 'Analisando' }))],
+    ['t3', JSON.stringify({ status: 'completed' })],
+    ['t4', JSON.stringify({ status: 'pending' })],
+  ]);
+  const db = createMockIdbDatabase(entries);
+
+  // Empty id list opens zero transactions.
+  const empty = await manager.readPendingStatusForIdsFromDb(db, []);
+  assert.deepEqual([...empty], []);
+  assert.equal(db._transactions.length, 0);
+
+  // Targeted check fetches only the requested keys in 1 readonly transaction.
+  const stillPending = await manager.readPendingStatusForIdsFromDb(db, ['t1', 't2', 't3', 'missing']);
+  assert.deepEqual([...stillPending].sort(), ['t1', 't2']);
+  assert.equal(db._transactions.length, 1);
+  assert.equal(db._transactions[0].mode, 'readonly');
+  assert.deepEqual(db._transactions[0].gets, ['t1', 't2', 't3', 'missing']);
+  assert.equal(db._transactions[0].maxConcurrentGets, 4);
+});
+
+test('isKnownThreadId and labelForThreadId use O(1) threadById map invalidated on threadsVersion changes', async () => {
+  const harness = createUserscriptVmHarness({
+    vmMode: 'createContext',
+    alwaysConnected: true,
+    disableQueries: true,
+    transformSource: (source) => source.replace(
+      'installThreadListObserver();',
+      `window.__testThreadById = {
+        isKnownThreadId,
+        labelForThreadId,
+        titleIndex,
+        recordThreadsPages,
+        applyOptimisticThreadRename,
+        getTitleIndexCache: () => titleIndexCache,
+        getThreadsVersion: () => threadsVersion,
+      };
+      installThreadListObserver();`,
+    ),
+  });
+  try {
+    const api = harness.sandbox.__testThreadById;
+    assert.equal(api.isKnownThreadId('t1'), false);
+    assert.equal(api.labelForThreadId('t1'), null);
+
+    // Seed two pages, including a thread whose label is empty on page 1 and populated on page 2.
+    api.recordThreadsPages([
+      {
+        request: { before: null, unreadOnly: false },
+        body: {
+          threads: [
+            { id: 't1', label: 'Alpha', unread_count: 0 },
+            { id: 't2', label: '', unread_count: 0 },
+          ],
+          threads_pinned: [],
+          has_more: true,
+          next_cursor: 'c1',
+        },
+      },
+      {
+        request: { before: 'c1', unreadOnly: false },
+        body: {
+          threads: [
+            { id: 't2', label: 'Recovered Label', unread_count: 0 },
+            { id: 't3', label: '', unread_count: 0 },
+          ],
+          threads_pinned: [],
+          has_more: false,
+          next_cursor: null,
+        },
+      },
+    ]);
+
+    assert.equal(api.getTitleIndexCache(), null);
+    assert.equal(api.isKnownThreadId('t1'), true);
+    assert.equal(api.isKnownThreadId('t2'), true);
+    assert.equal(api.isKnownThreadId('t3'), true);
+    assert.equal(api.isKnownThreadId('missing'), false);
+    assert.equal(api.labelForThreadId('t1'), 'Alpha');
+    assert.equal(api.labelForThreadId('t2'), 'Recovered Label');
+    assert.equal(api.labelForThreadId('t3'), null);
+    assert.equal(api.labelForThreadId('missing'), null);
+
+    // Subsequent lookups reuse the same cached index object without rebuilding.
+    const cachedIndex = api.getTitleIndexCache();
+    assert.ok(cachedIndex);
+    assert.equal(cachedIndex.byId.size, 3);
+    assert.equal(api.titleIndex(), cachedIndex);
+
+    // Optimistic rename invalidates titleIndexCache and bumps threadsVersion.
+    const versionBefore = api.getThreadsVersion();
+    api.applyOptimisticThreadRename({ threadId: 't1', nextTitle: 'Alpha Renamed' });
+    assert.equal(api.getTitleIndexCache(), null);
+    assert.equal(api.getThreadsVersion(), versionBefore + 1);
+    assert.equal(api.labelForThreadId('t1'), 'Alpha Renamed');
+  } finally {
+    harness.dispose();
+  }
+});
+
 test('applyMountControlsPlan skips mergeChatList on unchanged sync ticks and updates when rows or pinned flags change', () => {
   let mergeCallCount = 0;
   const harness = createUserscriptVmHarness({
@@ -9582,6 +9659,396 @@ test('applyMountControlsPlan skips mergeChatList on unchanged sync ticks and upd
       { id: 'c3', title: 'Chat 3', pinned: false },
     ]));
     assert.equal(mergeCallCount, 0);
+  } finally {
+    harness.dispose();
+  }
+});
+
+test('adaptive pending-reply polling cuts 2000-record full scans to <=4/min, clears active pending in <=2s, and deduplicates visibilitychange', async () => {
+  const startTime = 1_700_000_000_000;
+  const replyRecords = new Map();
+  for (let i = 0; i < 2000; i += 1) {
+    const id = `thread-${i}`;
+    replyRecords.set(
+      id,
+      JSON.stringify({ status: i < 2 ? 'pending' : 'completed' }),
+    );
+  }
+
+  const idbStats = {
+    replyGetAllKeys: 0,
+    replyGetAll: 0,
+    replyGets: 0,
+    replyEntriesScanned: 0,
+  };
+
+  const makeMockIdb = () => ({
+    open(name) {
+      const req = {
+        onsuccess: null,
+        onerror: null,
+        onupgradeneeded: null,
+        result: {
+          objectStoreNames: { contains: () => true },
+          close() {},
+          transaction() {
+            return {
+              objectStore() {
+                if (name !== 'threadreplystatusbox') {
+                  return {
+                    getAllKeys() {
+                      const r = { onsuccess: null, onerror: null, result: [] };
+                      queueMicrotask(() => r.onsuccess?.());
+                      return r;
+                    },
+                    get() {
+                      const r = { onsuccess: null, onerror: null, result: undefined };
+                      queueMicrotask(() => r.onsuccess?.());
+                      return r;
+                    },
+                  };
+                }
+                return {
+                  getAllKeys() {
+                    idbStats.replyGetAllKeys += 1;
+                    idbStats.replyEntriesScanned += replyRecords.size;
+                    const r = { onsuccess: null, onerror: null, result: [...replyRecords.keys()] };
+                    queueMicrotask(() => r.onsuccess?.());
+                    return r;
+                  },
+                  getAll() {
+                    idbStats.replyGetAll += 1;
+                    idbStats.replyEntriesScanned += replyRecords.size;
+                    const r = { onsuccess: null, onerror: null, result: [...replyRecords.values()] };
+                    queueMicrotask(() => r.onsuccess?.());
+                    return r;
+                  },
+                  get(key) {
+                    idbStats.replyGets += 1;
+                    idbStats.replyEntriesScanned += 1;
+                    const r = { onsuccess: null, onerror: null, result: replyRecords.get(key) };
+                    queueMicrotask(() => r.onsuccess?.());
+                    return r;
+                  },
+                };
+              },
+            };
+          },
+        },
+      };
+      queueMicrotask(() => req.onsuccess?.());
+      return req;
+    },
+  });
+
+  const harness = createUserscriptVmHarness({
+    vmMode: 'createContext',
+    alwaysConnected: true,
+    disableQueries: true,
+    virtualTimers: { startTime },
+    dateMode: 'virtual',
+    fetch: () => Promise.resolve({
+      ok: true,
+      status: 200,
+      clone() { return this; },
+      async json() { return { threads: [], threads_pinned: [], has_more: false, next_cursor: null }; },
+    }),
+    sandboxOverrides: {
+      indexedDB: makeMockIdb(),
+      requestAnimationFrame: () => 1,
+      cancelAnimationFrame: () => {},
+    },
+    transformSource: (source) => source.replace(
+      'installThreadListObserver();',
+      `window.__testAdaptivePoll = {
+        getPendingThreadIds: () => [...pendingThreadIds],
+        getPendingVersion: () => pendingVersion,
+        recordThreadsPages,
+      };
+      installThreadListObserver();`,
+    ),
+  });
+
+  try {
+    const api = harness.sandbox.__testAdaptivePoll;
+    // Seed known thread labels so unlabeled cache resolution isn't triggered here.
+    api.recordThreadsPages([
+      {
+        request: { before: null, unreadOnly: false },
+        body: {
+          threads: [
+            { id: 'thread-0', label: 'Chat 0', unread_count: 0 },
+            { id: 'thread-1', label: 'Chat 1', unread_count: 0 },
+            { id: 'thread-500', label: 'Chat 500', unread_count: 0 },
+            { id: 'thread-600', label: 'Chat 600', unread_count: 0 },
+          ],
+          threads_pinned: [],
+          has_more: false,
+          next_cursor: null,
+        },
+      },
+    ]);
+
+    // Flush boot scan + run 1 full minute (60,000 ms) of polling with 2 active pending threads.
+    await harness.timers.advanceAsync(60_000);
+
+    assert.deepEqual([...api.getPendingThreadIds()].sort(), ['thread-0', 'thread-1']);
+    assert.ok(
+      idbStats.replyGetAllKeys <= 4,
+      `expected <= 4 full getAllKeys scans per minute, got ${idbStats.replyGetAllKeys}`,
+    );
+    assert.ok(
+      idbStats.replyGetAll <= 4,
+      `expected <= 4 full getAll scans per minute, got ${idbStats.replyGetAll}`,
+    );
+    assert.ok(
+      idbStats.replyGets >= 40 && idbStats.replyGets <= 60,
+      `expected targeted store.get calls scaling with 2 pending IDs, got ${idbStats.replyGets}`,
+    );
+    assert.ok(
+      idbStats.replyEntriesScanned < 18_000,
+      `expected >85% reduction from 120,000 entries/min, got ${idbStats.replyEntriesScanned}`,
+    );
+
+    // Complete thread-0: targeted store.get clears it within 2 seconds without a full scan.
+    const fullScansBeforeComplete = idbStats.replyGetAllKeys;
+    const getsBeforeComplete = idbStats.replyGets;
+    replyRecords.set('thread-0', JSON.stringify({ status: 'completed' }));
+    await harness.timers.advanceAsync(2_000);
+    assert.deepEqual([...api.getPendingThreadIds()], ['thread-1']);
+    assert.equal(idbStats.replyGetAllKeys, fullScansBeforeComplete);
+    assert.equal(idbStats.replyGets, getsBeforeComplete + 2);
+
+    // Complete thread-1: clears within 2 seconds, then idle ticks do zero IDB reads until backoff.
+    replyRecords.set('thread-1', JSON.stringify({ status: 'completed' }));
+    await harness.timers.advanceAsync(2_000);
+    assert.deepEqual([...api.getPendingThreadIds()], []);
+
+    const fullScansAtIdle = idbStats.replyGetAllKeys;
+    const getsAtIdle = idbStats.replyGets;
+    await harness.timers.advanceAsync(10_000);
+    assert.equal(idbStats.replyGetAllKeys, fullScansAtIdle);
+    assert.equal(idbStats.replyGets, getsAtIdle);
+
+    // A reply started in another tab appears within one idle backoff interval (<= 20s).
+    replyRecords.set('thread-500', JSON.stringify({ status: 'pending' }));
+    await harness.timers.advanceAsync(10_000);
+    assert.deepEqual([...api.getPendingThreadIds()], ['thread-500']);
+
+    // Observed chat network activity triggers full discovery on the next 2s poll.
+    replyRecords.set('thread-600', JSON.stringify({ status: 'pending' }));
+    await harness.sandbox.fetch('https://app.zapia.com/api/v1/threads/thread-600/messages', { method: 'POST' });
+    await harness.timers.advanceAsync(2_000);
+    assert.deepEqual([...api.getPendingThreadIds()].sort(), ['thread-500', 'thread-600']);
+
+    // While hidden, zero polls run; returning to visible triggers exactly 1 deduplicated full scan.
+    const scansBeforeHide = idbStats.replyGetAllKeys;
+    const getsBeforeHide = idbStats.replyGets;
+    harness.document.hidden = true;
+    harness.document.dispatchEvent({ type: 'visibilitychange' });
+    await harness.timers.advanceAsync(30_000);
+    assert.equal(idbStats.replyGetAllKeys, scansBeforeHide);
+    assert.equal(idbStats.replyGets, getsBeforeHide);
+
+    harness.document.hidden = false;
+    harness.document.dispatchEvent({ type: 'visibilitychange' });
+    await harness.timers.advanceAsync(0);
+    assert.equal(
+      idbStats.replyGetAllKeys,
+      scansBeforeHide + 1,
+      'visibilitychange must trigger exactly 1 deduplicated full scan',
+    );
+  } finally {
+    harness.dispose();
+  }
+});
+
+test('memoized titleKeysForUnlabeled decodes each unlabeled blob once per catalogue version and invalidates on label, completion, catalogue change, and miss TTL', async () => {
+  const startTime = 1_700_000_000_000;
+  const encoder = new TextEncoder();
+  const makeBlob = (title) => {
+    const prefix = 'x'.repeat(16_300);
+    return encoder.encode(`${prefix}${title}---`);
+  };
+
+  const replyRecords = new Map([
+    ['unlabeled-1', JSON.stringify({ status: 'pending' })],
+    ['unlabeled-2', JSON.stringify({ status: 'pending' })],
+  ]);
+  const cacheBlobs = new Map([
+    ['unlabeled-1', makeBlob('Unlabeled Alpha Chat')],
+    ['unlabeled-2', makeBlob('Unlabeled Beta Chat')],
+  ]);
+
+  const stats = {
+    cacheGets: 0,
+    decodeCalls: 0,
+    decodedBytes: 0,
+    decoderConstructions: 0,
+  };
+
+  class InstrumentedTextDecoder extends TextDecoder {
+    constructor(...args) {
+      super(...args);
+      stats.decoderConstructions += 1;
+    }
+    decode(input, options) {
+      stats.decodeCalls += 1;
+      stats.decodedBytes += input?.byteLength ?? 0;
+      return super.decode(input, options);
+    }
+  }
+
+  const makeMockIdb = () => ({
+    open(name) {
+      const req = {
+        onsuccess: null,
+        onerror: null,
+        onupgradeneeded: null,
+        result: {
+          objectStoreNames: { contains: () => true },
+          close() {},
+          transaction() {
+            return {
+              objectStore() {
+                if (name === 'threadreplystatusbox') {
+                  return {
+                    getAllKeys() {
+                      const r = { onsuccess: null, onerror: null, result: [...replyRecords.keys()] };
+                      queueMicrotask(() => r.onsuccess?.());
+                      return r;
+                    },
+                    getAll() {
+                      const r = { onsuccess: null, onerror: null, result: [...replyRecords.values()] };
+                      queueMicrotask(() => r.onsuccess?.());
+                      return r;
+                    },
+                    get(key) {
+                      const r = { onsuccess: null, onerror: null, result: replyRecords.get(key) };
+                      queueMicrotask(() => r.onsuccess?.());
+                      return r;
+                    },
+                  };
+                }
+                return {
+                  get(key) {
+                    stats.cacheGets += 1;
+                    const r = { onsuccess: null, onerror: null, result: cacheBlobs.get(key) };
+                    queueMicrotask(() => r.onsuccess?.());
+                    return r;
+                  },
+                };
+              },
+            };
+          },
+        },
+      };
+      queueMicrotask(() => req.onsuccess?.());
+      return req;
+    },
+  });
+
+  const harness = createUserscriptVmHarness({
+    vmMode: 'createContext',
+    alwaysConnected: true,
+    disableQueries: true,
+    virtualTimers: { startTime },
+    dateMode: 'virtual',
+    sandboxOverrides: {
+      indexedDB: makeMockIdb(),
+      TextDecoder: InstrumentedTextDecoder,
+      requestAnimationFrame: () => 1,
+      cancelAnimationFrame: () => {},
+    },
+    transformSource: (source) => source.replace(
+      'installThreadListObserver();',
+      `window.__testMemoTitles = {
+        setKnownChats,
+        recordThreadsPages,
+        refreshPendingReplies,
+        isReplyPendingForTitle,
+        getPendingTitleKeys: () => [...pendingTitleKeys],
+        getUnlabeledCacheSize: () => unlabeledTitleCache.size,
+      };
+      installThreadListObserver();`,
+    ),
+  });
+
+  try {
+    const api = harness.sandbox.__testMemoTitles;
+    // Seed 3,000 candidate titles in knownChats (matching the benchmark scale).
+    const chats = Array.from({ length: 2998 }, (_, i) => ({
+      id: `text:Historical Chat ${i}`,
+      title: `Historical Chat ${i}`,
+      pinned: false,
+      threadId: null,
+      duplicate: false,
+    }));
+    chats.push(
+      { id: 'text:Unlabeled Alpha Chat', title: 'Unlabeled Alpha Chat', pinned: false, threadId: null, duplicate: false },
+      { id: 'text:Unlabeled Beta Chat', title: 'Unlabeled Beta Chat', pinned: false, threadId: null, duplicate: false },
+    );
+    api.setKnownChats(chats);
+
+    // Run 1 full minute (30 polls at 2s) with 2 unlabeled pending threads and unchanged catalogue version.
+    await harness.timers.advanceAsync(60_000);
+
+    assert.equal(api.isReplyPendingForTitle('Unlabeled Alpha Chat'), true);
+    assert.equal(api.isReplyPendingForTitle('Unlabeled Beta Chat'), true);
+    assert.equal(stats.cacheGets, 2, `expected 2 cache reads (1 per blob), got ${stats.cacheGets}`);
+    assert.equal(stats.decodeCalls, 2, `expected 2 TextDecoder.decode calls, got ${stats.decodeCalls}`);
+    assert.ok(
+      stats.decodedBytes > 30_000 && stats.decodedBytes < 40_000,
+      `expected ~32,716 decoded bytes instead of ~981,480, got ${stats.decodedBytes}`,
+    );
+    assert.equal(stats.decoderConstructions, 1, 'should reuse a single module-level TextDecoder instance');
+
+    // When unlabeled-1 gains a server label, its cache entry is invalidated and removed.
+    api.recordThreadsPages([
+      {
+        request: { before: null, unreadOnly: false },
+        body: {
+          threads: [{ id: 'unlabeled-1', label: 'Server Alpha Label', unread_count: 0 }],
+          threads_pinned: [],
+          has_more: true,
+          next_cursor: 'c-more',
+        },
+      },
+    ]);
+    await harness.timers.advanceAsync(2_000);
+    assert.equal(api.isReplyPendingForTitle('Server Alpha Label'), true);
+    assert.equal(api.getUnlabeledCacheSize(), 1);
+    assert.equal(stats.decodeCalls, 2, 'labeled thread must not trigger another cache decode');
+
+    // When unlabeled-2 leaves pendingThreadIds, its cache entry is pruned.
+    replyRecords.set('unlabeled-2', JSON.stringify({ status: 'completed' }));
+    await harness.timers.advanceAsync(2_000);
+    assert.equal(api.getUnlabeledCacheSize(), 0);
+
+    // Negative miss caches briefly, then expires after TTL so newly written cache titles resolve.
+    replyRecords.set('unlabeled-3', JSON.stringify({ status: 'pending' }));
+    await api.refreshPendingReplies({ forceFullScan: true });
+    assert.equal(stats.cacheGets, 3);
+    assert.equal(stats.decodeCalls, 2); // undefined blob -> 0 decode calls
+
+    // Write blob and add title to knownChats:
+    // First test negative miss reuse within TTL when catalogue version is unchanged.
+    cacheBlobs.set('unlabeled-3', makeBlob('Unlabeled Alpha Chat'));
+    await harness.timers.advanceAsync(4_000);
+    assert.equal(stats.cacheGets, 3, 'negative miss should be memoized before TTL expires');
+
+    // Advance past 10s negative-miss TTL -> re-reads and resolves!
+    await harness.timers.advanceAsync(8_000);
+    assert.equal(stats.cacheGets, 4, 'negative miss should expire after TTL and re-read cache');
+    assert.equal(api.isReplyPendingForTitle('Unlabeled Alpha Chat'), true);
+
+    // Catalogue version change invalidates cached entries so renamed/new titles can match immediately.
+    const nextChats = [...chats, { id: 'text:Unlabeled Alpha Chat Extended', title: 'Unlabeled Alpha Chat Extended', pinned: false, threadId: null, duplicate: false }];
+    cacheBlobs.set('unlabeled-3', makeBlob('Unlabeled Alpha Chat Extended'));
+    api.setKnownChats(nextChats);
+    await harness.timers.advanceAsync(2_000);
+    assert.equal(stats.cacheGets, 5, 'catalogue version change must invalidate memoized entry');
+    assert.equal(api.isReplyPendingForTitle('Unlabeled Alpha Chat Extended'), true);
   } finally {
     harness.dispose();
   }

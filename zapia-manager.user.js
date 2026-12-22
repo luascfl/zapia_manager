@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Zapia Manager
 // @namespace    https://github.com/luascfl/userscripts
-// @version      0.5.91
+// @version      0.5.93
 // @description  Enhance Zapia's sidebar with a searchable chat catalogue, filters, selection, native actions and configurable shortcuts.
 // @updateURL    https://raw.githubusercontent.com/luascfl/zapia_manager/main/zapia-manager.user.js
 // @downloadURL  https://raw.githubusercontent.com/luascfl/zapia_manager/main/zapia-manager.user.js
@@ -17,7 +17,7 @@
 (() => {
   'use strict';
 
-  const SCRIPT_VERSION = '0.5.91';
+  const SCRIPT_VERSION = '0.5.93';
 
   const DEFAULT_PREFERENCES = Object.freeze({
     locale: 'auto',
@@ -626,6 +626,10 @@
   const STALE_BACKUP_KEY = 'zapia_manager_stale_thread_backup_v1';
   const BASE64_PATTERN = /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/;
   const REPLY_STATUS_DB = 'threadreplystatusbox';
+  const PENDING_POLL_INTERVAL_MS = 2000;
+  const PENDING_FULL_SCAN_IDLE_MS = 20_000;
+  const UNLABELED_TITLE_MISS_TTL_MS = 10_000;
+  const UTF8_DECODER = typeof TextDecoder === 'function' ? new TextDecoder('utf-8') : null;
 
   const CHAT_HEADER_BOTTOM = 70;
 
@@ -4609,6 +4613,7 @@
     createVisibilityPoller,
     createThreadCachePool,
     readPendingThreadIdsFromDb,
+    readPendingStatusForIdsFromDb,
     readStaleThreadTitles,
     removeStaleThreadsFromCacheWithDb,
     bytesToBase64,
@@ -4894,8 +4899,52 @@
     return layoutGeometryCache.composerTop;
   }
 
+  function isHeadingElement(node) {
+    return node instanceof Element && (node.tagName === 'H1' || node.tagName === 'H2' || node.tagName === 'H3');
+  }
+
+  function isComposerAttachmentNode(node) {
+    if (!(node instanceof Element) || node.tagName !== 'FLT-SEMANTICS') return false;
+    const ariaLabel = node.getAttribute('aria-label') || '';
+    if (ariaLabel) return ariaLabel.includes('Adicionar anexo');
+    if (hasNestedSemantics(node)) return false;
+    return (node.textContent || '').includes('Adicionar anexo');
+  }
+
+  function isChatInfoHeaderLabelNode(node) {
+    if (!(node instanceof Element)) return false;
+    const ariaLabel = node.getAttribute('aria-label') || '';
+    if (/informações do chat/iu.test(ariaLabel)) return true;
+    const ariaDescription = node.getAttribute('aria-description') || '';
+    if (/informações do chat/iu.test(ariaDescription)) return true;
+    if (node.tagName === 'FLT-SEMANTICS' && (ariaLabel || hasNestedSemantics(node))) return false;
+    return /informações do chat/iu.test(node.textContent || '');
+  }
+
+  function subtreeContainsComposer(node, composerNode) {
+    if (!(node instanceof Element)) return false;
+    if (composerNode && (node === composerNode || node.contains?.(composerNode))) return true;
+    if (isComposerAttachmentNode(node)) return true;
+    if (node.tagName === 'FLT-SEMANTICS' || node.tagName === 'FLUTTER-VIEW' || node.querySelector?.('flt-semantics')) {
+      for (const sem of node.querySelectorAll?.('flt-semantics') ?? []) {
+        if (isComposerAttachmentNode(sem)) return true;
+      }
+    }
+    return false;
+  }
+
+  function subtreeAffectsTabTitle(node) {
+    if (!(node instanceof Element)) return false;
+    if (isHeadingElement(node) || isChatInfoHeaderLabelNode(node)) return true;
+    if (node.querySelector?.('h1, h2, h3')) return true;
+    for (const btn of node.querySelectorAll?.('flt-semantics[role="button"]') ?? []) {
+      if (isChatInfoHeaderLabelNode(btn)) return true;
+    }
+    return false;
+  }
+
   function isRelevantGeometryMutation(mutation) {
-    if (mutation.target instanceof Element && mutation.target.closest('[data-zapia-manager-control]')) {
+    if (isManagedNode(mutation.target)) {
       return false;
     }
     if (mutation.type === 'attributes') {
@@ -4905,7 +4954,7 @@
       const parent = mutation.target instanceof Element
         ? mutation.target
         : mutation.target?.parentElement;
-      if (!parent || parent.closest('[data-zapia-manager-control]')) return false;
+      if (!parent || isManagedNode(parent)) return false;
       return Boolean(parent.closest('flt-semantics, h1, h2, h3'));
     }
     if (mutation.type === 'childList') {
@@ -4918,7 +4967,7 @@
       }
       for (const node of [...(mutation.addedNodes ?? []), ...(mutation.removedNodes ?? [])]) {
         if (!(node instanceof Element)) continue;
-        if (node.closest('[data-zapia-manager-control]')) continue;
+        if (isManagedNode(node)) continue;
         if (
           node.tagName === 'FLT-SEMANTICS'
           || node.tagName === 'FLUTTER-VIEW'
@@ -4932,6 +4981,125 @@
       }
     }
     return false;
+  }
+
+  function classifyMutationBatch(mutations) {
+    const result = {
+      invalidateSidebar: false,
+      invalidateComposer: false,
+      invalidateChatInfoTitle: false,
+      bumpSemantics: false,
+      scheduleTabTitle: false,
+      scheduleChatInfoCopy: false,
+    };
+    const onChatInfo = isChatInfoPath(location.pathname);
+    const navNode = layoutGeometryCache.viewport?.nav ?? null;
+    const hasSidebarCache = layoutGeometryCache.viewport !== undefined || layoutGeometryCache.navRight !== undefined;
+    const composerNode = layoutGeometryCache.composerNode;
+    const hasComposerCache = layoutGeometryCache.composerTop !== undefined;
+    const chatInfoNode = layoutGeometryCache.chatInfoTitle?.node ?? null;
+    const hasChatInfoCache = layoutGeometryCache.chatInfoTitle !== undefined;
+
+    for (const mutation of mutations) {
+      if (isManagedNode(mutation.target)) continue;
+      let externalChangedNodes = null;
+      if (mutation.type === 'childList') {
+        const changedNodes = [
+          ...(mutation.addedNodes ?? []),
+          ...(mutation.removedNodes ?? []),
+        ];
+        if (changedNodes.length > 0) {
+          externalChangedNodes = changedNodes.filter((node) => !isManagedNode(node));
+          if (externalChangedNodes.length === 0) continue;
+        } else {
+          externalChangedNodes = [];
+        }
+      }
+
+      if (onChatInfo && !document.hidden) {
+        result.scheduleChatInfoCopy = true;
+      }
+
+      const targetEl = mutation.target instanceof Element
+        ? mutation.target
+        : (mutation.target?.parentElement ?? null);
+
+      const relevantGeometry = isRelevantGeometryMutation(mutation);
+      if (relevantGeometry) {
+        result.bumpSemantics = true;
+
+        if (hasSidebarCache && !result.invalidateSidebar) {
+          if (
+            !navNode
+            || !navNode.isConnected
+            || targetEl === navNode
+            || (navNode.contains?.(targetEl) && mutation.type === 'childList')
+          ) {
+            result.invalidateSidebar = true;
+          }
+        }
+
+        if (hasComposerCache && !result.invalidateComposer) {
+          if (!composerNode || !composerNode.isConnected) {
+            result.invalidateComposer = true;
+          } else if (
+            targetEl === composerNode
+            || composerNode.contains?.(targetEl)
+            || isComposerAttachmentNode(targetEl)
+          ) {
+            result.invalidateComposer = true;
+          } else if (
+            mutation.type === 'childList'
+            && externalChangedNodes?.some((node) => subtreeContainsComposer(node, composerNode))
+          ) {
+            result.invalidateComposer = true;
+          }
+        }
+
+        if (onChatInfo && hasChatInfoCache && !result.invalidateChatInfoTitle) {
+          if (
+            !chatInfoNode
+            || !chatInfoNode.isConnected
+            || mutation.type === 'childList'
+            || targetEl === chatInfoNode
+            || chatInfoNode.contains?.(targetEl)
+            || isHeadingElement(targetEl)
+          ) {
+            result.invalidateChatInfoTitle = true;
+          }
+        }
+      }
+
+      if (browserTabTitleSyncActive && !document.hidden && !result.scheduleTabTitle) {
+        if (mutation.type === 'attributes') {
+          if (
+            mutation.attributeName === 'role'
+            || isHeadingElement(targetEl)
+            || isChatInfoHeaderLabelNode(targetEl)
+          ) {
+            result.scheduleTabTitle = true;
+          }
+        } else if (mutation.type === 'characterData') {
+          if (
+            targetEl?.closest?.('h1, h2, h3')
+            || isChatInfoHeaderLabelNode(targetEl)
+            || /informações do chat/iu.test(mutation.target?.textContent || '')
+          ) {
+            result.scheduleTabTitle = true;
+          }
+        } else if (mutation.type === 'childList') {
+          if (
+            targetEl?.closest?.('h1, h2, h3')
+            || isChatInfoHeaderLabelNode(targetEl)
+            || externalChangedNodes?.some((node) => subtreeAffectsTabTitle(node))
+          ) {
+            result.scheduleTabTitle = true;
+          }
+        }
+      }
+    }
+
+    return result;
   }
 
   function installLayoutGeometryInvalidation() {
@@ -4951,24 +5119,28 @@
 
     if (layoutGeometryObserver || !document.documentElement) return;
     layoutGeometryObserver = new MutationObserver((mutations) => {
-      let invalidateContent = false;
-      let invalidateSidebar = false;
-      for (const mutation of mutations) {
-        if (!isRelevantGeometryMutation(mutation)) continue;
-        invalidateContent = true;
-        if (
-          !layoutGeometryCache.viewport?.nav
-          || !layoutGeometryCache.viewport.nav.isConnected
-          || mutation.target === layoutGeometryCache.viewport.nav
-        ) {
-          invalidateSidebar = true;
+      const scope = classifyMutationBatch(mutations);
+      if (scope.bumpSemantics || scope.invalidateSidebar || scope.invalidateComposer || scope.invalidateChatInfoTitle) {
+        semanticsRevision += 1;
+        if (scope.invalidateSidebar) {
+          layoutGeometryCache.viewport = undefined;
+          layoutGeometryCache.navRect = undefined;
+          layoutGeometryCache.navRight = undefined;
+        }
+        if (scope.invalidateComposer) {
+          layoutGeometryCache.composerTop = undefined;
+          layoutGeometryCache.composerNode = null;
+        }
+        if (scope.invalidateChatInfoTitle) {
+          layoutGeometryCache.chatInfoTitle = undefined;
+          pendingChatInfoTitleHit = null;
         }
       }
-      if (invalidateSidebar) {
-        invalidateLayoutGeometryCache('all');
-      } else if (invalidateContent) {
-        invalidateLayoutGeometryCache('composer');
-        invalidateLayoutGeometryCache('chatInfoTitle');
+      if (scope.scheduleTabTitle) {
+        scheduleBrowserTabTitleSync();
+      }
+      if (scope.scheduleChatInfoCopy) {
+        scheduleChatInfoTitleCopySync();
       }
     });
     ownedObservers.add(layoutGeometryObserver);
@@ -5007,8 +5179,12 @@
     queuedThreadSync = null;
     pendingRenames.clear();
     activeActionCursors = null;
+    browserTabTitleSyncActive = false;
     browserTabTitleTimer = null;
     browserTabTitleScheduled = false;
+    cancelChatInfoTitleCopyFrame();
+    lastChatInfoCopyLeft = null;
+    lastChatInfoCopyTop = null;
     notificationCenter.dispose();
     for (const id of ownedTimeouts) window.clearTimeout(id);
     for (const id of ownedIntervals) window.clearInterval(id);
@@ -5449,7 +5625,7 @@
   }
 
   const BROWSER_TAB_TITLE_THROTTLE_MS = 250;
-  let browserTabTitleObserver = null;
+  let browserTabTitleSyncActive = false;
   let browserTabTitleScheduled = false;
   let browserTabTitleTimer = null;
   let lastBrowserTabTitleSyncAt = 0;
@@ -5533,39 +5709,9 @@
   }
 
   function installBrowserTabTitleSync() {
-    if (browserTabTitleObserver) return;
-
-    const start = () => {
-      const target = document.querySelector('flt-semantics-host') || document.body;
-      if (!target) {
-        later(start, 50);
-        return;
-      }
-
-      browserTabTitleObserver = new MutationObserver((records) => {
-        if (document.hidden || !hasExternalMutation(records)) return;
-        scheduleBrowserTabTitleSync();
-      });
-      ownedObservers.add(browserTabTitleObserver);
-
-      browserTabTitleObserver.observe(
-        target,
-        {
-          childList: true,
-          subtree: true,
-          characterData: true,
-          attributes: true,
-          attributeFilter: [
-            'aria-label',
-            'role',
-          ],
-        },
-      );
-
-      scheduleBrowserTabTitleSync();
-    };
-
-    start();
+    if (browserTabTitleSyncActive) return;
+    browserTabTitleSyncActive = true;
+    scheduleBrowserTabTitleSync();
   }
 
   function semanticMenuButton() {
@@ -6066,8 +6212,38 @@
   }
 
   let chatInfoTitleCopyButton = null;
+  let chatInfoTitleCopyFrameId = null;
+  let lastChatInfoCopyLeft = null;
+  let lastChatInfoCopyTop = null;
+
+  function cancelChatInfoTitleCopyFrame() {
+    if (chatInfoTitleCopyFrameId === null) return;
+    window.cancelAnimationFrame(chatInfoTitleCopyFrameId);
+    ownedFrames.delete(chatInfoTitleCopyFrameId);
+    chatInfoTitleCopyFrameId = null;
+  }
+
+  function scheduleChatInfoTitleCopySync() {
+    if (
+      chatInfoTitleCopyFrameId !== null
+      || lifetime.signal.aborted
+      || document.hidden
+      || !isChatInfoPath(location.pathname)
+    ) {
+      return;
+    }
+    chatInfoTitleCopyFrameId = frame(() => {
+      chatInfoTitleCopyFrameId = null;
+      if (!document.hidden && isChatInfoPath(location.pathname)) {
+        syncChatInfoTitleCopyButton();
+      }
+    });
+  }
 
   function removeChatInfoTitleCopyButton() {
+    cancelChatInfoTitleCopyFrame();
+    lastChatInfoCopyLeft = null;
+    lastChatInfoCopyTop = null;
     if (!chatInfoTitleCopyButton) return;
     chatInfoTitleCopyButton.remove();
     chatInfoTitleCopyButton = null;
@@ -6116,6 +6292,8 @@
         event.stopPropagation();
         chatInfoTitleCopyButton.click();
       });
+      lastChatInfoCopyLeft = null;
+      lastChatInfoCopyTop = null;
       document.body.append(chatInfoTitleCopyButton);
     } else {
       if (chatInfoTitleCopyButton.textContent !== buttonText) {
@@ -6133,8 +6311,16 @@
       window.innerWidth,
     );
     if (pos) {
-      chatInfoTitleCopyButton.style.left = `${pos.left}px`;
-      chatInfoTitleCopyButton.style.top = `${pos.top}px`;
+      const nextLeft = `${pos.left}px`;
+      const nextTop = `${pos.top}px`;
+      if (lastChatInfoCopyLeft !== nextLeft) {
+        chatInfoTitleCopyButton.style.left = nextLeft;
+        lastChatInfoCopyLeft = nextLeft;
+      }
+      if (lastChatInfoCopyTop !== nextTop) {
+        chatInfoTitleCopyButton.style.top = nextTop;
+        lastChatInfoCopyTop = nextTop;
+      }
     }
   }
 
@@ -6176,15 +6362,9 @@
 
     window.addEventListener('resize', syncChatInfoTitleCopyButton, { passive: true, signal: lifetime.signal });
     window.addEventListener('popstate', syncChatInfoTitleCopyButton, { signal: lifetime.signal });
-
-    if (document.body && typeof MutationObserver !== 'undefined') {
-      const observer = new MutationObserver((records) => {
-        if (document.hidden || !isChatInfoPath(location.pathname) || !hasExternalMutation(records)) return;
-        syncChatInfoTitleCopyButton();
-      });
-      observer.observe(document.body, { childList: true, subtree: true });
-      ownedObservers.add(observer);
-    }
+    document.addEventListener('visibilitychange', () => {
+      if (document.hidden) cancelChatInfoTitleCopyFrame();
+    }, { signal: lifetime.signal });
 
     syncChatInfoTitleCopyButton();
   }
@@ -10458,10 +10638,14 @@
   let threadsVersion = 0;
   let reconciledKey = '';
   let serverKeysCache = { version: -1, keys: null };
+  let candidateTitlesCache = { key: '', titles: [] };
+  const unlabeledTitleCache = new Map();
   let untitledRefreshes = 0;
   let lastUntitledRefresh = 0;
   let replyStatusWarned = false;
   let pendingRepliesInFlight = false;
+  let lastFullPendingScanAt = 0;
+  let pendingFullScanRequested = false;
   let rawFetch = null;
   let activeThreadSync = null;
   let queuedThreadSync = null;
@@ -10667,17 +10851,32 @@
     return new Set(keys.filter((key, index) => parseReplyStatus(values[index])));
   }
 
+  async function readPendingStatusForIdsFromDb(db, ids, storeName = THREAD_CACHE_STORE) {
+    const idList = [...ids];
+    if (!idList.length) return new Set();
+    const store = db.transaction(storeName, 'readonly').objectStore(storeName);
+    const values = await Promise.all(idList.map((id) => idbRequest(store.get(id))));
+    const stillPending = new Set();
+    for (let i = 0; i < idList.length; i += 1) {
+      if (parseReplyStatus(values[i])) stillPending.add(idList[i]);
+    }
+    return stillPending;
+  }
+
   async function readPendingThreadIds() {
     return withThreadCache(REPLY_STATUS_DB, (db) => readPendingThreadIdsFromDb(db));
+  }
+
+  async function readPendingStatusForIds(ids) {
+    const idList = [...ids];
+    if (!idList.length) return new Set();
+    return withThreadCache(REPLY_STATUS_DB, (db) => readPendingStatusForIdsFromDb(db, idList));
   }
 
   let lastThreadListRefresh = 0;
 
   function isKnownThreadId(id) {
-    for (const page of threadPages.values()) {
-      if (page.threads.some((thread) => thread.id === id)) return true;
-    }
-    return false;
+    return titleIndex().byId.has(id);
   }
 
   // Follows the paginated thread list with single-flight deduplication, optional targeted
@@ -10935,23 +11134,68 @@
   }
 
   function labelForThreadId(id) {
-    for (const page of threadPages.values()) {
-      const thread = page.threads.find((candidate) => candidate.id === id);
-      if (thread?.label) return thread.label;
-    }
-    return null;
+    return titleIndex().byId.get(id)?.label || null;
+  }
+
+  function candidateCatalogueKey() {
+    return `${chatListVersion}:${retainedTitles.size}`;
+  }
+
+  function getPreparedCandidateTitles() {
+    const key = candidateCatalogueKey();
+    if (candidateTitlesCache.key === key) return candidateTitlesCache.titles;
+    const titles = prepareCandidateTitles([
+      ...knownChats.map((chat) => chat.title),
+      ...retainedTitles,
+    ]);
+    candidateTitlesCache = { key, titles };
+    return titles;
   }
 
   // A chat without a server title yet (just created) is matched through its cache record,
   // which holds the title the sidebar is drawing.
   async function titleKeysForUnlabeled(ids) {
-    const unlabeled = ids.filter((id) => !labelForThreadId(id));
-    if (!unlabeled.length) return new Set();
+    const activeSet = new Set(ids);
+    for (const cachedId of [...unlabeledTitleCache.keys()]) {
+      if (!activeSet.has(cachedId)) unlabeledTitleCache.delete(cachedId);
+    }
+
+    const catalogueKey = candidateCatalogueKey();
+    const now = Date.now();
+    const result = new Set();
+    const toResolve = [];
+
+    for (const id of activeSet) {
+      if (labelForThreadId(id)) {
+        unlabeledTitleCache.delete(id);
+        continue;
+      }
+      const cached = unlabeledTitleCache.get(id);
+      if (cached && cached.catalogueKey === catalogueKey && now < cached.expiresAt) {
+        if (cached.titleKey) result.add(cached.titleKey);
+        continue;
+      }
+      toResolve.push(id);
+    }
+
+    if (!toResolve.length) return result;
     try {
-      const found = await staleThreadTitles(unlabeled);
-      return new Set(found.filter(({ title }) => title).map(({ title }) => matchKey(title)));
+      const found = await staleThreadTitles(toResolve);
+      const resolvedAt = Date.now();
+      const foundMap = new Map(found.map(({ id, title }) => [id, title]));
+      for (const id of toResolve) {
+        const title = foundMap.get(id) ?? null;
+        const titleKey = title ? matchKey(title) : null;
+        unlabeledTitleCache.set(id, {
+          titleKey,
+          catalogueKey,
+          expiresAt: titleKey ? Infinity : resolvedAt + UNLABELED_TITLE_MISS_TTL_MS,
+        });
+        if (titleKey) result.add(titleKey);
+      }
+      return result;
     } catch {
-      return new Set();
+      return result;
     }
   }
 
@@ -10973,11 +11217,11 @@
       }
     };
 
-    const run = async () => {
+    const run = async (context) => {
       if (stopped || signal?.aborted || doc?.hidden || inFlight) return false;
       inFlight = true;
       try {
-        await task();
+        await task(context);
       } catch {
         // Task handles its own error reporting; keep the scheduler alive.
       } finally {
@@ -10989,7 +11233,7 @@
     const ensureTimer = () => {
       if (timerId === null && !stopped && !signal?.aborted && !doc?.hidden) {
         timerId = setIntervalFn(() => {
-          void run();
+          void run({ reason: 'interval' });
         }, intervalMs);
       }
     };
@@ -11000,7 +11244,7 @@
         clearTimer();
       } else {
         ensureTimer();
-        void run();
+        void run({ reason: 'visibilitychange' });
       }
     };
 
@@ -11024,7 +11268,7 @@
       }
       if (!doc?.hidden) {
         ensureTimer();
-        void run();
+        void run({ reason: 'start' });
       }
     };
 
@@ -11037,13 +11281,44 @@
     };
   }
 
-  async function refreshPendingReplies() {
-    if (pendingRepliesInFlight || lifetime.signal.aborted || document.hidden) return;
+  function isThreadOrChatActivityRequest(input, init = null) {
+    const url = requestUrl(input);
+    if (!url || !/^\/api\/v\d+\//iu.test(url.pathname)) return false;
+    const method = String(init?.method ?? input?.method ?? 'GET').toUpperCase();
+    if (method !== 'GET' && method !== 'HEAD') return true;
+    if (!/\/api\/v\d+\/(?:threads|chats?|messages)(?:\/|$)/iu.test(url.pathname)) return false;
+    if (/\/api\/v\d+\/threads$/iu.test(url.pathname) && url.searchParams.get('has_unread') === 'true') {
+      return false;
+    }
+    return true;
+  }
+
+  function markPendingDiscoveryNeeded() {
+    if (!lifetime.signal.aborted) pendingFullScanRequested = true;
+  }
+
+  async function refreshPendingReplies({ forceFullScan = false } = {}) {
+    if (lifetime.signal.aborted) return;
+    if (forceFullScan) pendingFullScanRequested = true;
+    if (pendingRepliesInFlight || document.hidden) return;
+    const now = Date.now();
+    const needsFullScan = forceFullScan
+      || pendingFullScanRequested
+      || lastFullPendingScanAt === 0
+      || (now - lastFullPendingScanAt >= PENDING_FULL_SCAN_IDLE_MS);
+    if (!needsFullScan && pendingThreadIds.size === 0) return;
+
     pendingRepliesInFlight = true;
     try {
       let next;
       try {
-        next = await readPendingThreadIds();
+        if (needsFullScan) {
+          pendingFullScanRequested = false;
+          next = await readPendingThreadIds();
+          lastFullPendingScanAt = Date.now();
+        } else {
+          next = await readPendingStatusForIds(pendingThreadIds);
+        }
       } catch (error) {
         if (!replyStatusWarned) {
           replyStatusWarned = true;
@@ -11081,6 +11356,10 @@
     const observedFetch = function fetch(...args) {
       const promise = originalFetch.apply(this, args);
       captureApiSession(args[0]);
+      if (isThreadOrChatActivityRequest(args[0], args[1])) {
+        markPendingDiscoveryNeeded();
+        promise.then(markPendingDiscoveryNeeded, () => {});
+      }
       const request = threadsPageRequest(args[0]);
       if (request) {
         promise
@@ -11510,12 +11789,15 @@
     return best;
   }
 
-  async function readStaleThreadTitles(db, ids, candidateTitles, { storeName = THREAD_CACHE_STORE } = {}) {
+  async function readStaleThreadTitles(db, ids, candidateTitles, {
+    storeName = THREAD_CACHE_STORE,
+    prepared = false,
+  } = {}) {
     if (!ids.length) return [];
     const store = db.transaction(storeName, 'readonly').objectStore(storeName);
     const values = await Promise.all(ids.map((id) => idbRequest(store.get(id))));
-    const known = prepareCandidateTitles(candidateTitles);
-    const decoder = new TextDecoder('utf-8');
+    const known = prepared ? candidateTitles : prepareCandidateTitles(candidateTitles);
+    const decoder = UTF8_DECODER ?? new TextDecoder('utf-8');
     return ids.map((id, index) => {
       const value = values[index];
       const bytes = value instanceof ArrayBuffer
@@ -11527,8 +11809,8 @@
 
   async function staleThreadTitles(ids) {
     if (!ids.length) return [];
-    const candidates = [...knownChats.map((chat) => chat.title), ...retainedTitles];
-    return withThreadCache(THREAD_CACHE_DB, (db) => readStaleThreadTitles(db, ids, candidates));
+    const known = getPreparedCandidateTitles();
+    return withThreadCache(THREAD_CACHE_DB, (db) => readStaleThreadTitles(db, ids, known, { prepared: true }));
   }
 
   async function purgeStaleThreads() {
@@ -11570,9 +11852,10 @@
   }
 
   function titleIndex() {
-    if (titleIndexCache) return titleIndexCache;
+    if (titleIndexCache && titleIndexCache.version === threadsVersion) return titleIndexCache;
     const exact = new Map();
     const bare = new Map();
+    const byId = new Map();
     const add = (map, key, id) => {
       const ids = map.get(key);
       if (!ids) map.set(key, [id]);
@@ -11582,9 +11865,13 @@
       for (const thread of page.threads) {
         add(exact, matchKey(thread.label), thread.id);
         add(bare, matchKey(stripManagedPrefix(thread.label)), thread.id);
+        const existing = byId.get(thread.id);
+        if (!existing || (!existing.label && thread.label)) {
+          byId.set(thread.id, thread);
+        }
       }
     }
-    titleIndexCache = { exact, bare };
+    titleIndexCache = { exact, bare, byId, version: threadsVersion };
     return titleIndexCache;
   }
 
@@ -12002,7 +12289,6 @@
       }
       lastSyncLoopKey = null;
       reconcileCatalogue();
-      void refreshPendingReplies();
       syncLoop();
     }, { signal: lifetime.signal });
   }
@@ -12030,15 +12316,21 @@
     installRadarProtection();
     installRadarKeyboardNavigation();
     installBrowserTabTitleSync();
-    const pendingRepliesPoller = createVisibilityPoller(refreshPendingReplies, 2000, {
-      doc: document,
-      signal: lifetime.signal,
-      setIntervalFn: every,
-      clearIntervalFn: (id) => {
-        window.clearInterval(id);
-        ownedIntervals.delete(id);
+    const pendingRepliesPoller = createVisibilityPoller(
+      (context) => refreshPendingReplies({
+        forceFullScan: context?.reason === 'start' || context?.reason === 'visibilitychange',
+      }),
+      PENDING_POLL_INTERVAL_MS,
+      {
+        doc: document,
+        signal: lifetime.signal,
+        setIntervalFn: every,
+        clearIntervalFn: (id) => {
+          window.clearInterval(id);
+          ownedIntervals.delete(id);
+        },
       },
-    });
+    );
     pendingRepliesPoller.start();
     every(() => {
       if (!document.hidden) reconcileCatalogue();
