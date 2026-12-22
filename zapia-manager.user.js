@@ -6548,8 +6548,9 @@
 
   async function runCurrentChatShortcut(action) {
     try {
+      let currentTitle = '';
       if (action === 'delete') {
-        const currentTitle = currentChatHeaderTitle()
+        currentTitle = currentChatHeaderTitle()
           || knownChats.find((chat) => chat.id === activeCatalogueId)?.title
           || '';
         if (selectedChatIds.size > 0) {
@@ -6582,6 +6583,8 @@
             null,
             `${preferences.prefixes[1]} `,
           );
+        } else if (action === 'delete') {
+          await deleteChat(null, currentTitle);
         }
       });
     } catch (error) {
