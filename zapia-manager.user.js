@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Zapia Manager
 // @namespace    https://github.com/luascfl/userscripts
-// @version      0.5.82
+// @version      0.5.84
 // @description  Enhance Zapia's sidebar with a searchable chat catalogue, filters, selection, native actions and configurable shortcuts.
 // @updateURL    https://raw.githubusercontent.com/luascfl/zapia_manager/main/zapia-manager.user.js
 // @downloadURL  https://raw.githubusercontent.com/luascfl/zapia_manager/main/zapia-manager.user.js
@@ -17,7 +17,7 @@
 (() => {
   'use strict';
 
-  const SCRIPT_VERSION = '0.5.82';
+  const SCRIPT_VERSION = '0.5.84';
 
   const DEFAULT_PREFERENCES = Object.freeze({
     locale: 'auto',
@@ -65,6 +65,7 @@
       'panel.filterNumbered': 'Mostrar conversas com [nº] numérico',
       'panel.filterPrefixFirst': 'Mostrar conversas com o primeiro emoji',
       'panel.filterPrefixSecond': 'Mostrar conversas com o segundo emoji',
+      'panel.filterUnreadLabel': 'Não lidas',
       'panel.filterUnread': 'Mostrar apenas conversas com mensagens não lidas',
       'panel.filtersAndPriorities': 'Filtros e prioridades',
       'panel.filtersAndPrioritiesActive': 'Filtros e prioridades • ativo',
@@ -208,6 +209,7 @@
       'panel.filterNumbered': 'Show chats with a numeric [id]',
       'panel.filterPrefixFirst': 'Show chats with the first emoji',
       'panel.filterPrefixSecond': 'Show chats with the second emoji',
+      'panel.filterUnreadLabel': 'Unread',
       'panel.filterUnread': 'Show only chats with unread messages',
       'panel.filtersAndPriorities': 'Filters and priorities',
       'panel.filtersAndPrioritiesActive': 'Filters and priorities • active',
@@ -6546,8 +6548,9 @@
 
   async function runCurrentChatShortcut(action) {
     try {
+      let currentTitle = '';
       if (action === 'delete') {
-        const currentTitle = currentChatHeaderTitle()
+        currentTitle = currentChatHeaderTitle()
           || knownChats.find((chat) => chat.id === activeCatalogueId)?.title
           || '';
         if (selectedChatIds.size > 0) {
@@ -6580,6 +6583,8 @@
             null,
             `${preferences.prefixes[1]} `,
           );
+        } else if (action === 'delete') {
+          await deleteChat(null, currentTitle);
         }
       });
     } catch (error) {
@@ -8696,10 +8701,11 @@
     for (const def of filterChipDefinitions(preferences.prefixes)) {
       const isPlain = def.key === 'onlyUnprefixed';
       const isEmoji = def.key === 'prefix-0' || def.key === 'prefix-1';
+      const isUnread = def.key === 'unread';
       const active = isPlain ? preferences.view.onlyUnprefixed : activeFilters.has(def.key);
       const classNames = ['zapia-manager-filter'];
       if (isPlain) classNames.push('zapia-manager-unprefixed-filter');
-      if (def.key === 'unread') classNames.push('zapia-manager-unread-filter');
+      if (isUnread) classNames.push('zapia-manager-unread-filter');
       const chipOptions = {
         className: classNames.join(' '),
         focusKey: isPlain ? 'filter:unprefixed' : `filter:${def.key}`,
@@ -8708,9 +8714,11 @@
       const onClick = isPlain
         ? () => setViewOption('onlyUnprefixed', !preferences.view.onlyUnprefixed)
         : () => toggleFilter(def.key);
+      const chipLabel = isUnread ? t('panel.filterUnreadLabel') : def.label;
+      const chipHint = isUnread ? t('panel.filterUnread') : def.hint;
       const chip = isEmoji
-        ? iconButton(def.label, def.hint, onClick, chipOptions)
-        : textButton(def.label, def.hint, onClick, chipOptions);
+        ? iconButton(chipLabel, chipHint, onClick, chipOptions)
+        : textButton(chipLabel, chipHint, onClick, chipOptions);
       if (isPlain) {
         unprefixed = chip;
       } else {
@@ -9147,8 +9155,16 @@
           unread: t('panel.filterUnread'),
         };
         for (const [key, chip] of shell.filterButtons) {
+          if (key === 'unread') {
+            chip.textContent = t('panel.filterUnreadLabel');
+            chip.removeAttribute('aria-label');
+          }
           chip.title = filterHints[key];
-          if (key !== 'numbered') chip.setAttribute('aria-label', filterHints[key]);
+          if (key === 'prefix-0' || key === 'prefix-1') {
+            chip.setAttribute('aria-label', filterHints[key]);
+          } else {
+            chip.setAttribute('aria-description', filterHints[key]);
+          }
         }
         const refreshLabel = t('panel.refresh');
         shell.refreshBtn.title = refreshLabel;

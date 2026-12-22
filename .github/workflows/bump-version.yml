@@ -8,16 +8,34 @@ on:
       - zapia-manager.user.js
 
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
   group: bump-version-main
   cancel-in-progress: false
 
 jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    if: "!startsWith(github.event.head_commit.message, 'chore: bump userscript version')"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Set up Node.js 22
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '22'
+
+      - name: Run verification suite
+        run: node scripts/verify.mjs
+
   bump:
+    needs: verify
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    permissions:
+      contents: write
     if: "!startsWith(github.event.head_commit.message, 'chore: bump userscript version')"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -30,7 +48,9 @@ jobs:
           node-version: '22'
 
       - name: Bump patch version if unchanged
-        run: node scripts/bump-version.mjs --if-unchanged-since "${{ github.event.before }}"
+        env:
+          BEFORE_SHA: ${{ github.event.before }}
+        run: node scripts/bump-version.mjs --if-unchanged-since "$BEFORE_SHA"
 
       - name: Commit and push bumped version
         run: |
