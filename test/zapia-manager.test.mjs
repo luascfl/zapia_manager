@@ -432,6 +432,76 @@ test('merging scan windows keeps sidebar order and never duplicates', () => {
 
   assert.deepEqual(list.map((c) => c.id), ['x', 'a', 'b', 'c', 'd', 'e']);
 });
+
+test('mergeChatList returns existing on empty batch, preserves immutability, and reuses unchanged chat objects', () => {
+  const a = { id: 'a', title: 'A', pinned: true, threadId: 't-a' };
+  const b = { id: 'b', title: 'B', pinned: false, threadId: 't-b' };
+  const existing = [a, b];
+
+  // Empty batch returns existing directly without cloning.
+  assert.equal(manager.mergeChatList(existing, []), existing);
+
+  // Matching incoming fields reuse the existing object reference and preserve server-only fields.
+  const unchanged = manager.mergeChatList(existing, [
+    { id: 'a', title: 'A', pinned: true },
+    { id: 'b', title: 'B', pinned: false },
+  ]);
+  assert.notEqual(unchanged, existing);
+  assert.equal(unchanged[0], a);
+  assert.equal(unchanged[1], b);
+  assert.equal(unchanged[0].threadId, 't-a');
+
+  // Changed fields or inserts do not mutate existing.
+  const updated = manager.mergeChatList(existing, [
+    { id: 'b', title: 'B renamed', pinned: false },
+    { id: 'c', title: 'C', pinned: false },
+  ]);
+  assert.deepEqual(existing, [a, b]);
+  assert.equal(updated[0], a);
+  assert.notEqual(updated[1], b);
+  assert.deepEqual(updated[1], { id: 'b', title: 'B renamed', pinned: false, threadId: 't-b' });
+  assert.deepEqual(updated.map((c) => c.id), ['a', 'b', 'c']);
+});
+
+test('mergeChatList handles duplicate ids within one batch and matches stateful createChatListMerger', () => {
+  const existing = [
+    { id: 'p1', title: 'P1', pinned: true },
+    { id: 'a', title: 'A', pinned: false, threadId: 't-a' },
+    { id: 'b', title: 'B', pinned: false },
+  ];
+  const batch = [
+    { id: 'a', title: 'A v1', pinned: false },
+    { id: 'n1', title: 'N1 v1', pinned: false },
+    { id: 'a', title: 'A v2', pinned: false },
+    { id: 'n1', title: 'N1 v2', pinned: false },
+    { id: 'n2', title: 'N2', pinned: false },
+  ];
+
+  const merged = manager.mergeChatList(existing, batch);
+  assert.deepEqual(merged.map((c) => [c.id, c.title, c.threadId ?? null]), [
+    ['p1', 'P1', null],
+    ['a', 'A v2', 't-a'],
+    ['n1', 'N1 v2', null],
+    ['n2', 'N2', null],
+    ['b', 'B', null],
+  ]);
+
+  // Stateful merger across downward and upward windows matches repeated mergeChatList.
+  const windows = [
+    [{ id: 'p1', title: 'P1', pinned: true }, { id: 'a', title: 'A', pinned: false }, { id: 'b', title: 'B', pinned: false }],
+    [{ id: 'b', title: 'B', pinned: false }, { id: 'c', title: 'C', pinned: false }, { id: 'd', title: 'D', pinned: false }],
+    [{ id: 'p0', title: 'P0', pinned: true }, { id: 'p1', title: 'P1', pinned: true }],
+    [{ id: 'a', title: 'A', pinned: false }, { id: 'mid', title: 'Mid', pinned: false }, { id: 'b', title: 'B', pinned: false }],
+  ];
+
+  let sequential = [];
+  const merger = manager.createChatListMerger();
+  for (const win of windows) {
+    sequential = manager.mergeChatList(sequential, win);
+    merger.merge(win);
+  }
+  assert.deepEqual(merger.items, sequential);
+});
 test('withoutChatId removes matching chats and preserves order', () => {
   const chats = [{ id: 'a', title: 'A' }, { id: 'b', title: 'B' }, { id: 'c', title: 'C' }];
   assert.deepEqual(manager.withoutChatId(chats, 'b'), [{ id: 'a', title: 'A' }, { id: 'c', title: 'C' }]);
@@ -1060,6 +1130,71 @@ test('mergeChatList never places a new unpinned chat inside the pinned block', (
   assert.deepEqual(pinned.map((chat) => chat.id), ['p1', 'p3', 'p2', 'a']);
 });
 
+test('mergeChatList tracks mid-list inserts and pinned toggles across firstUnpinned boundaries', () => {
+  // Unpinning an item before firstUnpinned moves firstUnpinned earlier.
+  const unpinCase = manager.mergeChatList(
+    [
+      { id: 'p1', title: 'P1', pinned: true },
+      { id: 'p2', title: 'P2', pinned: true },
+      { id: 'u1', title: 'U1', pinned: false },
+    ],
+    [
+      { id: 'p1', title: 'P1', pinned: false },
+      { id: 'new-unpinned', title: 'New', pinned: false },
+    ],
+  );
+  assert.deepEqual(unpinCase.map((c) => c.id), ['p1', 'new-unpinned', 'p2', 'u1']);
+
+  // Pinning the current firstUnpinned advances firstUnpinned past subsequent pinned items.
+  const pinCase = manager.mergeChatList(
+    [
+      { id: 'p1', title: 'P1', pinned: true },
+      { id: 'u1', title: 'U1', pinned: false },
+      { id: 'p2', title: 'P2', pinned: true },
+      { id: 'u2', title: 'U2', pinned: false },
+    ],
+    [
+      { id: 'u1', title: 'U1', pinned: true },
+      { id: 'new-unpinned', title: 'New', pinned: false },
+    ],
+  );
+  assert.deepEqual(pinCase.map((c) => c.id), ['p1', 'u1', 'p2', 'new-unpinned', 'u2']);
+
+  // Pinning the only unpinned item moves firstUnpinned to the end of the list.
+  const allPinnedCase = manager.mergeChatList(
+    [
+      { id: 'p1', title: 'P1', pinned: true },
+      { id: 'u1', title: 'U1', pinned: false },
+    ],
+    [
+      { id: 'u1', title: 'U1', pinned: true },
+      { id: 'tail', title: 'Tail', pinned: false },
+    ],
+  );
+  assert.deepEqual(allPinnedCase.map((c) => c.id), ['p1', 'u1', 'tail']);
+
+  // Mid-list pinned insertion shifts trailing indices so subsequent lookups hit the right entries.
+  const midInsert = manager.mergeChatList(
+    [
+      { id: 'p1', title: 'P1', pinned: true },
+      { id: 'u1', title: 'U1', pinned: false },
+      { id: 'u2', title: 'U2', pinned: false },
+    ],
+    [
+      { id: 'p0', title: 'P0', pinned: true },
+      { id: 'u2', title: 'U2 updated', pinned: false },
+      { id: 'u3', title: 'U3', pinned: false },
+    ],
+  );
+  assert.deepEqual(midInsert.map((c) => [c.id, c.title]), [
+    ['p0', 'P0'],
+    ['p1', 'P1'],
+    ['u1', 'U1'],
+    ['u2', 'U2 updated'],
+    ['u3', 'U3'],
+  ]);
+});
+
 test('chatRangeIds returns the inclusive range in list order, whichever way it was clicked', () => {
   const chats = ['a', 'b', 'c', 'd', 'e'].map((id) => ({ id }));
   assert.deepEqual(manager.chatRangeIds(chats, 'b', 'd'), ['b', 'c', 'd']);
@@ -1277,8 +1412,31 @@ test('formatProgressBanner reports scan counts, per-page copy progress, batch pr
   const batch = manager.formatProgressBanner({ batchProgress: 'Prefixing 1/4' });
   assert.equal(batch.visible, true);
   assert.equal(batch.text, 'Prefixing 1/4…');
-  assert.equal(batch.cancelable, false);
+  assert.equal(batch.cancelable, true);
+  assert.equal(batch.cancelDisabled, false);
   assert.equal(batch.percent, 25);
+
+  const batchCancelingEn = manager.formatProgressBanner({
+    batchProgress: 'Prefixing 1/4',
+    batchCanceling: true,
+    locale: 'en',
+  });
+  assert.equal(batchCancelingEn.visible, true);
+  assert.equal(batchCancelingEn.text, 'Stopping after current chat (Prefixing 1/4)…');
+  assert.equal(batchCancelingEn.cancelable, true);
+  assert.equal(batchCancelingEn.cancelDisabled, true);
+  assert.equal(batchCancelingEn.percent, 25);
+
+  const batchCancelingPt = manager.formatProgressBanner({
+    batchProgress: 'Prefixando 2/4',
+    batchCanceling: true,
+    locale: 'pt-BR',
+  });
+  assert.equal(batchCancelingPt.visible, true);
+  assert.equal(batchCancelingPt.text, 'Parando após a conversa atual (Prefixando 2/4)…');
+  assert.equal(batchCancelingPt.cancelable, true);
+  assert.equal(batchCancelingPt.cancelDisabled, true);
+  assert.equal(batchCancelingPt.percent, 50);
 
   const singleRow = manager.formatProgressBanner({
     activeRowAction: { chatId: 'text:Lacan', label: 'Renaming "Lacan"…', rowLabel: 'Working…' },
@@ -1386,10 +1544,21 @@ test('runWithSidebarHomeLock allows only one active scrollSidebarToTop call and 
   assert.equal(state.sidebarHomePending, false);
 });
 
-test('filterChipDefinitions uses explicit Plain and Unread labels and separates Unread from OR type chips', () => {
-  const chips = manager.filterChipDefinitions(['✅', '⭐']);
+test('filterChipDefinitions uses localized Plain/Unread labels and separates Unread from OR type chips', () => {
+  const ptChips = manager.filterChipDefinitions(['✅', '⭐']);
   assert.deepEqual(
-    chips.map(({ key, label, group }) => ({ key, label, group })),
+    ptChips.map(({ key, label, group }) => ({ key, label, group })),
+    [
+      { key: 'onlyUnprefixed', label: 'Sem prefixo', group: 'type' },
+      { key: 'numbered', label: '[nº]', group: 'type' },
+      { key: 'prefix-0', label: '✅', group: 'type' },
+      { key: 'prefix-1', label: '⭐', group: 'type' },
+      { key: 'unread', label: 'Não lidas', group: 'unread' },
+    ],
+  );
+  const enChips = manager.filterChipDefinitions(['✅', '⭐'], 'en');
+  assert.deepEqual(
+    enChips.map(({ key, label, group }) => ({ key, label, group })),
     [
       { key: 'onlyUnprefixed', label: 'Plain', group: 'type' },
       { key: 'numbered', label: '[nº]', group: 'type' },
@@ -1398,23 +1567,28 @@ test('filterChipDefinitions uses explicit Plain and Unread labels and separates 
       { key: 'unread', label: 'Unread', group: 'unread' },
     ],
   );
-  for (const chip of chips) {
+  for (const chip of [...ptChips, ...enChips]) {
     assert.notEqual(chip.label, '\u00a0');
     assert.notEqual(chip.label, '●');
     assert.ok(chip.label.trim().length > 0);
   }
 });
 
-test('drawerOptionLabels renders neutral emoji-aware copy for default and custom prefixes', () => {
-  assert.deepEqual(manager.drawerOptionLabels(['✔', '🟡']), [
+test('drawerOptionLabels renders localized emoji-aware copy for default and custom prefixes', () => {
+  assert.deepEqual(manager.drawerOptionLabels(['✔', '🟡'], 'en'), [
     ['prioritizeAgents', 'Prioritize 🟡 chats'],
     ['prioritizeIds', 'Prioritize [id] chats'],
     ['hideCompleted', 'Hide ✔ chats'],
   ]);
-  assert.deepEqual(manager.drawerOptionLabels(['🏁', '🔥']), [
+  assert.deepEqual(manager.drawerOptionLabels(['🏁', '🔥'], 'en'), [
     ['prioritizeAgents', 'Prioritize 🔥 chats'],
     ['prioritizeIds', 'Prioritize [id] chats'],
     ['hideCompleted', 'Hide 🏁 chats'],
+  ]);
+  assert.deepEqual(manager.drawerOptionLabels(['✔', '🟡'], 'pt-BR'), [
+    ['prioritizeAgents', 'Priorizar conversas 🟡'],
+    ['prioritizeIds', 'Priorizar conversas [id]'],
+    ['hideCompleted', 'Ocultar conversas ✔'],
   ]);
 });
 
@@ -2492,9 +2666,11 @@ test('sidebar markup uses semantic heading, list, visible Plain filter, and acce
   assert.match(source, /panel\.setAttribute\('aria-labelledby',\s*'zapia-manager-panel-title'\)/);
   assert.match(source, /const title = document\.createElement\('h2'\);[\s\S]*title\.id = 'zapia-manager-panel-title';/);
   assert.doesNotMatch(source, /(?:text|icon)?[Bb]utton\(\s*'\\u00a0'/);
-  assert.match(source, /key:\s*'onlyUnprefixed',\s*label:\s*'Plain',\s*hint:\s*'Show only chats without a prefix while keeping pinned chats'/);
+  assert.match(source, /key:\s*'onlyUnprefixed',\s*label:\s*t\('panel\.filterUnprefixedLabel',\s*\{\},\s*locale\),\s*hint:\s*t\('panel\.filterUnprefixed',\s*\{\},\s*locale\)/);
   assert.equal(manager.MESSAGES.en['panel.filterUnprefixedLabel'], 'Plain');
   assert.equal(manager.MESSAGES['pt-BR']['panel.filterUnprefixedLabel'], 'Sem prefixo');
+  assert.equal(manager.MESSAGES.en['panel.filterUnreadLabel'], 'Unread');
+  assert.equal(manager.MESSAGES['pt-BR']['panel.filterUnreadLabel'], 'Não lidas');
   assert.match(source, /const list = document\.createElement\('ul'\);[\s\S]*list\.setAttribute\('role', 'list'\);/);
   assert.match(source, /const empty = document\.createElement\('li'\);/);
   assert.match(source, /const option = document\.createElement\('li'\);/);
@@ -2560,8 +2736,9 @@ test('applyUserContentLang sets host lang or explicit empty lang attribute on us
   assert.equal(manager.applyUserContentLang(null, { documentElement: { lang: 'pt-BR' } }), null);
 });
 
-test('createManagedSurface sets control dataset, lang="en", and optional pointer protection', () => {
-  const makeFakeDoc = () => ({
+test('createManagedSurface sets control/surface dataset, activeLocale lang, and optional pointer protection', () => {
+  const makeFakeDoc = (hostLang = 'pt-BR') => ({
+    documentElement: { lang: hostLang },
     createElement(tagName) {
       const attrs = new Map();
       const listeners = [];
@@ -2584,25 +2761,28 @@ test('createManagedSurface sets control dataset, lang="en", and optional pointer
     },
   });
 
-  const doc = makeFakeDoc();
+  const ptDoc = makeFakeDoc('pt-BR');
   const notice = manager.createManagedSurface('output', {
     className: 'zapia-manager-toast zapia-manager-toast-info',
-    doc,
+    doc: ptDoc,
   });
   assert.equal(notice.tagName, 'OUTPUT');
   assert.equal(notice.className, 'zapia-manager-toast zapia-manager-toast-info');
   assert.equal(notice.dataset.zapiaManagerControl, 'true');
-  assert.equal(notice.getAttribute('lang'), 'en');
+  assert.equal(notice.dataset.zapiaManagerSurface, 'true');
+  assert.equal(notice.getAttribute('lang'), 'pt-BR');
   assert.equal(notice.listeners.length, 0);
 
+  const enDoc = makeFakeDoc('en');
   const panel = manager.createManagedSurface('section', {
     className: 'zapia-manager-sidebar',
     protect: true,
-    doc,
+    doc: enDoc,
   });
   assert.equal(panel.tagName, 'SECTION');
   assert.equal(panel.className, 'zapia-manager-sidebar');
   assert.equal(panel.dataset.zapiaManagerControl, 'true');
+  assert.equal(panel.dataset.zapiaManagerSurface, 'true');
   assert.equal(panel.getAttribute('lang'), 'en');
   assert.deepEqual(
     panel.listeners.map((entry) => entry.type),
@@ -2702,12 +2882,12 @@ test('textButton exposes visible text as accessible name and never sets aria-lab
   assert.deepEqual(errors, ['boom']);
 
   const copyTitle = textButton(
-    'Copy title',
-    'Copy chat title: Exemplo',
+    'Copiar título',
+    'Copiar título da conversa: Exemplo',
     () => {},
-    { className: 'zapia-manager-chat-info-copy-button', lang: 'en' },
+    { className: 'zapia-manager-chat-info-copy-button', lang: 'pt-BR' },
   );
-  assert.equal(copyTitle.getAttribute('lang'), 'en');
+  assert.equal(copyTitle.getAttribute('lang'), 'pt-BR');
   assert.equal(copyTitle.dataset.zapiaManagerControl, 'true');
 });
 
@@ -3512,22 +3692,26 @@ test('notification center mounts persistent empty polite and assertive live regi
   const { politeRegion, assertiveRegion, toastContainer, toastStack } = center.getRegions();
   assert.equal(politeRegion.getAttribute('role'), 'status');
   assert.equal(politeRegion.getAttribute('aria-live'), 'polite');
-  assert.equal(politeRegion.getAttribute('lang'), 'en');
+  assert.equal(politeRegion.getAttribute('lang'), 'pt-BR');
   assert.equal(politeRegion.dataset.zapiaManagerControl, 'true');
+  assert.equal(politeRegion.dataset.zapiaManagerSurface, 'true');
   assert.equal(politeRegion.textContent, '');
 
   assert.equal(assertiveRegion.getAttribute('role'), 'alert');
   assert.equal(assertiveRegion.getAttribute('aria-live'), 'assertive');
-  assert.equal(assertiveRegion.getAttribute('lang'), 'en');
+  assert.equal(assertiveRegion.getAttribute('lang'), 'pt-BR');
   assert.equal(assertiveRegion.dataset.zapiaManagerControl, 'true');
+  assert.equal(assertiveRegion.dataset.zapiaManagerSurface, 'true');
   assert.equal(assertiveRegion.textContent, '');
 
   assert.equal(toastStack.getAttribute('role'), 'region');
-  assert.equal(toastStack.getAttribute('aria-label'), 'Notifications');
-  assert.equal(toastStack.getAttribute('lang'), 'en');
+  assert.equal(toastStack.getAttribute('aria-label'), 'Notificações');
+  assert.equal(toastStack.getAttribute('lang'), 'pt-BR');
   assert.equal(toastStack.dataset.zapiaManagerControl, 'true');
-  assert.equal(toastContainer.getAttribute('lang'), 'en');
+  assert.equal(toastStack.dataset.zapiaManagerSurface, 'true');
+  assert.equal(toastContainer.getAttribute('lang'), 'pt-BR');
   assert.equal(toastContainer.dataset.zapiaManagerControl, 'true');
+  assert.equal(toastContainer.dataset.zapiaManagerSurface, 'true');
   assert.deepEqual(protectedSurfaces, [toastContainer]);
 
   // When auto-hide is disabled, errors and warnings stay open for manual dismissal via button or Escape.
@@ -3542,7 +3726,7 @@ test('notification center mounts persistent empty polite and assertive live regi
 
   // Dismiss first card via Dismiss button
   const dismissButton = toastStack.children[0].findAll((el) => el.classList.contains('zapia-manager-toast-dismiss'))[0];
-  assert.equal(dismissButton.textContent, 'Dismiss');
+  assert.equal(dismissButton.textContent, 'Dispensar');
   dismissButton.click();
   assert.equal(toastStack.children.length, 1);
 
@@ -3642,7 +3826,8 @@ test('info and copy notices default to auto-hide, respond immediately to Auto-hi
   assert.ok(copyFeedback);
   assert.equal(copyFeedback.tagName, 'DIV');
   assert.equal(copyFeedback.dataset.zapiaManagerControl, 'true');
-  assert.equal(copyFeedback.getAttribute('lang'), 'en');
+  assert.equal(copyFeedback.dataset.zapiaManagerSurface, 'true');
+  assert.equal(copyFeedback.getAttribute('lang'), 'pt-BR');
 
   // Hover pauses info toast while copy feedback auto-dismisses at 1800ms.
   const infoCard = toastStack.children[0];
@@ -3693,7 +3878,8 @@ test('notification history drawer caps at 50 entries, displays severity labels, 
   assert.ok(drawerElement);
   assert.equal(drawerElement.isConnected, true);
   assert.equal(drawerElement.dataset.zapiaManagerControl, 'true');
-  assert.equal(drawerElement.getAttribute('lang'), 'en');
+  assert.equal(drawerElement.dataset.zapiaManagerSurface, 'true');
+  assert.equal(drawerElement.getAttribute('lang'), 'pt-BR');
   const severities = drawerElement.findAll((el) => el.classList.contains('zapia-manager-drawer-severity')).map((el) => el.textContent);
   assert.equal(severities.length, 50);
   assert.ok(severities.includes('Error'));
@@ -3776,8 +3962,8 @@ test('notification center persists autoHideInfo preference via callback, labels 
   const switchEl = center1.getRegions().drawerElement.findAll(
     (el) => el.classList.contains('zapia-manager-auto-hide-switch'),
   )[0];
-  assert.equal(toggleLabelEl.textContent, 'Auto-hide info notices');
-  assert.equal(switchEl.getAttribute('aria-label'), 'Auto-hide info notices');
+  assert.equal(toggleLabelEl.textContent, 'Ocultar avisos informativos automaticamente');
+  assert.equal(switchEl.getAttribute('aria-label'), 'Ocultar avisos informativos automaticamente');
   assert.equal(switchEl.getAttribute('aria-checked'), 'true');
   switchEl.click();
   assert.equal(center1.getState().autoHideInfo, false);
@@ -3879,8 +4065,8 @@ test('toast stack caps at 3 cards prioritizing error/warning over info, renders 
 
   const overflowBtn = toastControls.findAll((el) => el.classList.contains('zapia-manager-toast-overflow'))[0];
   const dismissAllBtn = toastControls.findAll((el) => el.classList.contains('zapia-manager-toast-dismiss-all'))[0];
-  assert.ok(overflowBtn.textContent.includes('+2 more'));
-  assert.equal(dismissAllBtn.textContent, 'Dismiss all');
+  assert.ok(overflowBtn.textContent.includes('+2 mais'));
+  assert.equal(dismissAllBtn.textContent, 'Dispensar todas');
 
   // Clicking overflow button opens the notification drawer
   overflowBtn.click();
@@ -3898,7 +4084,7 @@ test('toast stack caps at 3 cards prioritizing error/warning over info, renders 
   const updatedOverflowBtn = center.getRegions().toastControls.findAll(
     (el) => el.classList.contains('zapia-manager-toast-overflow'),
   )[0];
-  assert.ok(updatedOverflowBtn.textContent.includes('+1 more'));
+  assert.ok(updatedOverflowBtn.textContent.includes('+1 mais'));
 
   // Add a copy-feedback pill, then click Dismiss all
   center.notify('Copied chat title.', 'info', {
@@ -3969,7 +4155,7 @@ test('notification drawer supports Close button, outside-click and Escape dismis
   // Clicking header Close button closes drawer, restores focus to overflow trigger, and cleans up listeners
   const closeBtn = drawerElement.findAll((el) => el.classList.contains('zapia-manager-drawer-close'))[0];
   assert.ok(closeBtn);
-  assert.equal(closeBtn.textContent, 'Close');
+  assert.equal(closeBtn.textContent, 'Fechar');
   closeBtn.click();
   assert.equal(center.getState().drawerOpen, false);
   assert.equal(doc.activeElement, overflowBtn);
@@ -5758,7 +5944,8 @@ test('pruneHiddenSelection shows warning toast with working Undo across filter, 
     assert.equal(panel.querySelector('.zapia-manager-selection-count').textContent, '1 selected');
     let toast = env.doc.querySelector('.zapia-manager-toast-warning');
     assert.ok(toast);
-    assert.match(toast.querySelector('.zapia-manager-toast-message').textContent, /2 hidden chats unselected after filter change\./);
+    assert.match(toast.querySelector('.zapia-manager-toast-message').textContent, /2 conversas ocultadas foram desmarcadas após alteração de filtro\./);
+    assert.equal(toast.querySelector('.zapia-manager-toast-action').textContent, 'Desfazer');
     toast.querySelector('.zapia-manager-toast-action').dispatchEvent({ type: 'click', bubbles: true });
     assert.equal(panel.querySelectorAll('.zapia-manager-chat-option').length, 3);
     assert.equal(panel.querySelector('.zapia-manager-selection-count').textContent, '3 selected');
@@ -5771,7 +5958,7 @@ test('pruneHiddenSelection shows warning toast with working Undo across filter, 
     assert.equal(panel.querySelector('.zapia-manager-selection-count').textContent, '2 selected');
     toast = env.doc.querySelector('.zapia-manager-toast-warning');
     assert.ok(toast);
-    assert.match(toast.querySelector('.zapia-manager-toast-message').textContent, /1 hidden chat unselected after view option change\./);
+    assert.match(toast.querySelector('.zapia-manager-toast-message').textContent, /1 conversa ocultada foi desmarcada após alteração nas opções de visualização\./);
     toast.querySelector('.zapia-manager-toast-action').dispatchEvent({ type: 'click', bubbles: true });
     assert.equal(panel.querySelectorAll('.zapia-manager-chat-option').length, 3);
     assert.equal(panel.querySelector('.zapia-manager-selection-count').textContent, '3 selected');
@@ -5785,7 +5972,7 @@ test('pruneHiddenSelection shows warning toast with working Undo across filter, 
     assert.equal(panel.querySelector('.zapia-manager-selection-count').textContent, '1 selected');
     toast = env.doc.querySelector('.zapia-manager-toast-warning');
     assert.ok(toast);
-    assert.match(toast.querySelector('.zapia-manager-toast-message').textContent, /2 hidden chats unselected after search change\./);
+    assert.match(toast.querySelector('.zapia-manager-toast-message').textContent, /2 conversas ocultadas foram desmarcadas após alteração na busca\./);
     toast.querySelector('.zapia-manager-toast-action').dispatchEvent({ type: 'click', bubbles: true });
     assert.equal(panel.querySelectorAll('.zapia-manager-chat-option').length, 3);
     assert.equal(panel.querySelector('.zapia-manager-selection-count').textContent, '3 selected');
@@ -6314,7 +6501,7 @@ test('disposeRuntime aborts in-flight thread sync and cancels queued trailing an
   }
 });
 
-test('syncChatInfoTitleCopyButton sets lang="en" on the floating Copy title button', () => {
+test('syncChatInfoTitleCopyButton sets activeLocale lang and surface marker on the floating Copy title button', () => {
   const env = bootUserscriptHarness([], {
     pathname: '/chat-info',
     setupDom(doc) {
@@ -6331,7 +6518,8 @@ test('syncChatInfoTitleCopyButton sets lang="en" on the floating Copy title butt
     assert.equal(copyButton.tagName, 'BUTTON');
     assert.equal(copyButton.textContent, 'Copiar título');
     assert.equal(copyButton.dataset.zapiaManagerControl, 'true');
-    assert.equal(copyButton.getAttribute('lang'), 'en');
+    assert.equal(copyButton.dataset.zapiaManagerSurface, 'true');
+    assert.equal(copyButton.getAttribute('lang'), 'pt-BR');
   } finally {
     env.sandbox.__zapiaManager.dispose();
   }
@@ -8697,15 +8885,15 @@ test('Settings dialog renders Stale cache backup section conditionally, clears b
     assert.ok(backupSection, 'backup section must render for corrupted backup');
     assert.ok(backupSection.querySelector('.zapia-manager-settings-backup-warning'));
     let backupButtons = backupSection.querySelectorAll('button');
-    const corruptedRestoreBtn = backupButtons.find((btn) => btn.textContent === 'Restore backup');
-    const corruptedClearBtn = backupButtons.find((btn) => btn.textContent === 'Clear backup');
+    const corruptedRestoreBtn = backupButtons.find((btn) => btn.textContent === 'Restaurar cópia');
+    const corruptedClearBtn = backupButtons.find((btn) => btn.textContent === 'Limpar cópia');
     assert.equal(corruptedRestoreBtn.disabled, true);
     assert.equal(corruptedClearBtn.disabled, false);
 
     clickEl(corruptedClearBtn);
     assert.equal(env.sandbox.localStorage.getItem(manager.STALE_BACKUP_KEY), null);
     assert.equal(dialog.querySelector('.zapia-manager-settings-backup-section'), null);
-    assert.match(dialog.querySelector('.zapia-manager-dialog-status').textContent, /Cleared stale-cache backup/i);
+    assert.match(dialog.querySelector('.zapia-manager-dialog-status').textContent, /Cópia de segurança do cache obsoleto removida/i);
     dialog.close();
 
     // 3. Valid backup -> shows timestamp, chat count, size (no raw base64 or internal storage key), and QuotaExceededError keeps Settings open
@@ -8720,7 +8908,7 @@ test('Settings dialog renders Stale cache backup section conditionally, clears b
     backupSection = dialog.querySelector('.zapia-manager-settings-backup-section');
     assert.ok(backupSection);
     const summaryText = backupSection.querySelector('.zapia-manager-settings-backup-summary').textContent;
-    assert.match(summaryText, /1 chat/);
+    assert.match(summaryText, /1 conversa/);
     assert.match(summaryText, /\d+ B|KB|MB/);
     assert.equal(summaryText.includes(sampleBase64), false, 'must not expose raw base64');
     assert.equal(summaryText.includes(manager.STALE_BACKUP_KEY), false, 'must not expose internal storage key');
@@ -8740,7 +8928,7 @@ test('Settings dialog renders Stale cache backup section conditionally, clears b
 
     // 4. Restore backup -> confirms with showConfirmDialog, restores into IDB, clears key, reloads page
     backupButtons = backupSection.querySelectorAll('button');
-    const restoreBtn = backupButtons.find((btn) => btn.textContent === 'Restore backup');
+    const restoreBtn = backupButtons.find((btn) => btn.textContent === 'Restaurar cópia');
     assert.equal(restoreBtn.disabled, false);
 
     clickEl(restoreBtn);
@@ -8748,7 +8936,7 @@ test('Settings dialog renders Stale cache backup section conditionally, clears b
     const confirmDialog = env.doc.querySelector('dialog[open].zapia-manager-confirm-dialog');
     assert.ok(confirmDialog, 'Restore backup must open showConfirmDialog');
     const confirmRestoreBtn = confirmDialog.querySelectorAll('button')
-      .find((btn) => btn.textContent === 'Restore backup');
+      .find((btn) => btn.textContent === 'Restaurar cópia');
     assert.ok(confirmRestoreBtn);
     clickEl(confirmRestoreBtn);
 
@@ -8848,6 +9036,7 @@ test('describeEmptyChatListState classifies loading, zero chats, all-hidden, and
     knownCount: 5,
     searchQuery: 'invoice',
     activeFilters: new Set(['unread']),
+    locale: 'en',
   });
   assert.equal(loading.kind, 'loading');
   assert.equal(loading.title, 'Loading chats…');
@@ -8858,6 +9047,7 @@ test('describeEmptyChatListState classifies loading, zero chats, all-hidden, and
   const noChats = manager.describeEmptyChatListState({
     scanning: false,
     knownCount: 0,
+    locale: 'en',
   });
   assert.equal(noChats.kind, 'no-chats');
   assert.equal(noChats.title, 'No chats found yet.');
@@ -8869,6 +9059,7 @@ test('describeEmptyChatListState classifies loading, zero chats, all-hidden, and
     scanning: false,
     knownCount: 3,
     hiddenCount: 3,
+    locale: 'en',
   });
   assert.equal(allHidden.kind, 'all-hidden');
   assert.equal(allHidden.title, 'All 3 known chats are hidden.');
@@ -8880,6 +9071,7 @@ test('describeEmptyChatListState classifies loading, zero chats, all-hidden, and
     scanning: false,
     knownCount: 1,
     hiddenCount: 1,
+    locale: 'en',
   });
   assert.equal(singleHidden.kind, 'all-hidden');
   assert.equal(singleHidden.title, 'Your known chat is hidden.');
@@ -8894,6 +9086,7 @@ test('describeEmptyChatListState classifies loading, zero chats, all-hidden, and
     activeFilters: new Set(['numbered', 'prefix-1', 'unread']),
     view: { ...defaultView, onlyUnprefixed: true, hideCompleted: true },
     prefixes: ['✅', '⚡'],
+    locale: 'en',
   });
   assert.equal(combined.kind, 'filtered');
   assert.equal(combined.title, 'No matching chats.');
@@ -8903,11 +9096,30 @@ test('describeEmptyChatListState classifies loading, zero chats, all-hidden, and
   );
   assert.deepEqual(combined.actions.map((a) => a.key), ['clear-search', 'reset-filters']);
 
+  // 4b. pt-BR localization of combined empty state
+  const combinedPt = manager.describeEmptyChatListState({
+    scanning: false,
+    knownCount: 6,
+    hiddenCount: 2,
+    searchQuery: '  relatório  ',
+    activeFilters: new Set(['numbered', 'prefix-1', 'unread']),
+    view: { ...defaultView, onlyUnprefixed: true, hideCompleted: true },
+    prefixes: ['✅', '⚡'],
+    locale: 'pt-BR',
+  });
+  assert.equal(combinedPt.title, 'Nenhuma conversa correspondente.');
+  assert.equal(
+    combinedPt.detail,
+    '0 de 6 conversas conhecidas correspondem a busca "relatório", Sem prefixo, [nº], ⚡, Não lidas, Ocultar conversas ✅ e 2 conversas ocultas.',
+  );
+  assert.deepEqual(combinedPt.actions.map((a) => a.label), ['Limpar busca', 'Redefinir filtros']);
+
   // 5. Search only -> only Clear search
   const searchOnly = manager.describeEmptyChatListState({
     scanning: false,
     knownCount: 4,
     searchQuery: 'budget',
+    locale: 'en',
   });
   assert.equal(searchOnly.kind, 'filtered');
   assert.equal(searchOnly.detail, '0 of 4 known chats match search "budget".');
@@ -8919,6 +9131,7 @@ test('describeEmptyChatListState classifies loading, zero chats, all-hidden, and
     knownCount: 2,
     hiddenCount: 2,
     searchQuery: 'missing',
+    locale: 'en',
   });
   assert.equal(hiddenAndSearch.kind, 'filtered');
   assert.deepEqual(hiddenAndSearch.actions.map((a) => a.key), ['clear-search', 'open-settings']);
@@ -9203,7 +9416,7 @@ test('loading empty state renders Loading chats… with no buttons and transitio
     await new Promise((r) => setTimeout(r, 0));
 
     assert.equal(empty.dataset.emptyKind, 'loading');
-    assert.equal(empty.querySelector('.zapia-manager-empty-title').textContent, 'Loading chats…');
+    assert.equal(empty.querySelector('.zapia-manager-empty-title').textContent, 'Carregando conversas…');
     assert.equal(empty.querySelectorAll('button').length, 0);
 
     // Complete scan -> returns to filtered empty state with Clear search enabled again.
@@ -9267,13 +9480,299 @@ test('zero known chats after scan renders No chats found yet with working Refres
         knownCount: 0,
       });
       assert.equal(zeroState.kind, 'no-chats');
-      assert.equal(zeroState.title, 'No chats found yet.');
+      assert.equal(zeroState.title, 'Nenhuma conversa encontrada ainda.');
       assert.deepEqual(zeroState.actions.map((a) => a.key), ['refresh']);
+      assert.equal(zeroState.actions[0].label, 'Atualizar conversas');
     } finally {
       env.sandbox.__zapiaManager.dispose();
     }
   } finally {
     sim.dispose();
+  }
+});
+
+test('applyMountControlsPlan skips mergeChatList on unchanged sync ticks and updates when rows or pinned flags change', () => {
+  let mergeCallCount = 0;
+  const harness = createUserscriptVmHarness({
+    vmMode: 'createContext',
+    disableQueries: true,
+    transformSource: (source) => source
+      .replace(
+        'function mergeChatList(existing, found) {',
+        'function mergeChatList(existing, found) { if (window.__onMergeChatList) window.__onMergeChatList();',
+      )
+      .replace(
+        'installThreadListObserver();',
+        `window.__testMountSync = {
+          applyMountControlsPlan,
+          setKnownChats,
+          getKnownChats: () => knownChats,
+          getChatListVersion: () => chatListVersion,
+        };
+        installThreadListObserver();`,
+      ),
+  });
+
+  try {
+    harness.window.__onMergeChatList = () => {
+      mergeCallCount += 1;
+    };
+
+    const api = harness.window.__testMountSync;
+    assert.ok(api);
+
+    const initial = [
+      { id: 'p1', title: 'Pinned 1', pinned: true },
+      { id: 'c1', title: 'Chat 1', pinned: false },
+      { id: 'c2', title: 'Chat 2', pinned: false },
+    ];
+    api.setKnownChats(initial);
+    const versionAfterSet = api.getChatListVersion();
+    const chatsRef = api.getKnownChats();
+
+    const makePlan = (rowRecords) => ({
+      blocked: false,
+      viewport: null,
+      layoutPlan: null,
+      previousScroll: null,
+      hasAccessibilityPlaceholder: false,
+      rows: [],
+      hoverActionOpen: false,
+      rowRecords,
+    });
+
+    // Unchanged visible rows must skip mergeChatList completely.
+    mergeCallCount = 0;
+    api.applyMountControlsPlan(makePlan([
+      { id: 'p1', title: 'Pinned 1', pinned: true },
+      { id: 'c2', title: 'Chat 2', pinned: false },
+    ]));
+    assert.equal(mergeCallCount, 0);
+    assert.equal(api.getKnownChats(), chatsRef);
+    assert.equal(api.getChatListVersion(), versionAfterSet);
+
+    // Changing a pinned flag triggers mergeChatList and updates knownChats + knownChatIndexById.
+    api.applyMountControlsPlan(makePlan([
+      { id: 'c2', title: 'Chat 2', pinned: true },
+    ]));
+    assert.equal(mergeCallCount, 1);
+    assert.equal(api.getKnownChats().find((c) => c.id === 'c2')?.pinned, true);
+    assert.equal(api.getChatListVersion(), versionAfterSet + 1);
+
+    // Subsequent unchanged tick with the updated pinned flag skips mergeChatList again.
+    mergeCallCount = 0;
+    const chatsAfterPin = api.getKnownChats();
+    api.applyMountControlsPlan(makePlan([
+      { id: 'c2', title: 'Chat 2', pinned: true },
+    ]));
+    assert.equal(mergeCallCount, 0);
+    assert.equal(api.getKnownChats(), chatsAfterPin);
+
+    // A brand-new visible row triggers mergeChatList and rebuilds knownChatIndexById.
+    api.applyMountControlsPlan(makePlan([
+      { id: 'c2', title: 'Chat 2', pinned: true },
+      { id: 'c3', title: 'Chat 3', pinned: false },
+    ]));
+    assert.equal(mergeCallCount, 1);
+    assert.deepEqual(Array.from(api.getKnownChats(), (c) => c.id), ['p1', 'c1', 'c2', 'c3']);
+
+    // Next unchanged tick with the new row skips mergeChatList again.
+    mergeCallCount = 0;
+    api.applyMountControlsPlan(makePlan([
+      { id: 'c3', title: 'Chat 3', pinned: false },
+    ]));
+    assert.equal(mergeCallCount, 0);
+  } finally {
+    harness.dispose();
+  }
+});
+
+test('syncManagedSurfaceLanguages updates managed surface roots and notification chrome without overwriting user-content lang', () => {
+  const doc = createFakeDom();
+  doc.documentElement = { lang: 'pt-BR', getAttribute: (name) => (name === 'lang' ? 'pt-BR' : null) };
+  doc.querySelectorAll = (selector) => {
+    if (selector === '[data-zapia-manager-surface]') {
+      return doc.body.findAll((el) => el.dataset?.zapiaManagerSurface === 'true');
+    }
+    return [];
+  };
+
+  const panel = manager.createManagedSurface('section', { className: 'zapia-manager-sidebar', doc });
+  const childControl = doc.createElement('button');
+  childControl.dataset.zapiaManagerControl = 'true';
+  const userTitle = doc.createElement('span');
+  manager.applyUserContentLang(userTitle, doc);
+  panel.append(childControl, userTitle);
+  doc.body.append(panel);
+
+  const clock = createFakeClock();
+  const center = manager.createNotificationCenter({
+    doc,
+    setTimeoutFn: clock.setTimeout,
+    clearTimeoutFn: clock.clearTimeout,
+    now: clock.now,
+  });
+
+  try {
+    center.mount();
+    center.notify('Aviso persistente', 'warning');
+    center.openDrawer({ focusOnOpen: false });
+
+    const { politeRegion, assertiveRegion, toastContainer, toastStack, drawerElement } = center.getRegions();
+    assert.equal(panel.getAttribute('lang'), 'pt-BR');
+    assert.equal(userTitle.getAttribute('lang'), 'pt-BR');
+    assert.equal(childControl.getAttribute('lang'), null);
+    assert.equal(toastStack.getAttribute('aria-label'), 'Notificações');
+    assert.equal(drawerElement.getAttribute('aria-label'), 'Histórico de notificações');
+    assert.equal(drawerElement.findAll((el) => el.tagName === 'H2')[0].textContent, 'Notificações');
+    assert.equal(toastStack.children[0].findAll((el) => el.classList.contains('zapia-manager-toast-dismiss'))[0].textContent, 'Dispensar');
+
+    // Switch managed UI surfaces to 'en' without touching host document lang or user-authored content
+    manager.syncManagedSurfaceLanguages('en', doc);
+    assert.equal(panel.getAttribute('lang'), 'en');
+    assert.equal(politeRegion.getAttribute('lang'), 'en');
+    assert.equal(assertiveRegion.getAttribute('lang'), 'en');
+    assert.equal(toastContainer.getAttribute('lang'), 'en');
+    assert.equal(toastStack.getAttribute('lang'), 'en');
+    assert.equal(drawerElement.getAttribute('lang'), 'en');
+    assert.equal(userTitle.getAttribute('lang'), 'pt-BR', 'user-content lang must remain isolated');
+    assert.equal(childControl.getAttribute('lang'), null, 'non-surface child control must not receive lang override');
+
+    // Notification chrome refreshes live
+    assert.equal(toastStack.getAttribute('aria-label'), 'Notifications');
+    assert.equal(drawerElement.getAttribute('aria-label'), 'Notification History');
+    assert.equal(drawerElement.findAll((el) => el.tagName === 'H2')[0].textContent, 'Notifications');
+    assert.equal(drawerElement.findAll((el) => el.classList.contains('zapia-manager-drawer-clear'))[0].textContent, 'Clear');
+    assert.equal(drawerElement.findAll((el) => el.classList.contains('zapia-manager-drawer-close'))[0].textContent, 'Close');
+    assert.equal(drawerElement.findAll((el) => el.classList.contains('zapia-manager-drawer-toggle-label'))[0].textContent, 'Auto-hide info notices');
+    assert.equal(toastStack.children[0].findAll((el) => el.classList.contains('zapia-manager-toast-dismiss'))[0].textContent, 'Dismiss');
+
+    // Switch back to 'pt-BR'
+    manager.syncManagedSurfaceLanguages('pt-BR', doc);
+    assert.equal(panel.getAttribute('lang'), 'pt-BR');
+    assert.equal(toastStack.getAttribute('lang'), 'pt-BR');
+    assert.equal(toastStack.getAttribute('aria-label'), 'Notificações');
+    assert.equal(drawerElement.getAttribute('lang'), 'pt-BR');
+    assert.equal(drawerElement.getAttribute('aria-label'), 'Histórico de notificações');
+    assert.equal(toastStack.children[0].findAll((el) => el.classList.contains('zapia-manager-toast-dismiss'))[0].textContent, 'Dispensar');
+  } finally {
+    center.dispose();
+  }
+});
+
+test('runtime locale switches in Settings sync lang and localized labels across all persistent surfaces on a pt-BR host', () => {
+  const chats = [
+    { id: 'c1', threadId: 't1', title: 'Conversa de Planejamento', pinned: false },
+    { id: 'c2', threadId: 't2', title: '✔ Tarefa Concluída', pinned: false },
+  ];
+  const env = bootUserscriptHarness(chats, {
+    setupDom(doc) {
+      doc.documentElement.setAttribute('lang', 'pt-BR');
+    },
+  });
+
+  const clickEl = (el) => el.dispatchEvent({
+    type: 'click',
+    bubbles: true,
+    preventDefault() {},
+    stopPropagation() {},
+  });
+
+  try {
+    const panel = env.doc.querySelector('[data-zapia-manager-panel]');
+    assert.ok(panel);
+    assert.equal(panel.dataset.zapiaManagerSurface, 'true');
+    assert.equal(panel.getAttribute('lang'), 'pt-BR');
+
+    // Verify initial pt-BR copy on panel controls
+    const unreadChip = panel.querySelector('[data-focus-key="filter:unread"]');
+    const plainChip = panel.querySelector('[data-focus-key="filter:unprefixed"]');
+    const searchClearBtn = panel.querySelector('[data-focus-key="filter:search-clear"]');
+    assert.equal(plainChip.textContent, 'Sem prefixo');
+    assert.equal(unreadChip.textContent, 'Não lidas');
+    assert.equal(unreadChip.getAttribute('aria-label'), null);
+    assert.equal(searchClearBtn.getAttribute('aria-label'), 'Limpar busca');
+
+    // Verify user-authored chat title keeps host lang="pt-BR"
+    const firstChatOpenBtn = panel.querySelector('.zapia-manager-chat-title');
+    assert.equal(firstChatOpenBtn.getAttribute('lang'), 'pt-BR');
+
+    // Trigger empty state in pt-BR
+    const searchInput = panel.querySelector('.zapia-manager-search-input');
+    searchInput.value = 'inexistente';
+    searchInput.dispatchEvent({ type: 'input', bubbles: true });
+    env.advanceTimers(150);
+    const emptyEl = panel.querySelector('.zapia-manager-empty');
+    assert.equal(emptyEl.querySelector('.zapia-manager-empty-title').textContent, 'Nenhuma conversa correspondente.');
+    assert.equal(emptyEl.querySelector('[data-empty-action="clear-search"]').textContent, 'Limpar busca');
+
+    // Open notification drawer so persistent notification chrome is mounted and visible
+    const viewNotifBtn = panel.querySelector('.zapia-manager-view-options-notifications');
+    clickEl(viewNotifBtn);
+    const drawer = env.doc.querySelector('.zapia-manager-notification-drawer');
+    const toastStack = env.doc.querySelector('.zapia-manager-toast-stack');
+    const politeRegion = env.doc.querySelector('[data-zapia-manager-live="polite"]');
+    const assertiveRegion = env.doc.querySelector('[data-zapia-manager-live="assertive"]');
+    const toastContainer = env.doc.querySelector('.zapia-manager-toast-container');
+    for (const surface of [panel, drawer, toastStack, toastContainer, politeRegion, assertiveRegion]) {
+      assert.ok(surface, 'persistent surface must be connected');
+      assert.equal(surface.dataset.zapiaManagerSurface, 'true');
+      assert.equal(surface.getAttribute('lang'), 'pt-BR');
+    }
+    assert.equal(toastStack.getAttribute('aria-label'), 'Notificações');
+    assert.equal(drawer.getAttribute('aria-label'), 'Histórico de notificações');
+    assert.equal(drawer.querySelector('.zapia-manager-drawer-empty').textContent, 'Nenhuma notificação ainda.');
+
+    // Switch locale to 'en' via Settings dialog
+    clickEl(panel.querySelector('.zapia-manager-settings-trigger'));
+    let settingsDialog = env.doc.querySelector('dialog[open].zapia-manager-settings');
+    assert.ok(settingsDialog);
+    assert.equal(settingsDialog.dataset.zapiaManagerSurface, 'true');
+    assert.equal(settingsDialog.getAttribute('lang'), 'pt-BR');
+
+    const langSelect = settingsDialog.querySelector('select');
+    langSelect.value = 'en';
+    const saveBtn = settingsDialog.querySelector('.zapia-manager-settings-actions').querySelectorAll('button')
+      .find((btn) => btn.textContent === 'Salvar');
+    clickEl(saveBtn);
+
+    // Every connected persistent surface must now report lang="en"
+    for (const surface of [panel, drawer, toastStack, toastContainer, politeRegion, assertiveRegion]) {
+      assert.equal(surface.getAttribute('lang'), 'en');
+    }
+    assert.equal(plainChip.textContent, 'Plain');
+    assert.equal(unreadChip.textContent, 'Unread');
+    assert.equal(unreadChip.getAttribute('aria-label'), null);
+    assert.equal(searchClearBtn.getAttribute('aria-label'), 'Clear search');
+    assert.equal(emptyEl.querySelector('.zapia-manager-empty-title').textContent, 'No matching chats.');
+    assert.equal(emptyEl.querySelector('[data-empty-action="clear-search"]').textContent, 'Clear search');
+    assert.equal(toastStack.getAttribute('aria-label'), 'Notifications');
+    assert.equal(drawer.getAttribute('aria-label'), 'Notification History');
+    assert.equal(drawer.querySelector('.zapia-manager-drawer-empty').textContent, 'No notifications yet.');
+
+    // Clear search to inspect chat rows: user-authored chat title must STILL keep host lang="pt-BR"
+    clickEl(searchClearBtn);
+    const chatOpenBtnAfterEn = panel.querySelector('.zapia-manager-chat-title');
+    assert.equal(chatOpenBtnAfterEn.getAttribute('lang'), 'pt-BR', 'user-authored chat title must keep host lang="pt-BR" in en UI mode');
+
+    // Switch back to 'pt-BR' via Settings dialog
+    clickEl(panel.querySelector('.zapia-manager-settings-trigger'));
+    settingsDialog = env.doc.querySelector('dialog[open].zapia-manager-settings');
+    assert.equal(settingsDialog.getAttribute('lang'), 'en');
+    settingsDialog.querySelector('select').value = 'pt-BR';
+    const enSaveBtn = settingsDialog.querySelector('.zapia-manager-settings-actions').querySelectorAll('button')
+      .find((btn) => btn.textContent === 'Save');
+    clickEl(enSaveBtn);
+
+    for (const surface of [panel, drawer, toastStack, toastContainer, politeRegion, assertiveRegion]) {
+      assert.equal(surface.getAttribute('lang'), 'pt-BR');
+    }
+    assert.equal(unreadChip.textContent, 'Não lidas');
+    assert.equal(searchClearBtn.getAttribute('aria-label'), 'Limpar busca');
+    assert.equal(toastStack.getAttribute('aria-label'), 'Notificações');
+    assert.equal(drawer.getAttribute('aria-label'), 'Histórico de notificações');
+  } finally {
+    env.sandbox.__zapiaManager.dispose();
   }
 });
 
@@ -10154,4 +10653,212 @@ test('idle syncLoop ticks execute 0 flt-semantics scans, 0 nav button queries, a
   }
 });
 
+test('summarizeBatch formats canceled runs in both en and pt-BR with completed and remaining counts', () => {
+  assert.deepEqual(
+    manager.summarizeBatch('Prefixed', 5, 2, [], 'en', { canceled: true }),
+    { kind: 'info', text: 'Canceled. Prefixed 2 of 5. 3 chats remaining.' },
+  );
+  assert.deepEqual(
+    manager.summarizeBatch('Deleted', 3, 2, [], 'en', { canceled: true }),
+    { kind: 'info', text: 'Canceled. Deleted 2 of 3. 1 chat remaining.' },
+  );
+  assert.deepEqual(
+    manager.summarizeBatch('Prefixadas', 5, 2, [], 'pt-BR', { canceled: true }),
+    { kind: 'info', text: 'Cancelado. Prefixadas 2 de 5. 3 conversas restantes.' },
+  );
+  assert.deepEqual(
+    manager.summarizeBatch('Excluídas', 3, 2, [], 'pt-BR', { canceled: true }),
+    { kind: 'info', text: 'Cancelado. Excluídas 2 de 3. 1 conversa restante.' },
+  );
 
+  const failed = [{ id: 'c2', title: 'Beta', message: 'Zapia took too long to respond.' }];
+  assert.deepEqual(
+    manager.summarizeBatch('Prefixed', 4, 1, failed, 'en', { canceled: true }),
+    {
+      kind: 'warning',
+      text: 'Canceled. Prefixed 1 of 4. 2 chats remaining. Failed: "Beta". Zapia took too long to respond.',
+    },
+  );
+  assert.deepEqual(
+    manager.summarizeBatch('Prefixadas', 3, 1, failed, 'pt-BR', { canceled: true }),
+    {
+      kind: 'warning',
+      text: 'Cancelado. Prefixadas 1 de 3. 1 conversa restante. Falha em: "Beta". Zapia took too long to respond.',
+    },
+  );
+});
+
+test('cooperative batch cancellation aborts between chats, preserves remaining selection, unlocks controls, and supports Resume', async () => {
+  const chats = [
+    { id: 'c1', threadId: 't1', title: 'Alpha', pinned: false },
+    { id: 'c2', threadId: 't2', title: 'Beta', pinned: false },
+    { id: 'c3', threadId: 't3', title: 'Gamma', pinned: false },
+    { id: 'c4', threadId: 't4', title: 'Delta', pinned: false },
+  ];
+  const env = bootUserscriptHarness(chats, {
+    setupDom: (doc) => { doc.documentElement.lang = 'en-US'; },
+    transformSource: (source) => source.replace(
+      'window.__zapiaManager = Object.freeze({',
+      `window.__batchCancelTest = {
+        runBatchAction,
+        cancelActiveOperation,
+        selectedChatIds,
+        getState: () => ({
+          batchProgress,
+          chatActionDepth,
+          batchAborted: Boolean(batchAbortController?.signal.aborted),
+          hasBatchController: Boolean(batchAbortController),
+        }),
+        getNotifications: () => notificationCenter.getHistory(),
+        getActiveToasts: () => [...document.querySelectorAll('.zapia-manager-toast')],
+      };
+      window.__zapiaManager = Object.freeze({`,
+    ),
+  });
+
+  try {
+    const hooks = env.sandbox.__batchCancelTest;
+    const panel = env.doc.querySelector('[data-zapia-manager-panel]');
+    assert.ok(panel);
+
+    for (const chat of chats) hooks.selectedChatIds.add(chat.id);
+
+    const processed = [];
+    let releaseFirstChat = null;
+    const firstChatStarted = new Promise((resolve) => {
+      releaseFirstChat = resolve;
+    });
+    let finishFirstChat = null;
+
+    const batchPromise = hooks.runBatchAction('Prefixing', 'Prefixed', async (id) => {
+      processed.push(id);
+      if (id === 'c1') {
+        releaseFirstChat();
+        await new Promise((resolve) => { finishFirstChat = resolve; });
+      }
+    });
+
+    await firstChatStarted;
+
+    // Banner is visible with Cancel enabled, and sidebar controls are locked while chatActionDepth > 0.
+    const progressBanner = panel.querySelector('.zapia-manager-progress-banner');
+    const progressText = panel.querySelector('.zapia-manager-progress-text');
+    const progressCancel = panel.querySelector('.zapia-manager-progress-cancel');
+    const refreshBtn = panel.querySelector('.zapia-manager-refresh');
+
+    assert.equal(progressBanner.hidden, false);
+    assert.equal(progressText.textContent, 'Prefixing 1/4…');
+    assert.equal(progressCancel.hidden, false);
+    assert.equal(progressCancel.disabled, false);
+    assert.equal(progressCancel.textContent, 'Cancel');
+    assert.equal(refreshBtn.disabled, true);
+    assert.equal(hooks.getState().chatActionDepth, 1);
+    assert.equal(hooks.getState().hasBatchController, true);
+    assert.equal(hooks.getState().batchAborted, false);
+
+    // Click Cancel while chat 1 is still running.
+    progressCancel.click();
+
+    assert.equal(hooks.getState().batchAborted, true);
+    assert.equal(progressBanner.hidden, false);
+    assert.equal(progressText.textContent, 'Stopping after current chat (Prefixing 1/4)…');
+    assert.equal(progressCancel.disabled, true);
+    assert.equal(progressCancel.textContent, 'Stopping…');
+    // Controls remain locked until active chat finishes.
+    assert.equal(refreshBtn.disabled, true);
+
+    // Finish the active chat cleanly.
+    finishFirstChat();
+    await batchPromise;
+
+    // Only chat 1 ran; remaining 3 chats stay selected; controls unlock and banner hides.
+    assert.deepEqual(processed, ['c1']);
+    assert.deepEqual([...hooks.selectedChatIds], ['c2', 'c3', 'c4']);
+    assert.equal(hooks.getState().batchProgress, '');
+    assert.equal(hooks.getState().chatActionDepth, 0);
+    assert.equal(hooks.getState().hasBatchController, false);
+    assert.equal(progressBanner.hidden, true);
+    assert.equal(refreshBtn.disabled, false);
+
+    // Summary toast reports completed and remaining counts and offers a working Resume button.
+    const toasts = hooks.getActiveToasts();
+    assert.ok(toasts.length >= 1);
+    const cancelToast = toasts[toasts.length - 1];
+    assert.ok(
+      cancelToast.textContent.includes('Canceled. Prefixed 1 of 4. 3 chats remaining.'),
+      `Expected canceled toast text, got: ${cancelToast.textContent}`,
+    );
+    const resumeBtn = [...cancelToast.querySelectorAll('button')].find(
+      (btn) => btn.textContent === 'Resume',
+    );
+    assert.ok(resumeBtn, 'Expected Resume action button in canceled toast');
+
+    // Click Resume to finish the remaining 3 chats.
+    resumeBtn.click();
+    await new Promise((resolve) => setTimeout(resolve, 10));
+
+    assert.deepEqual(processed, ['c1', 'c2', 'c3', 'c4']);
+    assert.equal(hooks.selectedChatIds.size, 0);
+    assert.equal(hooks.getState().chatActionDepth, 0);
+  } finally {
+    if (env.sandbox.__batchCancelTest.getState().chatActionDepth === 0) {
+      env.sandbox.__zapiaManager.dispose();
+    }
+  }
+});
+
+test('lifetime abort during an active batch throws AbortError and suppresses user-facing cancel toast', async () => {
+  const chats = [
+    { id: 'c1', threadId: 't1', title: 'Alpha', pinned: false },
+    { id: 'c2', threadId: 't2', title: 'Beta', pinned: false },
+  ];
+  const env = bootUserscriptHarness(chats, {
+    setupDom: (doc) => { doc.documentElement.lang = 'en-US'; },
+    transformSource: (source) => source.replace(
+      'window.__zapiaManager = Object.freeze({',
+      `window.__batchLifetimeTest = {
+        runBatchAction,
+        selectedChatIds,
+        abortLifetime: () => lifetime.abort(),
+        getState: () => ({
+          batchProgress,
+          chatActionDepth,
+          hasBatchController: Boolean(batchAbortController),
+        }),
+        getNotifications: () => notificationCenter.getHistory(),
+      };
+      window.__zapiaManager = Object.freeze({`,
+    ),
+  });
+
+  try {
+    const hooks = env.sandbox.__batchLifetimeTest;
+    hooks.selectedChatIds.add('c1');
+    hooks.selectedChatIds.add('c2');
+
+    let finishFirstChat = null;
+    const started = new Promise((resolve) => {
+      finishFirstChat = resolve;
+    });
+    let releaseWorker = null;
+
+    const batchPromise = hooks.runBatchAction('Deleting', 'Deleted', async (id) => {
+      if (id === 'c1') {
+        finishFirstChat();
+        await new Promise((resolve) => { releaseWorker = resolve; });
+      }
+    });
+
+    await started;
+    hooks.abortLifetime();
+    releaseWorker();
+
+    await assert.rejects(batchPromise, (err) => err?.name === 'AbortError');
+    assert.equal(hooks.getState().batchProgress, '');
+    assert.equal(hooks.getState().chatActionDepth, 0);
+    assert.equal(hooks.getState().hasBatchController, false);
+    assert.equal(hooks.getNotifications().length, 0);
+  } finally {
+    env.sandbox.__zapiaManager.dispose();
+  }
+});
