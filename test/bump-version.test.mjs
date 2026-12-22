@@ -88,7 +88,72 @@ test('CLI bumps once when version is unchanged since git ref and skips when alre
     );
     assert.match(secondOutput, /Version already bumped: 0\.5\.64 -> 0\.5\.65/);
     assert.deepEqual(extractVersions(readFileSync(filePath, 'utf8')), { header: '0.5.65', runtime: '0.5.65' });
+
+    // Multi-commit push where an earlier commit bumped the version skips bumping against the pre-push SHA
+    const beforeSha = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: repoDir, encoding: 'utf8' }).trim();
+    execFileSync('git', ['add', 'zapia-manager.user.js'], { cwd: repoDir });
+    execFileSync('git', ['commit', '-m', 'feat: manual bump to 0.5.65'], { cwd: repoDir, stdio: 'ignore' });
+    writeFileSync(filePath, makeSampleUserscript('0.5.65', 'const a = 3;'), 'utf8');
+    execFileSync('git', ['add', 'zapia-manager.user.js'], { cwd: repoDir });
+    execFileSync('git', ['commit', '-m', 'chore: follow-up edit without second bump'], { cwd: repoDir, stdio: 'ignore' });
+
+    const multiCommitOutput = execFileSync(
+      process.execPath,
+      [bumpScriptPath, '--if-unchanged-since', beforeSha, filePath],
+      { encoding: 'utf8' },
+    );
+    assert.match(multiCommitOutput, /Version already bumped: 0\.5\.64 -> 0\.5\.65/);
+    assert.deepEqual(extractVersions(readFileSync(filePath, 'utf8')), { header: '0.5.65', runtime: '0.5.65' });
   } finally {
     rmSync(repoDir, { recursive: true, force: true });
+  }
+});
+
+test('bump-version.yml gates bump on a read-only verify job without inline event interpolation', () => {
+  const workflowPath = fileURLToPath(new URL('../.github/workflows/bump-version.yml', import.meta.url));
+  const ciPath = fileURLToPath(new URL('../.github/workflows/ci.yml', import.meta.url));
+  const workflow = readFileSync(workflowPath, 'utf8');
+  const ci = readFileSync(ciPath, 'utf8');
+
+  // Workflow-level permissions default to contents: read
+  const beforeJobs = workflow.split(/^jobs:/m)[0];
+  assert.match(beforeJobs, /^permissions:\n  contents: read$/m);
+  assert.doesNotMatch(beforeJobs, /contents:\s*write/);
+
+  // Extract verify and bump job blocks
+  const verifyMatch = workflow.match(/^  verify:\n([\s\S]*?)^  bump:\n/m);
+  const bumpMatch = workflow.match(/^  bump:\n([\s\S]*)$/m);
+  assert.ok(verifyMatch, 'Expected verify job before bump job');
+  assert.ok(bumpMatch, 'Expected bump job');
+
+  const verifyBlock = verifyMatch[1];
+  const bumpBlock = bumpMatch[1];
+
+  // verify is read-only, guarded against bump loop, and runs all CI checks
+  assert.doesNotMatch(verifyBlock, /contents:\s*write/);
+  assert.match(verifyBlock, /if: "!startsWith\(github\.event\.head_commit\.message, 'chore: bump userscript version'\)"/);
+  assert.match(verifyBlock, /bash -n \.githooks\/pre-commit/);
+  assert.match(verifyBlock, /node scripts\/check-version\.mjs/);
+  assert.match(verifyBlock, /node --test test\/zapia-manager\.test\.mjs test\/cdp-client\.test\.mjs test\/bump-version\.test\.mjs/);
+
+  // Every node --check line from ci.yml is present in verify
+  const ciChecks = [...ci.matchAll(/^\s+(node --check [^\n]+)$/gm)].map((m) => m[1]);
+  assert.ok(ciChecks.length > 0, 'Expected node --check commands in ci.yml');
+  for (const checkCmd of ciChecks) {
+    assert.ok(verifyBlock.includes(checkCmd), `Expected verify job to include: ${checkCmd}`);
+  }
+
+  // bump depends on verify, holds contents: write, and passes BEFORE_SHA via env
+  assert.match(bumpBlock, /^    needs: verify$/m);
+  assert.match(bumpBlock, /^    permissions:\n      contents: write$/m);
+  assert.match(bumpBlock, /^        env:\n          BEFORE_SHA: \$\{\{ github\.event\.before \}\}$/m);
+  assert.match(bumpBlock, /run: node scripts\/bump-version\.mjs --if-unchanged-since "\$BEFORE_SHA"/);
+  assert.match(bumpBlock, /\[skip ci\]/);
+
+  // No run: block interpolates ${{ github.event.* }} directly
+  const runBlocks = [...workflow.matchAll(/^        run:[^\n]*(?:\n          [^\n]*|\n)*/gm)].map((m) => m[0]);
+  assert.ok(runBlocks.length > 0, 'Expected run: blocks in bump-version.yml');
+  for (const block of runBlocks) {
+    assert.doesNotMatch(block, /\$\{\{\s*github\.event\./);
   }
 });
