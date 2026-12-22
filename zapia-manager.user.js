@@ -146,6 +146,14 @@
       'copy.donePreparedOne': 'Preparada 1 conversa, {messages} mensagens.',
       'copy.donePreparedMany': 'Preparadas {count} conversas, {messages} mensagens.',
       'copy.skippedSuffix': ' Não encontradas no Zapia: {missing}.',
+      'copy.failedSuffix': ' Falha em: {names}{more}. {reason}',
+      'copy.allFailed': 'Não foi possível copiar o contexto. Falha em: {names}{more}. {reason}',
+      'copy.retryFailed': 'Tentar falhas novamente',
+      'copy.retryFailedTooltip': 'Tentar copiar novamente apenas as conversas que falharam',
+      'copy.copyDiagnostic': 'Copiar diagnóstico',
+      'copy.copyDiagnosticTooltip': 'Copiar relatório de diagnóstico das falhas de cópia',
+      'copy.diagnosticCopied': 'Relatório de diagnóstico copiado para a área de transferência.',
+      'copy.diagnosticCopyFailed': 'Não foi possível copiar o relatório de diagnóstico.',
       'batch.verbPrefixing': 'Prefixando',
       'batch.pastPrefixed': 'Prefixadas',
       'batch.verbDeleting': 'Excluindo',
@@ -290,6 +298,14 @@
       'copy.donePreparedOne': 'Prepared 1 chat, {messages} messages.',
       'copy.donePreparedMany': 'Prepared {count} chats, {messages} messages.',
       'copy.skippedSuffix': ' Not found in Zapia: {missing}.',
+      'copy.failedSuffix': ' Failed: {names}{more}. {reason}',
+      'copy.allFailed': 'Could not copy context. Failed: {names}{more}. {reason}',
+      'copy.retryFailed': 'Retry failed',
+      'copy.retryFailedTooltip': 'Retry copying the failed chats',
+      'copy.copyDiagnostic': 'Copy diagnostic',
+      'copy.copyDiagnosticTooltip': 'Copy context export failure diagnostic report',
+      'copy.diagnosticCopied': 'Copied diagnostic report to clipboard.',
+      'copy.diagnosticCopyFailed': 'Could not copy diagnostic report.',
       'batch.verbPrefixing': 'Prefixing',
       'batch.pastPrefixed': 'Prefixed',
       'batch.verbDeleting': 'Deleting',
@@ -4295,6 +4311,9 @@
     sameChatTitle,
     withSuggestedTitle,
     summarizeBatch,
+    isBatchFatalCopyError,
+    buildCopyContextSummary,
+    buildCopyDiagnosticReport,
     buildSupportDiagnosticPayload,
     isUnavailableChatError,
     shouldOfferChatDeletion,
@@ -11098,6 +11117,70 @@
     area.select();
   }
 
+  function isBatchFatalCopyError(error) {
+    return error?.code === 'SESSION_EXPIRED' || error?.name === 'AbortError';
+  }
+
+  function buildCopyContextSummary({
+    copied = true,
+    sectionCount = 0,
+    messageCount = 0,
+    failed = [],
+    missing = [],
+    locale = 'pt-BR',
+  } = {}) {
+    const names = failed.slice(0, 3).map((item) => `"${item.title}"`).join(', ');
+    const more = failed.length > 3 ? t('batch.moreFailed', { count: failed.length - 3 }, locale) : '';
+    const reason = failed[0]?.message ?? '';
+    const skipped = missing.length ? t('copy.skippedSuffix', { missing: missing.join(', ') }, locale) : '';
+
+    if (!sectionCount && failed.length) {
+      return {
+        kind: 'error',
+        text: `${t('copy.allFailed', { names, more, reason }, locale)}${skipped}`,
+      };
+    }
+
+    const doneKey = copied
+      ? (sectionCount === 1 ? 'copy.doneCopiedOne' : 'copy.doneCopiedMany')
+      : (sectionCount === 1 ? 'copy.donePreparedOne' : 'copy.donePreparedMany');
+    const failedSuffix = failed.length
+      ? t('copy.failedSuffix', { names, more, reason }, locale)
+      : '';
+
+    return {
+      kind: (missing.length || failed.length) ? 'warning' : 'info',
+      text: `${t(doneKey, { count: sectionCount, messages: messageCount }, locale)}${skipped}${failedSuffix}`,
+    };
+  }
+
+  function buildCopyDiagnosticReport({
+    selectedCount = 0,
+    copiedCount = 0,
+    messageCount = 0,
+    failed = [],
+    missing = [],
+    timestamp = new Date().toISOString(),
+  } = {}) {
+    return {
+      timestamp,
+      counts: {
+        selected: selectedCount,
+        copied: copiedCount,
+        failed: failed.length,
+        missing: missing.length,
+        messages: messageCount,
+      },
+      failed: failed.map((item) => ({
+        title: item.title,
+        threadId: item.threadId,
+        code: item.code ?? null,
+        reason: item.message,
+      })),
+      missing: [...missing],
+    };
+  }
+
   async function copySelectedChatsContext(explicitChats = null) {
     const chats = Array.isArray(explicitChats) ? explicitChats : selectedChats(knownChats, selectedChatIds);
     if (copyProgress || copyState || !chats.length) return;
@@ -11110,6 +11193,7 @@
 
     const jobs = [];
     const missing = [];
+    const failed = [];
     const locale = activeLocale();
     const remainingThreadsByChat = new Array(chats.length).fill(0);
     let completedChats = 0;
@@ -11126,6 +11210,7 @@
         jobs.push({
           outputIndex: jobs.length,
           chatIndex,
+          chat,
           title: chat.title,
           threadId,
         });
@@ -11144,6 +11229,20 @@
 
       let nextJobIndex = 0;
       let firstError = null;
+
+      function markJobFinished(chatIndex) {
+        remainingThreadsByChat[chatIndex] -= 1;
+        if (remainingThreadsByChat[chatIndex] === 0) {
+          completedChats += 1;
+          copyProgress = `${completedChats}/${chats.length}`;
+          copyState = {
+            chatIndex: Math.min(chats.length, completedChats),
+            totalChats: chats.length,
+            page: copyState?.page ?? 1,
+          };
+          updateCopyProgress();
+        }
+      }
 
       async function worker() {
         while (!batchController.signal.aborted) {
@@ -11165,24 +11264,36 @@
             });
             if (batchController.signal.aborted) return;
             results[job.outputIndex] = formatChatContext(job.title, messages, includeActivity, locale);
-            remainingThreadsByChat[job.chatIndex] -= 1;
-            if (remainingThreadsByChat[job.chatIndex] === 0) {
-              completedChats += 1;
-              copyProgress = `${completedChats}/${chats.length}`;
-              copyState = {
-                chatIndex: Math.min(chats.length, completedChats),
-                totalChats: chats.length,
-                page: copyState?.page ?? 1,
-              };
-              updateCopyProgress();
-            }
+            markJobFinished(job.chatIndex);
           } catch (error) {
-            if (error?.name === 'AbortError' && batchController.signal.aborted && !firstError) {
+            if (isBatchFatalCopyError(error)) {
+              if (error?.name === 'AbortError' && batchController.signal.aborted && !firstError) {
+                return;
+              }
+              if (!firstError) firstError = error;
+              if (!batchController.signal.aborted) batchController.abort(error);
               return;
             }
-            if (!firstError) firstError = error;
-            if (!batchController.signal.aborted) batchController.abort(error);
-            return;
+            if (batchController.signal.aborted) return;
+            console.error('[Zapia Manager] Failed to copy chat context:', {
+              chatId: job.chat?.id ?? null,
+              title: job.title,
+              threadId: job.threadId,
+              code: error?.code ?? null,
+              message: error?.message ?? String(error),
+              details: error?.details ?? null,
+              error,
+            });
+            failed.push({
+              outputIndex: job.outputIndex,
+              chatIndex: job.chatIndex,
+              chat: job.chat,
+              title: job.title,
+              threadId: job.threadId,
+              code: error?.code ?? null,
+              message: formatUserError(error, locale),
+            });
+            markJobFinished(job.chatIndex);
           }
         }
       }
@@ -11211,19 +11322,76 @@
       if (aborted) return;
 
       for (const context of results) {
+        if (!context) continue;
         sections.push(context.text);
         messageCount += context.count;
       }
     }
 
-    if (!sections.length) {
-      throw createCodedError(
-        'SELECTED_CHATS_NOT_FOUND',
-        Array.isArray(explicitChats) && explicitChats.length === 1
-          ? 'This chat was not found in the Zapia chat list.'
-          : 'None of the selected chats were found in the Zapia chat list.',
-      );
+    failed.sort((a, b) => a.outputIndex - b.outputIndex);
+
+    const failedChats = [];
+    const seenFailedChatIndices = new Set();
+    for (const item of failed) {
+      if (seenFailedChatIndices.has(item.chatIndex)) continue;
+      seenFailedChatIndices.add(item.chatIndex);
+      failedChats.push(item.chat);
     }
+
+    const toastOptions = failed.length
+      ? {
+        actions: [
+          {
+            label: t('copy.retryFailed', {}, locale),
+            title: t('copy.retryFailedTooltip', {}, locale),
+            tone: 'warning',
+            dismissOnClick: true,
+            onClick: () => copySelectedChatsContext(failedChats),
+          },
+          {
+            label: t('copy.copyDiagnostic', {}, locale),
+            title: t('copy.copyDiagnosticTooltip', {}, locale),
+            onClick: async () => {
+              const report = buildCopyDiagnosticReport({
+                selectedCount: chats.length,
+                copiedCount: sections.length,
+                messageCount,
+                failed,
+                missing,
+              });
+              try {
+                await writeClipboardText(JSON.stringify(report, null, 2));
+                toast(t('copy.diagnosticCopied', {}, locale), 'info');
+              } catch {
+                toast(t('copy.diagnosticCopyFailed', {}, locale), 'error');
+              }
+            },
+          },
+        ],
+      }
+      : {};
+
+    if (!sections.length) {
+      if (!failed.length) {
+        throw createCodedError(
+          'SELECTED_CHATS_NOT_FOUND',
+          Array.isArray(explicitChats) && explicitChats.length === 1
+            ? 'This chat was not found in the Zapia chat list.'
+            : 'None of the selected chats were found in the Zapia chat list.',
+        );
+      }
+      const summary = buildCopyContextSummary({
+        copied: false,
+        sectionCount: 0,
+        messageCount: 0,
+        failed,
+        missing,
+        locale,
+      });
+      toast(summary.text, summary.kind, toastOptions);
+      return;
+    }
+
     const text = sections.join('\n\n---\n\n');
     let copied = true;
     try {
@@ -11232,14 +11400,15 @@
       copied = false;
       showContextDialog(text);
     }
-    const skipped = missing.length ? t('copy.skippedSuffix', { missing: missing.join(', ') }, locale) : '';
-    const doneKey = copied
-      ? (sections.length === 1 ? 'copy.doneCopiedOne' : 'copy.doneCopiedMany')
-      : (sections.length === 1 ? 'copy.donePreparedOne' : 'copy.donePreparedMany');
-    toast(
-      `${t(doneKey, { count: sections.length, messages: messageCount }, locale)}${skipped}`,
-      missing.length ? 'warning' : 'info',
-    );
+    const summary = buildCopyContextSummary({
+      copied,
+      sectionCount: sections.length,
+      messageCount,
+      failed,
+      missing,
+      locale,
+    });
+    toast(summary.text, summary.kind, toastOptions);
   }
 
   function cancelSyncLoopTimer() {
