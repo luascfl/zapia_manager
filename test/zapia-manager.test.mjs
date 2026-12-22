@@ -5042,9 +5042,11 @@ test('syncLoop runs one consolidated 500ms tick with read-then-write ordering an
     assert.equal(intervals500.length, 0);
     assert.equal(timeouts500.length, 1);
 
-    // Tab-title observer targets flt-semantics-host without style/class in attributeFilter
-    const titleObserver = h.observers.find((obs) => obs.target?.tagName === 'FLT-SEMANTICS-HOST');
-    assert.ok(titleObserver);
+    // Consolidated mutation coordinator observes document.documentElement without style/class in attributeFilter
+    const activeObservers = h.observers.filter((obs) => obs.connected);
+    assert.equal(activeObservers.length, 1);
+    const titleObserver = activeObservers[0];
+    assert.strictEqual(titleObserver.target, h.document.documentElement);
     assert.deepEqual([...titleObserver.options.attributeFilter], ['aria-label', 'role']);
 
     // Steady-state 500ms tick executes all reads before writes -> 0 forced layout transitions
@@ -5082,7 +5084,9 @@ test('visibility gating halts periodic DOM scans while document.hidden is true a
 test('60Hz streaming mutations through the tab-title observer trigger at most 4 title syncs per second', () => {
   const h = createRuntimeHarness();
   try {
-    const titleObserver = h.observers.find((obs) => obs.target?.tagName === 'FLT-SEMANTICS-HOST');
+    const activeObservers = h.observers.filter((obs) => obs.connected);
+    assert.equal(activeObservers.length, 1);
+    const titleObserver = activeObservers[0];
     assert.ok(titleObserver);
 
     // Advance past initial boot sync so throttle window is clean
@@ -9266,4 +9270,289 @@ test('zero known chats after scan renders No chats found yet with working Refres
     sim.dispose();
   }
 });
+
+test('consolidated mutation coordinator keeps 1 subtree observer on /chat, 0 composer rescans and 0 extra heading queries during 60 streaming tokens on 500-node tree', () => {
+  const createStreamingEnv = () => {
+    const counts = {
+      composerRectReads: 0,
+      headingQueries: 0,
+      observerDeliveries: 0,
+    };
+    const resetCounts = () => {
+      counts.composerRectReads = 0;
+      counts.headingQueries = 0;
+      counts.observerDeliveries = 0;
+    };
+    let composerNode = null;
+    let streamMsgNode = null;
+    let headerHeading = null;
+    const harness = createUserscriptVmHarness({
+      pathname: '/chat',
+      virtualTimers: true,
+      dateMode: 'virtual',
+      hooks: {
+        onRect: (el) => {
+          if (el === composerNode) counts.composerRectReads += 1;
+        },
+        onQuerySelectorAll: (sel) => {
+          if (String(sel).includes('h1')) counts.headingQueries += 1;
+        },
+      },
+      setupDom({ body, MockElement }) {
+        const host = new MockElement('flt-semantics-host');
+        const rootSem = new MockElement('flt-semantics');
+        const nav = new MockElement('flt-semantics', {
+          attrs: { role: 'navigation', 'aria-label': 'Menu de navegação' },
+          rect: { left: 0, top: 0, right: 280, bottom: 900, width: 280, height: 900 },
+        });
+        headerHeading = new MockElement('h1', {
+          text: 'Projeto Streaming',
+          rect: { left: 320, top: 12, right: 620, bottom: 44, width: 300, height: 32 },
+        });
+        composerNode = new MockElement('flt-semantics', {
+          attrs: { role: 'button', 'aria-label': 'Adicionar anexo' },
+          text: 'Adicionar anexo',
+          rect: { left: 320, top: 820, right: 360, bottom: 860, width: 40, height: 40 },
+        });
+        const list = new MockElement('flt-semantics');
+        for (let i = 0; i < 495; i += 1) {
+          const msg = new MockElement('flt-semantics', {
+            attrs: { 'aria-label': `Mensagem de Zapia: Token inicial ${i}` },
+            rect: { left: 320, top: 80 + (i % 10) * 30, right: 900, bottom: 105 + (i % 10) * 30, width: 580, height: 25 },
+          });
+          list.append(msg);
+          if (i === 494) streamMsgNode = msg;
+        }
+        rootSem.append(nav, headerHeading, list, composerNode);
+        host.append(rootSem);
+        body.append(host);
+      },
+    });
+    return { harness, counts, resetCounts, composerNode, streamMsgNode, headerHeading };
+  };
+
+  // Baseline idle measurement over 2000ms
+  const idleEnv = createStreamingEnv();
+  let idleHeadingQueries = 0;
+  try {
+    const activeIdleObservers = idleEnv.harness.observers.filter((obs) => obs.connected);
+    assert.equal(activeIdleObservers.length, 1, 'Expected exactly 1 active long-lived subtree observer on /chat');
+    assert.strictEqual(activeIdleObservers[0].target, idleEnv.harness.document.documentElement);
+    assert.equal(activeIdleObservers[0].options.characterData, true);
+    assert.deepEqual([...activeIdleObservers[0].options.attributeFilter], ['aria-label', 'role']);
+
+    idleEnv.resetCounts();
+    idleEnv.harness.timers.advanceSync(2000);
+    idleHeadingQueries = idleEnv.counts.headingQueries;
+  } finally {
+    idleEnv.harness.dispose();
+  }
+
+  // Streaming measurement: 60 aria-label token updates over 2000ms
+  const streamEnv = createStreamingEnv();
+  try {
+    const activeObservers = streamEnv.harness.observers.filter((obs) => obs.connected);
+    assert.equal(activeObservers.length, 1);
+
+    streamEnv.resetCounts();
+    const stepMs = 2000 / 60;
+    let elapsed = 0;
+    for (let i = 1; i <= 60; i += 1) {
+      streamEnv.streamMsgNode.setAttribute('aria-label', `Mensagem de Zapia: Streaming token ${i}`);
+      for (const obs of activeObservers) {
+        streamEnv.counts.observerDeliveries += 1;
+        obs.cb([{
+          type: 'attributes',
+          attributeName: 'aria-label',
+          target: streamEnv.streamMsgNode,
+          addedNodes: [],
+          removedNodes: [],
+        }]);
+      }
+      const nextElapsed = Math.round(i * stepMs);
+      streamEnv.harness.timers.advanceSync(nextElapsed - elapsed);
+      elapsed = nextElapsed;
+    }
+
+    assert.ok(streamEnv.counts.observerDeliveries <= 60, `Expected <= 60 deliveries, got ${streamEnv.counts.observerDeliveries}`);
+    assert.equal(streamEnv.counts.composerRectReads, 0, 'Streaming message tokens must not rescan composer rect');
+    assert.equal(
+      streamEnv.counts.headingQueries,
+      idleHeadingQueries,
+      `Streaming tokens should not increase h1/h2/h3 queries over idle (${streamEnv.counts.headingQueries} vs ${idleHeadingQueries})`,
+    );
+
+    // Heading mutation still schedules browser tab title sync
+    streamEnv.headerHeading.textContent = 'Novo Título';
+    activeObservers[0].cb([{
+      type: 'characterData',
+      target: { parentElement: streamEnv.headerHeading },
+      addedNodes: [],
+      removedNodes: [],
+    }]);
+    streamEnv.harness.timers.advanceSync(300);
+    assert.equal(streamEnv.harness.document.title, 'Novo Título | Zapia');
+
+    // Mutating composerNode itself still invalidates composer cache
+    streamEnv.resetCounts();
+    streamEnv.composerNode._rect.top = 740;
+    activeObservers[0].cb([{
+      type: 'attributes',
+      attributeName: 'aria-label',
+      target: streamEnv.composerNode,
+      addedNodes: [],
+      removedNodes: [],
+    }]);
+    streamEnv.harness.timers.advanceSync(500);
+    assert.ok(streamEnv.counts.composerRectReads >= 1, 'Mutating composerNode must invalidate composer cache');
+  } finally {
+    streamEnv.harness.dispose();
+  }
+});
+
+test('consolidated mutation coordinator coalesces 30 /chat-info bursts into 1 rAF with 0 sync rect reads, 0 redundant style writes, and cancels rAF on hidden and dispose', () => {
+  const metrics = {
+    rectReads: 0,
+    leftWrites: 0,
+    topWrites: 0,
+    rafScheduled: 0,
+    rafCancelled: 0,
+  };
+  let titleHeading = null;
+  let listContainer = null;
+
+  const harness = createUserscriptVmHarness({
+    pathname: '/chat-info',
+    virtualTimers: true,
+    dateMode: 'virtual',
+    hooks: {
+      onRect: () => {
+        metrics.rectReads += 1;
+      },
+    },
+    setupDom({ body, MockElement }) {
+      const host = new MockElement('flt-semantics-host');
+      const rootSem = new MockElement('flt-semantics');
+      titleHeading = new MockElement('h1', {
+        text: 'Detalhes do Projeto',
+        rect: { left: 320, top: 16, right: 560, bottom: 44, width: 240, height: 28 },
+      });
+      listContainer = new MockElement('flt-semantics');
+      rootSem.append(titleHeading, listContainer);
+      host.append(rootSem);
+      body.append(host);
+    },
+  });
+
+  // Wrap rAF / cancelAnimationFrame to count scheduling and cancellation
+  const origRaf = harness.window.requestAnimationFrame;
+  const origCancelRaf = harness.window.cancelAnimationFrame;
+  harness.window.requestAnimationFrame = (cb) => {
+    metrics.rafScheduled += 1;
+    return origRaf(cb);
+  };
+  harness.window.cancelAnimationFrame = (id) => {
+    metrics.rafCancelled += 1;
+    return origCancelRaf(id);
+  };
+
+  try {
+    const activeObservers = harness.observers.filter((obs) => obs.connected);
+    assert.equal(activeObservers.length, 1, 'Expected exactly 1 active long-lived subtree observer on /chat-info');
+    const copyBtn = harness.document.querySelector('.zapia-manager-chat-info-copy-button');
+    assert.ok(copyBtn, 'Copy title button should be mounted on /chat-info');
+
+    // Instrument style.left and style.top writes on the mounted copy button
+    const rawStyle = copyBtn.style;
+    copyBtn.style = new Proxy(rawStyle, {
+      set(target, prop, value, receiver) {
+        if (prop === 'left') metrics.leftWrites += 1;
+        if (prop === 'top') metrics.topWrites += 1;
+        return Reflect.set(target, prop, value, receiver);
+      },
+    });
+
+    // Reset counters after initial boot
+    metrics.rectReads = 0;
+    metrics.leftWrites = 0;
+    metrics.topWrites = 0;
+    metrics.rafScheduled = 0;
+    metrics.rafCancelled = 0;
+
+    // Trigger 30 synchronous childList mutation bursts on /chat-info
+    for (let i = 0; i < 30; i += 1) {
+      const row = new harness.MockElement('flt-semantics', { text: `Item ${i}` });
+      listContainer.append(row);
+      activeObservers[0].cb([{
+        type: 'childList',
+        target: listContainer,
+        addedNodes: [row],
+        removedNodes: [],
+      }]);
+    }
+
+    assert.equal(metrics.rectReads, 0, '0 synchronous getBoundingClientRect calls during mutation burst');
+    assert.equal(metrics.rafScheduled, 1, '30 bursts should coalesce into at most 1 rAF callback');
+    assert.equal(metrics.leftWrites, 0, '0 synchronous style.left writes during burst');
+    assert.equal(metrics.topWrites, 0, '0 synchronous style.top writes during burst');
+
+    // Flush the single coalesced animation frame with unchanged title position
+    harness.timers.advanceSync(16);
+    assert.equal(metrics.leftWrites, 0, '0 redundant style.left writes when position is unchanged');
+    assert.equal(metrics.topWrites, 0, '0 redundant style.top writes when position is unchanged');
+
+    // Moving the title heading updates style.left and style.top on the next rAF
+    titleHeading._rect = { left: 360, top: 24, right: 620, bottom: 52, width: 260, height: 28 };
+    activeObservers[0].cb([{
+      type: 'childList',
+      target: listContainer,
+      addedNodes: [new harness.MockElement('flt-semantics', { text: 'Moved' })],
+      removedNodes: [],
+    }]);
+    harness.timers.advanceSync(16);
+    assert.equal(metrics.leftWrites, 1, 'style.left should update when position changes');
+    assert.equal(metrics.topWrites, 1, 'style.top should update when position changes');
+
+    // Managed-control mutations are ignored and do not schedule rAF
+    metrics.rafScheduled = 0;
+    activeObservers[0].cb([{
+      type: 'childList',
+      target: copyBtn,
+      addedNodes: [new harness.MockElement('span')],
+      removedNodes: [],
+    }]);
+    assert.equal(metrics.rafScheduled, 0, 'Managed control mutations must not schedule rAF');
+
+    // Pending rAF handle is cancelled when document.hidden becomes true
+    metrics.rafScheduled = 0;
+    metrics.rafCancelled = 0;
+    activeObservers[0].cb([{
+      type: 'childList',
+      target: listContainer,
+      addedNodes: [new harness.MockElement('flt-semantics', { text: 'Before hide' })],
+      removedNodes: [],
+    }]);
+    assert.equal(metrics.rafScheduled, 1);
+    harness.setHidden(true);
+    harness.document.dispatchEvent(new Event('visibilitychange'));
+    assert.equal(metrics.rafCancelled, 1, 'Pending rAF should be cancelled when document.hidden becomes true');
+
+    // Pending rAF handle is also cancelled during disposeRuntime()
+    harness.setHidden(false);
+    metrics.rafScheduled = 0;
+    metrics.rafCancelled = 0;
+    activeObservers[0].cb([{
+      type: 'childList',
+      target: listContainer,
+      addedNodes: [new harness.MockElement('flt-semantics', { text: 'Before dispose' })],
+      removedNodes: [],
+    }]);
+    assert.equal(metrics.rafScheduled, 1);
+    harness.dispose();
+    assert.ok(metrics.rafCancelled >= 1, 'Pending rAF should be cancelled during disposeRuntime');
+  } finally {
+    harness.dispose();
+  }
+});
+
 
