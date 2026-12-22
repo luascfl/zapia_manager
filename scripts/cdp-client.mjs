@@ -1,20 +1,48 @@
-const DEFAULT_ENDPOINT = 'http://127.0.0.1:9222';
+export const DEFAULT_ENDPOINT = 'http://127.0.0.1:9222';
 const DEFAULT_ORIGIN = 'https://app.zapia.com';
 const DEFAULT_DISCOVERY_TIMEOUT_MS = 5000;
 const DEFAULT_COMMAND_TIMEOUT_MS = 15000;
+
+export function normalizeCdpEndpoint(value) {
+  const raw = String(value ?? '').trim();
+  if (!raw) {
+    throw new Error('CDP endpoint must be a non-empty http:// or https:// URL.');
+  }
+  let parsed;
+  try {
+    parsed = new URL(raw);
+  } catch {
+    throw new Error(`Invalid CDP endpoint URL: ${raw}`);
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    throw new Error(`Invalid CDP endpoint protocol "${parsed.protocol}". Expected http: or https:.`);
+  }
+  return parsed.toString().replace(/\/+$/, '');
+}
+
+export function resolveCdpEndpoint({ endpoint = null, env = process.env } = {}) {
+  const candidate = (typeof endpoint === 'string' && endpoint.trim())
+    ? endpoint
+    : (typeof env?.ZAPIA_CDP_ENDPOINT === 'string' && env.ZAPIA_CDP_ENDPOINT.trim())
+      ? env.ZAPIA_CDP_ENDPOINT
+      : DEFAULT_ENDPOINT;
+  return normalizeCdpEndpoint(candidate);
+}
 
 export async function connectZapiaTab({
   targetId = null,
   matchPathname = (pathname) => pathname.startsWith('/chat'),
   targetLabel = 'Zapia tab',
-  endpoint = DEFAULT_ENDPOINT,
+  endpoint = null,
+  env = process.env,
   origin = DEFAULT_ORIGIN,
   discoveryTimeoutMs = DEFAULT_DISCOVERY_TIMEOUT_MS,
   commandTimeoutMs = DEFAULT_COMMAND_TIMEOUT_MS,
   fetchImpl = globalThis.fetch,
   WebSocketImpl = globalThis.WebSocket,
 } = {}) {
-  const response = await fetchImpl(`${endpoint}/json/list`, {
+  const resolvedEndpoint = resolveCdpEndpoint({ endpoint, env });
+  const response = await fetchImpl(`${resolvedEndpoint}/json/list`, {
     signal: AbortSignal.timeout(discoveryTimeoutMs),
   });
   if (response.ok === false) {

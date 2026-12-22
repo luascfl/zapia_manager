@@ -25,5 +25,8 @@ jobs:
         with:
           node-version: '22'
 
+      - name: Run repository hygiene checks
+        run: node scripts/check-hygiene.mjs
+
       - name: Run verification suite
         run: node scripts/verify.mjs

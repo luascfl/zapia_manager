@@ -1,74 +1,38 @@
 ---
 type: doc
 name: security
-description: Security policies, authentication, secrets management, and compliance requirements
+description: Security boundaries, privacy guarantees, and safe development practices for Zapia Manager
 category: security
 generated: 2026-09-06
-status: unfilled
-scaffoldVersion: "2.0.0"
+status: curated
 ---
-## Security & Compliance Notes
+## Security & Privacy Notes
 
-This document outlines security practices, policies, and guidelines for this project.
+Zapia Manager runs inside the browser on `https://app.zapia.com/chat*` and `https://app.zapia.com/chat-info*` with `@grant none` and `@sandbox DOM`.
 
-**Security Principles**:
-- Defense in depth — Multiple security layers
-- Principle of least privilege — Minimal necessary access
-- Secure by default — Safe configurations out of the box
+### Core Security Principles
 
-## Authentication & Authorization
+- **Least privilege**: The userscript requests no privileged userscript manager APIs (`@grant none`), makes no third-party network calls, and never exfiltrates conversation data.
+- **Native confirmation guards**: Destructive actions (chat deletion and renaming) operate through Zapia's own visible dialogs and verify the active chat header before proceeding.
+- **Privacy-safe diagnostics**: `window.__zapiaManager.diagnostics()` and `reportDiagnostics()` expose only version, pathname without query string, aggregate counts, symbolic reasons, and integer geometry — never chat titles, IDs, message bodies, tokens, or cookies.
 
-**Authentication**:
-- [Describe authentication mechanism: JWT, sessions, OAuth, etc.]
-- Token/session expiration: [Duration]
-- Refresh strategy: [How tokens are refreshed]
+## Authentication & Session Boundaries
 
-**Authorization**:
-- Permission model: [RBAC, ABAC, etc.]
-- Role definitions: [Admin, User, etc.]
-- Access control enforcement: [Where/how permissions are checked]
+- **Session ownership**: Authentication is handled exclusively by Zapia Web (`https://app.zapia.com`). Zapia Manager never reads, stores, or transmits credentials or OAuth tokens.
+- **Browser storage**: User preferences are stored locally in `localStorage` under `zapia_manager_preferences_v1`. Optional stale-cache backups remain local to the browser profile.
+- **Development CDP scripts**: `scripts/reload-userscript.mjs` and `scripts/smoke-zapia.mjs` connect only to a developer-controlled local Chrome DevTools Protocol endpoint (default `http://127.0.0.1:9222`, configurable via `ZAPIA_CDP_ENDPOINT` or `--endpoint`) and strictly match `https://app.zapia.com` page targets.
 
-## Secrets & Sensitive Data
+## Repository Hygiene & Secrets
 
-**Secrets Management**:
-- Storage: Environment variables / secrets manager
-- Never commit secrets to version control
-- Use `.env.example` as a template (without real values)
+- Never commit personal paths, local machine configurations, `.env` files, or API tokens.
+- Automated checks in `scripts/check-hygiene.mjs` run in `.githooks/pre-commit` and `.github/workflows/ci.yml` to block personal path leaks and unfilled scaffold templates before merge.
+- No third-party runtime dependencies exist in this repository, eliminating transitive supply-chain risk from external packages.
 
-**Sensitive Data Handling**:
-- Encryption at rest: [Yes/No, method]
-- Encryption in transit: TLS 1.2+
-- Data classification: [Public, Internal, Confidential, Restricted]
+## Reporting Security Issues
 
-**Best Practices**:
-- Rotate secrets regularly
-- Use strong, unique passwords
-- Audit access to sensitive data
-
-## Compliance & Policies
-
-**Applicable Standards**:
-- [List relevant compliance frameworks]
-
-**Security Policies**:
-- Code review required for all changes
-- Dependency scanning for vulnerabilities
-- Regular security assessments
-
-## Incident Response
-
-**Reporting Security Issues**:
-- Report security vulnerabilities to [security contact]
-- Do not disclose publicly before fix is available
-
-**Incident Response**:
-1. Identify and contain the issue
-2. Assess impact and scope
-3. Remediate and recover
-4. Document and learn from the incident
+- Report potential security or privacy issues privately to the repository maintainer via GitHub Security Advisories or by contacting the maintainer of `luascfl/zapia_manager` before public disclosure.
 
 ## Related Resources
 
-<!-- Link to related documents for cross-navigation. -->
-
 - [architecture.md](./architecture.md)
+- [data-flow.md](./data-flow.md)
