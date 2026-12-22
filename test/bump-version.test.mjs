@@ -132,16 +132,8 @@ test('bump-version.yml gates bump on a read-only verify job without inline event
   // verify is read-only, guarded against bump loop, and runs all CI checks
   assert.doesNotMatch(verifyBlock, /contents:\s*write/);
   assert.match(verifyBlock, /if: "!startsWith\(github\.event\.head_commit\.message, 'chore: bump userscript version'\)"/);
-  assert.match(verifyBlock, /bash -n \.githooks\/pre-commit/);
-  assert.match(verifyBlock, /node scripts\/check-version\.mjs/);
-  assert.match(verifyBlock, /node --test test\/zapia-manager\.test\.mjs test\/cdp-client\.test\.mjs test\/bump-version\.test\.mjs/);
-
-  // Every node --check line from ci.yml is present in verify
-  const ciChecks = [...ci.matchAll(/^\s+(node --check [^\n]+)$/gm)].map((m) => m[1]);
-  assert.ok(ciChecks.length > 0, 'Expected node --check commands in ci.yml');
-  for (const checkCmd of ciChecks) {
-    assert.ok(verifyBlock.includes(checkCmd), `Expected verify job to include: ${checkCmd}`);
-  }
+  assert.match(ci, /^\s+run:\s*node scripts\/verify\.mjs$/m);
+  assert.match(verifyBlock, /^\s+run:\s*node scripts\/verify\.mjs$/m);
 
   // bump depends on verify, holds contents: write, and passes BEFORE_SHA via env
   assert.match(bumpBlock, /^    needs: verify$/m);
