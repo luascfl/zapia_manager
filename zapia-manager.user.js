@@ -486,6 +486,10 @@
   const STALE_BACKUP_KEY = 'zapia_manager_stale_thread_backup_v1';
   const BASE64_PATTERN = /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/;
   const REPLY_STATUS_DB = 'threadreplystatusbox';
+  const PENDING_POLL_INTERVAL_MS = 2000;
+  const PENDING_FULL_SCAN_IDLE_MS = 20_000;
+  const UNLABELED_TITLE_MISS_TTL_MS = 10_000;
+  const UTF8_DECODER = typeof TextDecoder === 'function' ? new TextDecoder('utf-8') : null;
 
   const CHAT_HEADER_BOTTOM = 70;
 
@@ -4270,6 +4274,7 @@
     createVisibilityPoller,
     createThreadCachePool,
     readPendingThreadIdsFromDb,
+    readPendingStatusForIdsFromDb,
     readStaleThreadTitles,
     removeStaleThreadsFromCacheWithDb,
     bytesToBase64,
@@ -9844,10 +9849,14 @@
   let threadsVersion = 0;
   let reconciledKey = '';
   let serverKeysCache = { version: -1, keys: null };
+  let candidateTitlesCache = { key: '', titles: [] };
+  const unlabeledTitleCache = new Map();
   let untitledRefreshes = 0;
   let lastUntitledRefresh = 0;
   let replyStatusWarned = false;
   let pendingRepliesInFlight = false;
+  let lastFullPendingScanAt = 0;
+  let pendingFullScanRequested = false;
   let rawFetch = null;
   let activeThreadSync = null;
   let queuedThreadSync = null;
@@ -10053,17 +10062,32 @@
     return new Set(keys.filter((key, index) => parseReplyStatus(values[index])));
   }
 
+  async function readPendingStatusForIdsFromDb(db, ids, storeName = THREAD_CACHE_STORE) {
+    const idList = [...ids];
+    if (!idList.length) return new Set();
+    const store = db.transaction(storeName, 'readonly').objectStore(storeName);
+    const values = await Promise.all(idList.map((id) => idbRequest(store.get(id))));
+    const stillPending = new Set();
+    for (let i = 0; i < idList.length; i += 1) {
+      if (parseReplyStatus(values[i])) stillPending.add(idList[i]);
+    }
+    return stillPending;
+  }
+
   async function readPendingThreadIds() {
     return withThreadCache(REPLY_STATUS_DB, (db) => readPendingThreadIdsFromDb(db));
+  }
+
+  async function readPendingStatusForIds(ids) {
+    const idList = [...ids];
+    if (!idList.length) return new Set();
+    return withThreadCache(REPLY_STATUS_DB, (db) => readPendingStatusForIdsFromDb(db, idList));
   }
 
   let lastThreadListRefresh = 0;
 
   function isKnownThreadId(id) {
-    for (const page of threadPages.values()) {
-      if (page.threads.some((thread) => thread.id === id)) return true;
-    }
-    return false;
+    return titleIndex().byId.has(id);
   }
 
   // Follows the paginated thread list with single-flight deduplication, optional targeted
@@ -10321,23 +10345,68 @@
   }
 
   function labelForThreadId(id) {
-    for (const page of threadPages.values()) {
-      const thread = page.threads.find((candidate) => candidate.id === id);
-      if (thread?.label) return thread.label;
-    }
-    return null;
+    return titleIndex().byId.get(id)?.label || null;
+  }
+
+  function candidateCatalogueKey() {
+    return `${chatListVersion}:${retainedTitles.size}`;
+  }
+
+  function getPreparedCandidateTitles() {
+    const key = candidateCatalogueKey();
+    if (candidateTitlesCache.key === key) return candidateTitlesCache.titles;
+    const titles = prepareCandidateTitles([
+      ...knownChats.map((chat) => chat.title),
+      ...retainedTitles,
+    ]);
+    candidateTitlesCache = { key, titles };
+    return titles;
   }
 
   // A chat without a server title yet (just created) is matched through its cache record,
   // which holds the title the sidebar is drawing.
   async function titleKeysForUnlabeled(ids) {
-    const unlabeled = ids.filter((id) => !labelForThreadId(id));
-    if (!unlabeled.length) return new Set();
+    const activeSet = new Set(ids);
+    for (const cachedId of [...unlabeledTitleCache.keys()]) {
+      if (!activeSet.has(cachedId)) unlabeledTitleCache.delete(cachedId);
+    }
+
+    const catalogueKey = candidateCatalogueKey();
+    const now = Date.now();
+    const result = new Set();
+    const toResolve = [];
+
+    for (const id of activeSet) {
+      if (labelForThreadId(id)) {
+        unlabeledTitleCache.delete(id);
+        continue;
+      }
+      const cached = unlabeledTitleCache.get(id);
+      if (cached && cached.catalogueKey === catalogueKey && now < cached.expiresAt) {
+        if (cached.titleKey) result.add(cached.titleKey);
+        continue;
+      }
+      toResolve.push(id);
+    }
+
+    if (!toResolve.length) return result;
     try {
-      const found = await staleThreadTitles(unlabeled);
-      return new Set(found.filter(({ title }) => title).map(({ title }) => matchKey(title)));
+      const found = await staleThreadTitles(toResolve);
+      const resolvedAt = Date.now();
+      const foundMap = new Map(found.map(({ id, title }) => [id, title]));
+      for (const id of toResolve) {
+        const title = foundMap.get(id) ?? null;
+        const titleKey = title ? matchKey(title) : null;
+        unlabeledTitleCache.set(id, {
+          titleKey,
+          catalogueKey,
+          expiresAt: titleKey ? Infinity : resolvedAt + UNLABELED_TITLE_MISS_TTL_MS,
+        });
+        if (titleKey) result.add(titleKey);
+      }
+      return result;
     } catch {
-      return new Set();
+      return result;
     }
   }
 
@@ -10359,11 +10428,11 @@
       }
     };
 
-    const run = async () => {
+    const run = async (context) => {
       if (stopped || signal?.aborted || doc?.hidden || inFlight) return false;
       inFlight = true;
       try {
-        await task();
+        await task(context);
       } catch {
         // Task handles its own error reporting; keep the scheduler alive.
       } finally {
@@ -10375,7 +10444,7 @@
     const ensureTimer = () => {
       if (timerId === null && !stopped && !signal?.aborted && !doc?.hidden) {
         timerId = setIntervalFn(() => {
-          void run();
+          void run({ reason: 'interval' });
         }, intervalMs);
       }
     };
@@ -10386,7 +10455,7 @@
         clearTimer();
       } else {
         ensureTimer();
-        void run();
+        void run({ reason: 'visibilitychange' });
       }
     };
 
@@ -10410,7 +10479,7 @@
       }
       if (!doc?.hidden) {
         ensureTimer();
-        void run();
+        void run({ reason: 'start' });
       }
     };
 
@@ -10423,13 +10492,44 @@
     };
   }
 
-  async function refreshPendingReplies() {
-    if (pendingRepliesInFlight || lifetime.signal.aborted || document.hidden) return;
+  function isThreadOrChatActivityRequest(input, init = null) {
+    const url = requestUrl(input);
+    if (!url || !/^\/api\/v\d+\//iu.test(url.pathname)) return false;
+    const method = String(init?.method ?? input?.method ?? 'GET').toUpperCase();
+    if (method !== 'GET' && method !== 'HEAD') return true;
+    if (!/\/api\/v\d+\/(?:threads|chats?|messages)(?:\/|$)/iu.test(url.pathname)) return false;
+    if (/\/api\/v\d+\/threads$/iu.test(url.pathname) && url.searchParams.get('has_unread') === 'true') {
+      return false;
+    }
+    return true;
+  }
+
+  function markPendingDiscoveryNeeded() {
+    if (!lifetime.signal.aborted) pendingFullScanRequested = true;
+  }
+
+  async function refreshPendingReplies({ forceFullScan = false } = {}) {
+    if (lifetime.signal.aborted) return;
+    if (forceFullScan) pendingFullScanRequested = true;
+    if (pendingRepliesInFlight || document.hidden) return;
+    const now = Date.now();
+    const needsFullScan = forceFullScan
+      || pendingFullScanRequested
+      || lastFullPendingScanAt === 0
+      || (now - lastFullPendingScanAt >= PENDING_FULL_SCAN_IDLE_MS);
+    if (!needsFullScan && pendingThreadIds.size === 0) return;
+
     pendingRepliesInFlight = true;
     try {
       let next;
       try {
-        next = await readPendingThreadIds();
+        if (needsFullScan) {
+          pendingFullScanRequested = false;
+          next = await readPendingThreadIds();
+          lastFullPendingScanAt = Date.now();
+        } else {
+          next = await readPendingStatusForIds(pendingThreadIds);
+        }
       } catch (error) {
         if (!replyStatusWarned) {
           replyStatusWarned = true;
@@ -10467,6 +10567,10 @@
     const observedFetch = function fetch(...args) {
       const promise = originalFetch.apply(this, args);
       captureApiSession(args[0]);
+      if (isThreadOrChatActivityRequest(args[0], args[1])) {
+        markPendingDiscoveryNeeded();
+        promise.then(markPendingDiscoveryNeeded, () => {});
+      }
       const request = threadsPageRequest(args[0]);
       if (request) {
         promise
@@ -10896,12 +11000,15 @@
     return best;
   }
 
-  async function readStaleThreadTitles(db, ids, candidateTitles, { storeName = THREAD_CACHE_STORE } = {}) {
+  async function readStaleThreadTitles(db, ids, candidateTitles, {
+    storeName = THREAD_CACHE_STORE,
+    prepared = false,
+  } = {}) {
     if (!ids.length) return [];
     const store = db.transaction(storeName, 'readonly').objectStore(storeName);
     const values = await Promise.all(ids.map((id) => idbRequest(store.get(id))));
-    const known = prepareCandidateTitles(candidateTitles);
-    const decoder = new TextDecoder('utf-8');
+    const known = prepared ? candidateTitles : prepareCandidateTitles(candidateTitles);
+    const decoder = UTF8_DECODER ?? new TextDecoder('utf-8');
     return ids.map((id, index) => {
       const value = values[index];
       const bytes = value instanceof ArrayBuffer
@@ -10913,8 +11020,8 @@
 
   async function staleThreadTitles(ids) {
     if (!ids.length) return [];
-    const candidates = [...knownChats.map((chat) => chat.title), ...retainedTitles];
-    return withThreadCache(THREAD_CACHE_DB, (db) => readStaleThreadTitles(db, ids, candidates));
+    const known = getPreparedCandidateTitles();
+    return withThreadCache(THREAD_CACHE_DB, (db) => readStaleThreadTitles(db, ids, known, { prepared: true }));
   }
 
   async function purgeStaleThreads() {
@@ -10956,9 +11063,10 @@
   }
 
   function titleIndex() {
-    if (titleIndexCache) return titleIndexCache;
+    if (titleIndexCache && titleIndexCache.version === threadsVersion) return titleIndexCache;
     const exact = new Map();
     const bare = new Map();
+    const byId = new Map();
     const add = (map, key, id) => {
       const ids = map.get(key);
       if (!ids) map.set(key, [id]);
@@ -10968,9 +11076,13 @@
       for (const thread of page.threads) {
         add(exact, matchKey(thread.label), thread.id);
         add(bare, matchKey(stripManagedPrefix(thread.label)), thread.id);
+        const existing = byId.get(thread.id);
+        if (!existing || (!existing.label && thread.label)) {
+          byId.set(thread.id, thread);
+        }
       }
     }
-    titleIndexCache = { exact, bare };
+    titleIndexCache = { exact, bare, byId, version: threadsVersion };
     return titleIndexCache;
   }
 
@@ -11237,7 +11349,6 @@
         return;
       }
       reconcileCatalogue();
-      void refreshPendingReplies();
       syncLoop();
     }, { signal: lifetime.signal });
   }
@@ -11265,15 +11376,21 @@
     installRadarProtection();
     installRadarKeyboardNavigation();
     installBrowserTabTitleSync();
-    const pendingRepliesPoller = createVisibilityPoller(refreshPendingReplies, 2000, {
-      doc: document,
-      signal: lifetime.signal,
-      setIntervalFn: every,
-      clearIntervalFn: (id) => {
-        window.clearInterval(id);
-        ownedIntervals.delete(id);
+    const pendingRepliesPoller = createVisibilityPoller(
+      (context) => refreshPendingReplies({
+        forceFullScan: context?.reason === 'start' || context?.reason === 'visibilitychange',
+      }),
+      PENDING_POLL_INTERVAL_MS,
+      {
+        doc: document,
+        signal: lifetime.signal,
+        setIntervalFn: every,
+        clearIntervalFn: (id) => {
+          window.clearInterval(id);
+          ownedIntervals.delete(id);
+        },
       },
-    });
+    );
     pendingRepliesPoller.start();
     every(() => {
       if (!document.hidden) reconcileCatalogue();
