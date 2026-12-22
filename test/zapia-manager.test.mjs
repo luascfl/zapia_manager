@@ -9152,3 +9152,409 @@ test('zero known chats after scan renders No chats found yet with working Refres
   }
 });
 
+test('isBatchFatalCopyError, buildCopyContextSummary, and buildCopyDiagnosticReport classify errors and format localized summaries safely', () => {
+  assert.equal(manager.isBatchFatalCopyError(manager.createCodedError('SESSION_EXPIRED', 'expired')), true);
+  assert.equal(manager.isBatchFatalCopyError(manager.createAbortError('canceled')), true);
+  assert.equal(manager.isBatchFatalCopyError(manager.createCodedError('MESSAGES_HTTP_ERROR', '500')), false);
+  assert.equal(manager.isBatchFatalCopyError(manager.createCodedError('MESSAGES_CURSOR_LOOP', 'loop')), false);
+  assert.equal(manager.isBatchFatalCopyError(new TypeError('Failed to fetch')), false);
+  assert.equal(manager.isBatchFatalCopyError(new SyntaxError('Unexpected token')), false);
+
+  const failedFour = [
+    { title: 'Chat A', threadId: 't-a', code: 'MESSAGES_HTTP_ERROR', message: 'Reason EN' },
+    { title: 'Chat B', threadId: 't-b', code: 'MESSAGES_CURSOR_LOOP', message: 'Loop' },
+    { title: 'Chat C', threadId: 't-c', code: null, message: 'Network' },
+    { title: 'Chat D', threadId: 't-d', code: 'MESSAGES_HTTP_ERROR', message: '404' },
+  ];
+
+  const partialEn = manager.buildCopyContextSummary({
+    copied: true,
+    sectionCount: 2,
+    messageCount: 5,
+    failed: failedFour,
+    missing: ['Ghost'],
+    locale: 'en',
+  });
+  assert.equal(partialEn.kind, 'warning');
+  assert.equal(
+    partialEn.text,
+    'Copied 2 chats, 5 messages. Not found in Zapia: Ghost. Failed: "Chat A", "Chat B", "Chat C" and 1 more. Reason EN',
+  );
+
+  const partialPt = manager.buildCopyContextSummary({
+    copied: false,
+    sectionCount: 1,
+    messageCount: 3,
+    failed: failedFour,
+    locale: 'pt-BR',
+  });
+  assert.equal(partialPt.kind, 'warning');
+  assert.equal(
+    partialPt.text,
+    'Preparada 1 conversa, 3 mensagens. Falha em: "Chat A", "Chat B", "Chat C" e mais 1. Reason EN',
+  );
+
+  const allFailedEn = manager.buildCopyContextSummary({
+    copied: false,
+    sectionCount: 0,
+    messageCount: 0,
+    failed: failedFour.slice(0, 2),
+    locale: 'en',
+  });
+  assert.equal(allFailedEn.kind, 'error');
+  assert.equal(
+    allFailedEn.text,
+    'Could not copy context. Failed: "Chat A", "Chat B". Reason EN',
+  );
+
+  const report = manager.buildCopyDiagnosticReport({
+    selectedCount: 6,
+    copiedCount: 2,
+    messageCount: 5,
+    failed: failedFour,
+    missing: ['Ghost'],
+    timestamp: '2026-12-22T00:00:00.000Z',
+  });
+  assert.deepEqual(report, {
+    timestamp: '2026-12-22T00:00:00.000Z',
+    counts: {
+      selected: 6,
+      copied: 2,
+      failed: 4,
+      missing: 1,
+      messages: 5,
+    },
+    failed: [
+      { title: 'Chat A', threadId: 't-a', code: 'MESSAGES_HTTP_ERROR', reason: 'Reason EN' },
+      { title: 'Chat B', threadId: 't-b', code: 'MESSAGES_CURSOR_LOOP', reason: 'Loop' },
+      { title: 'Chat C', threadId: 't-c', code: null, reason: 'Network' },
+      { title: 'Chat D', threadId: 't-d', code: 'MESSAGES_HTTP_ERROR', reason: '404' },
+    ],
+    missing: ['Ghost'],
+  });
+});
+
+test('copySelectedChatsContext isolates per-chat 404/500/cursor-loop/network errors, copies available chats in order, and supports Retry failed and Copy diagnostic', async () => {
+  const chats = [
+    { id: 'chat-0', threadId: 'thread-0', title: 'Alpha', pinned: false },
+    { id: 'chat-1', threadId: 'thread-1', title: 'Beta 404', pinned: false },
+    { id: 'chat-2', threadId: 'thread-2', title: 'Gamma', pinned: false },
+    { id: 'chat-3', threadId: 'thread-3', title: 'Delta 500', pinned: false },
+    { id: 'chat-4', threadId: 'thread-4', title: 'Epsilon Loop', pinned: false },
+    { id: 'chat-5', threadId: 'thread-5', title: 'Zeta Net', pinned: false },
+  ];
+  let failOnFirstRun = true;
+  const fetchedThreads = [];
+  const clipboardWrites = [];
+
+  const env = bootUserscriptHarness(chats, {
+    fetchImpl: async (url) => {
+      const urlStr = String(url);
+      if (urlStr.includes('/messages')) {
+        const match = urlStr.match(/\/threads\/([^/]+)\/messages/);
+        const threadId = match[1];
+        fetchedThreads.push(threadId);
+
+        if (failOnFirstRun) {
+          if (threadId === 'thread-1') {
+            return { ok: false, status: 404, json: async () => ({}), clone() { return this; } };
+          }
+          if (threadId === 'thread-3') {
+            return { ok: false, status: 500, json: async () => ({}), clone() { return this; } };
+          }
+          if (threadId === 'thread-4') {
+            return {
+              ok: true,
+              status: 200,
+              json: async () => ({
+                messages: [{ message_id: 'm-loop', sequence: 1, role: 'user', message_type: 'TEXT', content: 'SECRET_LOOP_BODY' }],
+                has_more: true,
+                next_cursor: 'stuck-cursor',
+              }),
+              clone() { return this; },
+            };
+          }
+          if (threadId === 'thread-5') {
+            throw new TypeError('Failed to fetch');
+          }
+        }
+
+        // Delay thread-0 slightly so thread-2 completes first, verifying order preservation.
+        if (threadId === 'thread-0') {
+          await new Promise((resolve) => setTimeout(resolve, 15));
+        }
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            messages: [{ message_id: `m-${threadId}`, sequence: 1, role: 'user', message_type: 'TEXT', content: `SECRET_BODY_${threadId}` }],
+            has_more: false,
+          }),
+          clone() { return this; },
+        };
+      }
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({ threads: [], threads_pinned: [], has_more: false }),
+        clone() { return this; },
+      };
+    },
+  });
+
+  try {
+    env.sandbox.navigator.clipboard.writeText = async (text) => { clipboardWrites.push(text); };
+    await env.sandbox.fetch('https://app.zapia.com/api/v1/threads?contact_number=1&device_id=2&user_email=a@b.c&auth_token=SUPER_SECRET_TOKEN');
+
+    const panel = env.doc.querySelector('[data-zapia-manager-panel]');
+    for (const cb of panel.querySelectorAll('.zapia-manager-chat-option input[type="checkbox"]')) {
+      cb.checked = true;
+      cb.dispatchEvent({ type: 'click', bubbles: true });
+    }
+
+    const copyBtn = panel.querySelector('.zapia-manager-copy-context');
+    const progressLabels = [];
+    const textContentDesc = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(copyBtn), 'textContent');
+    Object.defineProperty(copyBtn, 'textContent', {
+      configurable: true,
+      get() { return textContentDesc.get.call(this); },
+      set(v) {
+        textContentDesc.set.call(this, v);
+        progressLabels.push(String(v));
+      },
+    });
+
+    copyBtn.dispatchEvent({ type: 'click', bubbles: true });
+    await new Promise((resolve) => setTimeout(resolve, 80));
+
+    // Only Alpha and Gamma succeeded, copied in original selection order.
+    assert.equal(clipboardWrites.length, 1);
+    assert.deepEqual(
+      clipboardWrites[0].split('\n\n---\n\n'),
+      [
+        '# Alpha\n\n**Usuário**\nSECRET_BODY_thread-0',
+        '# Gamma\n\n**Usuário**\nSECRET_BODY_thread-2',
+      ],
+    );
+    // Progress reached 6/6 and button reset.
+    assert.ok(progressLabels.some((label) => label.includes('6/6')));
+    assert.equal(copyBtn.textContent, 'Copiar contexto');
+    assert.equal(copyBtn.disabled, false);
+
+    // Warning toast is shown with capped failed chat names (3 + 1 more) and both action buttons.
+    const toastCard = env.doc.querySelector('.zapia-manager-toast-warning');
+    assert.ok(toastCard, 'expected warning toast on partial failure');
+    const toastText = toastCard.querySelector('.zapia-manager-toast-message').textContent;
+    assert.match(toastText, /Copiadas 2 conversas, 2 mensagens\./);
+    assert.match(toastText, /"Beta 404", "Delta 500", "Epsilon Loop" e mais 1/);
+    assert.match(toastText, /Não foi possível carregar as mensagens da conversa agora/);
+
+    const actionButtons = toastCard.querySelectorAll('.zapia-manager-toast-action');
+    assert.equal(actionButtons.length, 2);
+    assert.equal(actionButtons[0].textContent, 'Tentar falhas novamente');
+    assert.equal(actionButtons[1].textContent, 'Copiar diagnóstico');
+
+    // Click Copy diagnostic and verify sanitized JSON (no message bodies, no auth token).
+    actionButtons[1].dispatchEvent({ type: 'click', bubbles: true, preventDefault() {}, stopPropagation() {} });
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    assert.equal(clipboardWrites.length, 2);
+    const diagRaw = clipboardWrites[1];
+    assert.equal(diagRaw.includes('SUPER_SECRET_TOKEN'), false);
+    assert.equal(diagRaw.includes('SECRET_BODY_'), false);
+    assert.equal(diagRaw.includes('SECRET_LOOP_BODY'), false);
+    const diag = JSON.parse(diagRaw);
+    assert.equal(typeof diag.timestamp, 'string');
+    assert.deepEqual(diag.counts, { selected: 6, copied: 2, failed: 4, missing: 0, messages: 2 });
+    assert.deepEqual(
+      diag.failed.map((f) => ({ title: f.title, threadId: f.threadId, code: f.code })),
+      [
+        { title: 'Beta 404', threadId: 'thread-1', code: 'MESSAGES_HTTP_ERROR' },
+        { title: 'Delta 500', threadId: 'thread-3', code: 'MESSAGES_HTTP_ERROR' },
+        { title: 'Epsilon Loop', threadId: 'thread-4', code: 'MESSAGES_CURSOR_LOOP' },
+        { title: 'Zeta Net', threadId: 'thread-5', code: null },
+      ],
+    );
+
+    // Click Retry failed and verify ONLY the 4 failed threads are fetched and copied in order.
+    failOnFirstRun = false;
+    fetchedThreads.length = 0;
+    actionButtons[0].dispatchEvent({ type: 'click', bubbles: true, preventDefault() {}, stopPropagation() {} });
+    await new Promise((resolve) => setTimeout(resolve, 60));
+
+    assert.deepEqual([...fetchedThreads].sort(), ['thread-1', 'thread-3', 'thread-4', 'thread-5']);
+    assert.equal(clipboardWrites.length, 3);
+    assert.deepEqual(
+      clipboardWrites[2].split('\n\n---\n\n'),
+      [
+        '# Beta 404\n\n**Usuário**\nSECRET_BODY_thread-1',
+        '# Delta 500\n\n**Usuário**\nSECRET_BODY_thread-3',
+        '# Epsilon Loop\n\n**Usuário**\nSECRET_BODY_thread-4',
+        '# Zeta Net\n\n**Usuário**\nSECRET_BODY_thread-5',
+      ],
+    );
+  } finally {
+    env.sandbox.__zapiaManager.dispose();
+  }
+});
+
+test('copySelectedChatsContext writes nothing to clipboard and shows error toast with actions when all resolved chats fail', async () => {
+  const chats = [
+    { id: 'chat-0', threadId: 'thread-0', title: 'Only Fail A', pinned: false },
+    { id: 'chat-1', threadId: 'thread-1', title: 'Only Fail B', pinned: false },
+  ];
+  const clipboardWrites = [];
+  let shouldFail = true;
+
+  const env = bootUserscriptHarness(chats, {
+    fetchImpl: async (url) => {
+      const urlStr = String(url);
+      if (urlStr.includes('/messages')) {
+        const match = urlStr.match(/\/threads\/([^/]+)\/messages/);
+        const threadId = match[1];
+        if (shouldFail) {
+          return { ok: false, status: 500, json: async () => ({}), clone() { return this; } };
+        }
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            messages: [{ message_id: `m-${threadId}`, sequence: 1, role: 'user', message_type: 'TEXT', content: `Recovered ${threadId}` }],
+            has_more: false,
+          }),
+          clone() { return this; },
+        };
+      }
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({ threads: [], threads_pinned: [], has_more: false }),
+        clone() { return this; },
+      };
+    },
+  });
+
+  try {
+    env.sandbox.navigator.clipboard.writeText = async (text) => { clipboardWrites.push(text); };
+    await env.sandbox.fetch('https://app.zapia.com/api/v1/threads?contact_number=1&device_id=2&user_email=a@b.c&auth_token=tok');
+
+    const panel = env.doc.querySelector('[data-zapia-manager-panel]');
+    for (const cb of panel.querySelectorAll('.zapia-manager-chat-option input[type="checkbox"]')) {
+      cb.checked = true;
+      cb.dispatchEvent({ type: 'click', bubbles: true });
+    }
+
+    panel.querySelector('.zapia-manager-copy-context').dispatchEvent({ type: 'click', bubbles: true });
+    await new Promise((resolve) => setTimeout(resolve, 60));
+
+    // Nothing written to clipboard, error toast shown with Retry failed + Copy diagnostic.
+    assert.equal(clipboardWrites.length, 0);
+    const errorToast = env.doc.querySelector('.zapia-manager-toast-error');
+    assert.ok(errorToast, 'expected error toast when all chats fail');
+    const msg = errorToast.querySelector('.zapia-manager-toast-message').textContent;
+    assert.match(msg, /Não foi possível copiar o contexto\./);
+    assert.match(msg, /"Only Fail A", "Only Fail B"/);
+    const actions = errorToast.querySelectorAll('.zapia-manager-toast-action');
+    assert.equal(actions.length, 2);
+
+    // Retry succeeds when server recovers.
+    shouldFail = false;
+    actions[0].dispatchEvent({ type: 'click', bubbles: true, preventDefault() {}, stopPropagation() {} });
+    await new Promise((resolve) => setTimeout(resolve, 60));
+    assert.equal(clipboardWrites.length, 1);
+    assert.match(clipboardWrites[0], /Recovered thread-0/);
+    assert.match(clipboardWrites[0], /Recovered thread-1/);
+  } finally {
+    env.sandbox.__zapiaManager.dispose();
+  }
+});
+
+test('copySelectedChatsContext aborts cleanly on cancelActiveOperation without writing partial output to clipboard', async () => {
+  const chats = [
+    { id: 'chat-0', threadId: 'thread-0', title: 'Fast OK', pinned: false },
+    { id: 'chat-1', threadId: 'thread-1', title: 'Fast 500', pinned: false },
+    { id: 'chat-2', threadId: 'thread-2', title: 'Slow Chat', pinned: false },
+  ];
+  const clipboardWrites = [];
+  const abortedThreads = [];
+
+  const env = bootUserscriptHarness(chats, {
+    fetchImpl: async (url, init = {}) => {
+      const urlStr = String(url);
+      if (urlStr.includes('/messages')) {
+        const match = urlStr.match(/\/threads\/([^/]+)\/messages/);
+        const threadId = match[1];
+        if (threadId === 'thread-0') {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              messages: [{ message_id: 'm-0', sequence: 1, role: 'user', message_type: 'TEXT', content: 'Done early' }],
+              has_more: false,
+            }),
+            clone() { return this; },
+          };
+        }
+        if (threadId === 'thread-1') {
+          return { ok: false, status: 500, json: async () => ({}), clone() { return this; } };
+        }
+        return new Promise((resolve, reject) => {
+          const onAbort = () => {
+            abortedThreads.push(threadId);
+            reject(new DOMException('The operation was aborted.', 'AbortError'));
+          };
+          if (init.signal?.aborted) {
+            onAbort();
+            return;
+          }
+          init.signal?.addEventListener('abort', onAbort, { once: true });
+          setTimeout(() => {
+            init.signal?.removeEventListener('abort', onAbort);
+            resolve({
+              ok: true,
+              status: 200,
+              json: async () => ({ messages: [], has_more: false }),
+              clone() { return this; },
+            });
+          }, 500);
+        });
+      }
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({ threads: [], threads_pinned: [], has_more: false }),
+        clone() { return this; },
+      };
+    },
+  });
+
+  try {
+    env.sandbox.navigator.clipboard.writeText = async (text) => { clipboardWrites.push(text); };
+    await env.sandbox.fetch('https://app.zapia.com/api/v1/threads?contact_number=1&device_id=2&user_email=a@b.c&auth_token=tok');
+
+    const panel = env.doc.querySelector('[data-zapia-manager-panel]');
+    for (const cb of panel.querySelectorAll('.zapia-manager-chat-option input[type="checkbox"]')) {
+      cb.checked = true;
+      cb.dispatchEvent({ type: 'click', bubbles: true });
+    }
+
+    const copyBtn = panel.querySelector('.zapia-manager-copy-context');
+    copyBtn.dispatchEvent({ type: 'click', bubbles: true });
+    await new Promise((resolve) => setTimeout(resolve, 25));
+
+    const cancelBtn = panel.querySelector('.zapia-manager-progress-cancel');
+    assert.ok(cancelBtn, 'expected cancel button in progress banner');
+    cancelBtn.dispatchEvent({ type: 'click', bubbles: true, preventDefault() {}, stopPropagation() {} });
+    await new Promise((resolve) => setTimeout(resolve, 40));
+
+    assert.deepEqual(abortedThreads, ['thread-2']);
+    assert.equal(clipboardWrites.length, 0);
+    assert.equal(copyBtn.textContent, 'Copiar contexto');
+    assert.equal(copyBtn.disabled, false);
+    assert.equal(env.doc.querySelector('.zapia-manager-toast-warning'), null);
+    assert.equal(env.doc.querySelector('.zapia-manager-toast-error'), null);
+  } finally {
+    env.sandbox.__zapiaManager.dispose();
+  }
+});
+
+
