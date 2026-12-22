@@ -9868,3 +9868,495 @@ test('copySelectedChatsContext aborts cleanly on cancelActiveOperation without w
     env.sandbox.__zapiaManager.dispose();
   }
 });
+
+function createBilingualHostHarness({ pathname = '/chat', docLang = '' } = {}) {
+  const harness = createUserscriptVmHarness({
+    pathname,
+    innerWidth: 1280,
+    innerHeight: 900,
+    transformSource: (src) => src.replace(
+      'window.__zapiaManager = Object.freeze({',
+      `window.__testHostSelectors = {
+        detectHostLang,
+        findNavigationContainer,
+        getNavRight,
+        getChatViewport,
+        discoverChatRows,
+        captureNativeSections,
+        collectSidebarChats,
+        getCachedComposerTop,
+        currentChatHeaderTitle,
+        getActiveChatTitleForBrowserTab,
+        chatInfoSemanticTitleEntry,
+        detectRadarOverlay,
+        radarTargetKind,
+        radarCard,
+        radarDiscardButton,
+        invalidateLayoutGeometryCache,
+      };
+      window.__zapiaManager = Object.freeze({`,
+    ),
+  });
+
+  const doc = harness.doc ?? harness.document;
+  if (doc.documentElement) {
+    doc.documentElement.lang = docLang;
+  }
+
+  function makeSemantic({
+    tag = 'flt-semantics',
+    attrs = {},
+    text = '',
+    rect = { left: 0, top: 0, right: 280, bottom: 40, width: 280, height: 40 },
+    scrollTop = 0,
+  } = {}) {
+    const el = doc.createElement(tag);
+    for (const [key, value] of Object.entries(attrs)) {
+      el.setAttribute(key, value);
+    }
+    if (text) el.textContent = text;
+    el.scrollTop = scrollTop;
+    el.getBoundingClientRect = () => ({ ...rect });
+    el.getClientRects = () => (rect.width > 0 && rect.height > 0 ? [{ ...rect }] : []);
+    return el;
+  }
+
+  return {
+    doc,
+    sandbox: harness.sandbox,
+    api: harness.sandbox.__testHostSelectors,
+    makeSemantic,
+    dispose: () => harness.dispose(),
+  };
+}
+
+test('HOST_SELECTORS centralizes bilingual en and pt-BR host labels and patterns', () => {
+  const registry = manager.HOST_SELECTORS;
+  assert.ok(registry);
+  assert.ok(registry.navigationContainer['pt-BR'].includes('Menu de navegação'));
+  assert.ok(registry.navigationContainer.en.includes('Navigation menu'));
+  assert.ok(registry.sections.pinned['pt-BR'].includes('Fixados'));
+  assert.ok(registry.sections.pinned.en.includes('Pinned'));
+  assert.ok(registry.sections.chats['pt-BR'].includes('Conversas'));
+  assert.ok(registry.sections.chats.en.includes('Chats'));
+  assert.ok(registry.composerAttachment['pt-BR'].includes('Adicionar anexo'));
+  assert.ok(registry.composerAttachment.en.includes('Add attachment'));
+  assert.ok(registry.chatInfo['pt-BR'].includes('Informações do chat'));
+  assert.ok(registry.chatInfo.en.includes('Chat info'));
+  assert.ok(registry.backButton['pt-BR'].includes('Voltar'));
+  assert.ok(registry.backButton.en.includes('Back'));
+  assert.ok(registry.radar.close['pt-BR'].includes('Fechar'));
+  assert.ok(registry.radar.close.en.includes('Close'));
+});
+
+test('navigation action, primary navigation, new chat, and unread title helpers work in English and Portuguese', () => {
+  for (const label of [
+    'New Chat',
+    'New chat',
+    'Search',
+    'Artifacts',
+    'Routines',
+    'Scheduled',
+    'Radar',
+    'Radar 4 unread',
+    'Radar 1 unread message',
+    'Connect',
+    'Connectors',
+    'Earn',
+    'Share and earn',
+    'Refer and earn',
+    'Get Zapia Pro for free',
+    'Earn Zapia Pro for free New feature available',
+  ]) {
+    assert.equal(manager.isPrimaryNavigationLabel(label), true, `expected primary nav label: ${label}`);
+    assert.equal(manager.isNavigationActionLabel(label), true, `expected nav action label: ${label}`);
+  }
+
+  for (const label of ['Pinned', 'Chats', 'Conversations', 'Open notifications', 'Zapia Logo', 'Logo Zapia']) {
+    assert.equal(manager.isNavigationActionLabel(label), true, `expected nav action label: ${label}`);
+  }
+
+  for (const chatTitle of [
+    'New chat about quarterly roadmap',
+    'Search tips for SQL',
+    'Radar alerts project',
+    'Get time back with Zapia Pro',
+    'Pinned notes summary',
+  ]) {
+    assert.equal(manager.isPrimaryNavigationLabel(chatTitle), false, `unexpected primary nav match: ${chatTitle}`);
+    assert.equal(manager.isNavigationActionLabel(chatTitle), false, `unexpected nav action match: ${chatTitle}`);
+  }
+
+  assert.equal(manager.isNewChatLabel('New Chat'), true);
+  assert.equal(manager.isNewChatLabel('New chat'), true);
+  assert.equal(manager.isNewChatLabel('Novo Chat'), true);
+  assert.equal(manager.isNewChatLabel('New chat about onboarding'), false);
+
+  assert.equal(manager.cleanChatTitle('WhatsApp group summaries 5 unread'), 'WhatsApp group summaries');
+  assert.equal(manager.cleanChatTitle('WhatsApp Assistant 1 unread'), 'WhatsApp Assistant');
+  assert.equal(manager.cleanChatTitle('Weekly sync 3 unread messages'), 'Weekly sync');
+  assert.equal(manager.cleanChatTitle('Weekly sync 1 unread message'), 'Weekly sync');
+  assert.equal(manager.cleanChatTitle('Resumos de grupos do Whatsapp 5 não lidas'), 'Resumos de grupos do Whatsapp');
+  assert.equal(manager.cleanChatTitle('Sprint 2025'), 'Sprint 2025');
+});
+
+test('suggestedTitleFromText extracts bold proposed titles in English and Portuguese without matching ordinary bold text', () => {
+  assert.equal(
+    manager.suggestedTitleFromText('Suggested title for this conversation: **[1] Q3 Planning | Product**'),
+    '[1] Q3 Planning | Product',
+  );
+  assert.equal(
+    manager.suggestedTitleFromText('I suggest renaming this chat to **Study Plan**.'),
+    'Study Plan',
+  );
+  assert.equal(
+    manager.suggestedTitleFromText('Recommended title: **"Weekly Sync"**'),
+    'Weekly Sync',
+  );
+  assert.equal(
+    manager.suggestedTitleFromText('Proposed name for this thread: **Budget Review**.'),
+    'Budget Review',
+  );
+  assert.equal(
+    manager.suggestedTitleFromText('Título sugerido para esta conversa: **[2] Roteiro de viagem**'),
+    '[2] Roteiro de viagem',
+  );
+
+  // Ordinary bold text or non-suggestion mentions must not match.
+  assert.equal(manager.suggestedTitleFromText('I updated the task title to **[1] Anything**.'), null);
+  assert.equal(manager.suggestedTitleFromText('I suggest reviewing **Chapter 4** before tomorrow.'), null);
+  assert.equal(manager.suggestedTitleFromText('Here is the **Quarterly Report** you asked for.'), null);
+  assert.equal(manager.suggestedTitleFromText('No bold: suggested title [1] Something'), null);
+});
+
+test('English and Portuguese sidebar fixtures resolve nav container, host lang, pinned bounds, and chat rows', () => {
+  for (const fixture of [
+    {
+      locale: 'en',
+      navLabel: 'Navigation menu',
+      newChat: 'New Chat',
+      logo: 'Zapia Logo',
+      notifications: 'Open notifications',
+      hover: 'More actions for Project Alpha',
+      pinnedHeader: 'Pinned',
+      chatsHeader: 'Chats',
+      pinnedRow: 'Project Alpha 2 unread',
+      pinnedExpected: 'Project Alpha',
+      regularRow: 'Weekly Sync 1 unread message',
+      regularExpected: 'Weekly Sync',
+    },
+    {
+      locale: 'pt-BR',
+      navLabel: 'Menu de navegação',
+      newChat: 'Novo Chat',
+      logo: 'Logo Zapia',
+      notifications: 'Abrir notificações',
+      hover: 'Mais ações para Projeto Alfa',
+      pinnedHeader: 'Fixados',
+      chatsHeader: 'Conversas',
+      pinnedRow: 'Projeto Alfa 2 não lidas',
+      pinnedExpected: 'Projeto Alfa',
+      regularRow: 'Alinhamento Semanal 1 não lida',
+      regularExpected: 'Alinhamento Semanal',
+    },
+  ]) {
+    const h = createBilingualHostHarness({ pathname: '/chat', docLang: '' });
+    try {
+      const nav = h.makeSemantic({
+        attrs: { role: 'navigation', 'aria-label': fixture.navLabel },
+        rect: { left: 0, top: 0, right: 280, bottom: 900, width: 280, height: 900 },
+      });
+      const logoBtn = h.makeSemantic({
+        attrs: { role: 'button' },
+        text: fixture.logo,
+        rect: { left: 12, top: 10, right: 120, bottom: 42, width: 108, height: 32 },
+      });
+      const newChatBtn = h.makeSemantic({
+        attrs: { role: 'button' },
+        text: fixture.newChat,
+        rect: { left: 12, top: 60, right: 268, bottom: 96, width: 256, height: 36 },
+      });
+      const notifBtn = h.makeSemantic({
+        attrs: { role: 'button' },
+        text: fixture.notifications,
+        rect: { left: 220, top: 10, right: 268, bottom: 42, width: 48, height: 32 },
+      });
+      const group = h.makeSemantic({
+        attrs: { role: 'group' },
+        rect: { left: 0, top: 110, right: 280, bottom: 820, width: 280, height: 710 },
+      });
+      const pinnedMarker = h.makeSemantic({
+        attrs: { role: 'button', 'aria-expanded': 'true' },
+        text: fixture.pinnedHeader,
+        rect: { left: 12, top: 120, right: 268, bottom: 150, width: 256, height: 30 },
+      });
+      const pinnedChat = h.makeSemantic({
+        attrs: { role: 'button', 'data-chat-id': 'chat-pinned' },
+        text: fixture.pinnedRow,
+        rect: { left: 12, top: 160, right: 268, bottom: 200, width: 256, height: 40 },
+      });
+      const hoverBtn = h.makeSemantic({
+        attrs: { role: 'button' },
+        text: fixture.hover,
+        rect: { left: 230, top: 164, right: 262, bottom: 196, width: 32, height: 32 },
+      });
+      const chatsMarker = h.makeSemantic({
+        attrs: { role: 'button', 'aria-expanded': 'true' },
+        text: fixture.chatsHeader,
+        rect: { left: 12, top: 220, right: 268, bottom: 250, width: 256, height: 30 },
+      });
+      const regularChat = h.makeSemantic({
+        attrs: { role: 'button', 'data-chat-id': 'chat-regular' },
+        text: fixture.regularRow,
+        rect: { left: 12, top: 260, right: 268, bottom: 300, width: 256, height: 40 },
+      });
+      const profileBtn = h.makeSemantic({
+        attrs: { role: 'button' },
+        text: 'alice@example.com',
+        rect: { left: 12, top: 840, right: 268, bottom: 880, width: 256, height: 40 },
+      });
+
+      group.append(pinnedMarker, pinnedChat, hoverBtn, chatsMarker, regularChat);
+      nav.append(logoBtn, newChatBtn, notifBtn, group, profileBtn);
+      h.doc.body.append(nav);
+
+      h.api.invalidateLayoutGeometryCache();
+      assert.equal(h.api.detectHostLang(), fixture.locale);
+      assert.equal(h.api.getNavRight(), 280);
+
+      const viewport = h.api.getChatViewport();
+      assert.equal(viewport.nav, nav);
+      assert.equal(viewport.top, 96);
+      assert.equal(viewport.bottom, 832);
+
+      const rows = h.api.discoverChatRows(viewport);
+      assert.equal(rows.length, 2);
+
+      const collected = h.api.collectSidebarChats();
+      assert.equal(collected.length, 2);
+      assert.equal(collected[0].title, fixture.pinnedExpected);
+      assert.equal(collected[0].pinned, true);
+      assert.equal(collected[1].title, fixture.regularExpected);
+      assert.equal(collected[1].pinned, false);
+    } finally {
+      h.dispose();
+    }
+  }
+});
+
+test('structural fallback locates sidebar via flt-semantics-scroll-overflow and expandable section markers without misclassifying rows', () => {
+  const h = createBilingualHostHarness({ pathname: '/chat', docLang: 'en' });
+  try {
+    const appRoot = h.makeSemantic({
+      rect: { left: 0, top: 0, right: 1280, bottom: 900, width: 1280, height: 900 },
+    });
+    const sidebar = h.makeSemantic({
+      attrs: { 'aria-label': 'Workspace Drawer' },
+      rect: { left: 0, top: 0, right: 296, bottom: 900, width: 296, height: 900 },
+    });
+    const scrollWrapper = h.makeSemantic({
+      rect: { left: 0, top: 96, right: 296, bottom: 820, width: 296, height: 724 },
+    });
+    const group = h.makeSemantic({
+      attrs: { role: 'group' },
+      rect: { left: 0, top: 96, right: 296, bottom: 820, width: 296, height: 724 },
+    });
+    const sidebarOverflow = h.makeSemantic({
+      tag: 'flt-semantics-scroll-overflow',
+      rect: { left: 0, top: -100, right: 1, bottom: 1000, width: 1, height: 1100 },
+    });
+    const firstSection = h.makeSemantic({
+      attrs: { role: 'button', 'aria-expanded': 'true' },
+      text: 'Starred',
+      rect: { left: 12, top: 110, right: 284, bottom: 140, width: 272, height: 30 },
+    });
+    const pinnedRow = h.makeSemantic({
+      attrs: { role: 'button', 'data-chat-id': 'fallback-pinned' },
+      text: 'Design Review',
+      rect: { left: 12, top: 150, right: 284, bottom: 190, width: 272, height: 40 },
+    });
+    const secondSection = h.makeSemantic({
+      attrs: { role: 'button', 'aria-expanded': 'true' },
+      text: 'All threads',
+      rect: { left: 12, top: 210, right: 284, bottom: 240, width: 272, height: 30 },
+    });
+    const normalRow = h.makeSemantic({
+      attrs: { role: 'button', 'data-chat-id': 'fallback-normal' },
+      text: 'Release Notes',
+      rect: { left: 12, top: 250, right: 284, bottom: 290, width: 272, height: 40 },
+    });
+    group.append(sidebarOverflow, firstSection, pinnedRow, secondSection, normalRow);
+    scrollWrapper.append(group);
+    sidebar.append(scrollWrapper);
+
+    // A right-hand chat scroll area must not be mistaken for the sidebar container.
+    const chatPane = h.makeSemantic({
+      rect: { left: 296, top: 0, right: 1280, bottom: 900, width: 984, height: 900 },
+    });
+    const chatOverflow = h.makeSemantic({
+      tag: 'flt-semantics-scroll-overflow',
+      rect: { left: 296, top: -50, right: 297, bottom: 950, width: 1, height: 1000 },
+    });
+    chatPane.append(chatOverflow);
+    appRoot.append(sidebar, chatPane);
+    h.doc.body.append(appRoot);
+
+    h.api.invalidateLayoutGeometryCache();
+    assert.equal(h.api.detectHostLang(), 'en');
+    assert.equal(h.api.getNavRight(), 296);
+
+    const viewport = h.api.getChatViewport();
+    assert.equal(viewport.nav, sidebar);
+
+    const collected = h.api.collectSidebarChats();
+    assert.equal(collected.length, 2);
+    assert.equal(collected[0].title, 'Design Review');
+    assert.equal(collected[0].pinned, true);
+    assert.equal(collected[1].title, 'Release Notes');
+    assert.equal(collected[1].pinned, false);
+  } finally {
+    h.dispose();
+  }
+});
+
+test('chat header, browser tab title, composer top, and chat-info title work on English and Portuguese views', () => {
+  for (const fixture of [
+    {
+      navLabel: 'Navigation menu',
+      chatInfoDesc: 'Open chat info',
+      chatInfoPrefix: 'Chat info Roadmap Q3',
+      composerLabel: 'Add attachment',
+      backLabel: 'Back',
+    },
+    {
+      navLabel: 'Menu de navegação',
+      chatInfoDesc: 'Abrir informações do chat',
+      chatInfoPrefix: 'Informações do chat Roadmap Q3',
+      composerLabel: 'Adicionar anexo',
+      backLabel: 'Voltar',
+    },
+  ]) {
+    const h = createBilingualHostHarness({ pathname: '/chat' });
+    try {
+      const nav = h.makeSemantic({
+        attrs: { role: 'navigation', 'aria-label': fixture.navLabel },
+        rect: { left: 0, top: 0, right: 280, bottom: 900, width: 280, height: 900 },
+      });
+      const headerBtn = h.makeSemantic({
+        attrs: { role: 'button', 'aria-description': fixture.chatInfoDesc },
+        text: 'Roadmap Q3',
+        rect: { left: 320, top: 10, right: 620, bottom: 52, width: 300, height: 42 },
+      });
+      const composerBtn = h.makeSemantic({
+        attrs: { role: 'button', 'aria-label': fixture.composerLabel },
+        rect: { left: 320, top: 810, right: 360, bottom: 850, width: 40, height: 40 },
+      });
+      h.doc.body.append(nav, headerBtn, composerBtn);
+
+      h.api.invalidateLayoutGeometryCache();
+      assert.equal(h.api.currentChatHeaderTitle(), 'Roadmap Q3');
+      assert.equal(h.api.getActiveChatTitleForBrowserTab(), 'Roadmap Q3');
+      assert.equal(h.api.getCachedComposerTop(), 810);
+
+      // Fallback prefix parsing when no header element matches geometry/description.
+      const fallbackBtn = h.makeSemantic({
+        attrs: { role: 'button', 'aria-label': fixture.chatInfoPrefix },
+        rect: { left: 320, top: 120, right: 620, bottom: 160, width: 300, height: 40 },
+      });
+      assert.equal(h.api.getActiveChatTitleForBrowserTab('', [fallbackBtn]), 'Roadmap Q3');
+    } finally {
+      h.dispose();
+    }
+
+    const infoHarness = createBilingualHostHarness({ pathname: '/chat-info' });
+    try {
+      const nav = infoHarness.makeSemantic({
+        attrs: { role: 'navigation', 'aria-label': fixture.navLabel },
+        rect: { left: 0, top: 0, right: 280, bottom: 900, width: 280, height: 900 },
+      });
+      const backBtn = infoHarness.makeSemantic({
+        attrs: { role: 'button' },
+        text: fixture.backLabel,
+        rect: { left: 296, top: 12, right: 344, bottom: 44, width: 48, height: 32 },
+      });
+      const titleNode = infoHarness.makeSemantic({
+        text: 'Roadmap Q3',
+        rect: { left: 360, top: 12, right: 620, bottom: 44, width: 260, height: 32 },
+      });
+      infoHarness.doc.body.append(nav, backBtn, titleNode);
+
+      infoHarness.api.invalidateLayoutGeometryCache();
+      const entry = infoHarness.api.chatInfoSemanticTitleEntry();
+      assert.ok(entry);
+      assert.equal(entry.node, titleNode);
+    } finally {
+      infoHarness.dispose();
+    }
+  }
+});
+
+test('Radar overlay detection, target classification, card lookup, and discard button work in English and Portuguese', () => {
+  for (const fixture of [
+    {
+      close: 'Close',
+      prompt: 'Tell me what to do',
+      actions: 'Radar actions',
+      header: "Today's radar",
+      card: 'Card 2 of 5',
+      discard: 'Done',
+    },
+    {
+      close: 'Fechar',
+      prompt: 'Me diga o que fazer',
+      actions: 'Ações do radar',
+      header: 'Seu radar de hoje',
+      card: 'Cartão 2 de 5',
+      discard: 'Concluído',
+    },
+  ]) {
+    const h = createBilingualHostHarness({ pathname: '/chat' });
+    try {
+      const closeBtn = h.makeSemantic({
+        attrs: { role: 'button' },
+        text: fixture.close,
+        rect: { left: 1200, top: 20, right: 1250, bottom: 60, width: 50, height: 40 },
+      });
+      const promptBtn = h.makeSemantic({
+        attrs: { role: 'button' },
+        text: fixture.prompt,
+        rect: { left: 400, top: 760, right: 880, bottom: 810, width: 480, height: 50 },
+      });
+      const actionsBtn = h.makeSemantic({
+        attrs: { role: 'button' },
+        text: fixture.actions,
+        rect: { left: 400, top: 680, right: 560, bottom: 720, width: 160, height: 40 },
+      });
+      const headerNode = h.makeSemantic({
+        text: fixture.header,
+        rect: { left: 400, top: 80, right: 880, bottom: 120, width: 480, height: 40 },
+      });
+      const cardNode = h.makeSemantic({
+        text: fixture.card,
+        rect: { left: 400, top: 180, right: 880, bottom: 620, width: 480, height: 440 },
+      });
+      const discardBtn = h.makeSemantic({
+        attrs: { role: 'button' },
+        text: fixture.discard,
+        rect: { left: 600, top: 680, right: 720, bottom: 720, width: 120, height: 40 },
+      });
+      h.doc.body.append(closeBtn, promptBtn, actionsBtn, headerNode, cardNode, discardBtn);
+
+      assert.equal(h.api.detectRadarOverlay(), true);
+      assert.equal(h.api.radarTargetKind(promptBtn), 'prompt');
+      assert.equal(h.api.radarTargetKind(closeBtn), 'close');
+      assert.equal(h.api.radarTargetKind(actionsBtn), 'radar-action');
+      assert.equal(h.api.radarTargetKind(headerNode), 'radar-header');
+      assert.equal(h.api.radarTargetKind(cardNode), 'radar-card');
+      assert.equal(h.api.radarCard(), cardNode);
+      assert.equal(h.api.radarDiscardButton(), discardBtn);
+    } finally {
+      h.dispose();
+    }
+  }
+});
+
