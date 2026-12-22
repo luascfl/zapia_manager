@@ -249,16 +249,23 @@ function parseCombinatorSequence(selector) {
   return tokens;
 }
 
-function matchesSimple(el, sel) {
+function matchesSimple(el, sel, scopeRoot = null) {
   sel = sel.trim();
   if (!sel) return false;
   if (sel.includes(':not(')) {
     const [base, ...nots] = sel.split(':not(');
-    if (base && !matchesSimple(el, base)) return false;
+    if (base && !matchesSimple(el, base, scopeRoot)) return false;
     for (const n of nots) {
-      if (matchesSimple(el, n.replace(/\)$/, ''))) return false;
+      if (matchesSimple(el, n.replace(/\)$/, ''), scopeRoot)) return false;
     }
     return true;
+  }
+  if (sel.includes(':scope')) {
+    const expectedScope = scopeRoot ?? el;
+    if (el !== expectedScope) return false;
+    const rest = sel.replace(/:scope/g, '').trim();
+    if (!rest) return true;
+    sel = rest;
   }
   const tokens = sel.match(/(#[a-zA-Z0-9_-]+|\.[a-zA-Z0-9_-]+|\[[^\]]+\]|[a-zA-Z0-9_-]+)/g) ?? [];
   if (!tokens.length) return false;
@@ -283,29 +290,30 @@ function matchesSimple(el, sel) {
   return true;
 }
 
-export function matchesSelector(el, selector) {
+export function matchesSelector(el, selector, scopeRoot = null) {
   if (!el || el.nodeType !== 1 || !selector) return false;
+  const parentForMatch = (node) => node.parentElement ?? (scopeRoot && node.parentNode === scopeRoot ? scopeRoot : null);
   return splitTopLevel(String(selector), ',').some((rawPart) => {
     const tokens = parseCombinatorSequence(rawPart.trim());
     if (!tokens.length) return false;
     let idx = tokens.length - 1;
-    if (tokens[idx].type !== 'simple' || !matchesSimple(el, tokens[idx].value)) {
+    if (tokens[idx].type !== 'simple' || !matchesSimple(el, tokens[idx].value, scopeRoot)) {
       return false;
     }
-    let cur = el.parentElement;
+    let cur = parentForMatch(el);
     idx -= 1;
     while (idx >= 1) {
       const combinator = tokens[idx].value;
       const targetSimple = tokens[idx - 1].value;
       if (combinator === '>') {
-        if (!cur || !matchesSimple(cur, targetSimple)) return false;
-        cur = cur.parentElement;
+        if (!cur || !matchesSimple(cur, targetSimple, scopeRoot)) return false;
+        cur = parentForMatch(cur);
       } else {
-        while (cur && !matchesSimple(cur, targetSimple)) {
-          cur = cur.parentElement;
+        while (cur && !matchesSimple(cur, targetSimple, scopeRoot)) {
+          cur = parentForMatch(cur);
         }
         if (!cur) return false;
-        cur = cur.parentElement;
+        cur = parentForMatch(cur);
       }
       idx -= 2;
     }
@@ -329,7 +337,7 @@ export function querySelectorAll(root, selector) {
   const walk = (node) => {
     for (const child of node.childNodes ?? []) {
       if (child && child.nodeType === 1) {
-        if (typeof child.matches === 'function' ? child.matches(selector) : matchesSelector(child, selector)) {
+        if (typeof child.matches === 'function' ? child.matches(selector, root) : matchesSelector(child, selector, root)) {
           results.push(child);
         }
         walk(child);
@@ -476,6 +484,7 @@ export class MockElement extends MockNode {
   }
 
   get textContent() {
+    this._hooks?.onTextContentRead?.(this);
     if (!this.childNodes.length) return this._textContent;
     return this.childNodes.map((n) => n.textContent).join('');
   }
@@ -625,8 +634,8 @@ export class MockElement extends MockNode {
     return false;
   }
 
-  matches(selector) {
-    return matchesSelector(this, selector);
+  matches(selector, scopeRoot = null) {
+    return matchesSelector(this, selector, scopeRoot);
   }
 
   closest(selector) {
@@ -909,11 +918,19 @@ export function createVirtualDate(getNow) {
   };
 }
 
-export function createVirtualTimers({ startTime = 1000, onScheduleTimeout = null } = {}) {
+export function createVirtualTimers({
+  startTime = 1000,
+  manualRaf = false,
+  onScheduleTimeout = null,
+  onCancelTimeout = null,
+  onScheduleRaf = null,
+  onCancelRaf = null,
+} = {}) {
   let now = startTime;
   let nextTimerId = 1;
   const timeouts = new Map();
   const intervals = new Map();
+  const frames = new Map();
 
   const setTimeout = (fn, delay = 0) => {
     const id = nextTimerId++;
@@ -924,7 +941,9 @@ export function createVirtualTimers({ startTime = 1000, onScheduleTimeout = null
   };
 
   const clearTimeout = (id) => {
-    timeouts.delete(id);
+    if (timeouts.delete(id)) {
+      onCancelTimeout?.({ id, cancelledAt: now });
+    }
   };
 
   const setInterval = (fn, delay = 0) => {
@@ -938,8 +957,36 @@ export function createVirtualTimers({ startTime = 1000, onScheduleTimeout = null
     intervals.delete(id);
   };
 
-  const requestAnimationFrame = (fn) => setTimeout(() => fn(now), 16);
-  const cancelAnimationFrame = (id) => { timeouts.delete(id); };
+  const requestAnimationFrame = manualRaf
+    ? (fn) => {
+      const id = nextTimerId++;
+      onScheduleRaf?.({ id, scheduledAt: now });
+      frames.set(id, fn);
+      return id;
+    }
+    : (fn) => {
+      const id = setTimeout(() => fn(now), 16);
+      onScheduleRaf?.({ id, scheduledAt: now });
+      return id;
+    };
+
+  const cancelAnimationFrame = manualRaf
+    ? (id) => {
+      if (frames.delete(id)) {
+        onCancelRaf?.({ id, cancelledAt: now });
+      }
+    }
+    : (id) => {
+      if (timeouts.delete(id)) {
+        onCancelRaf?.({ id, cancelledAt: now });
+      }
+    };
+
+  const flushFrames = () => {
+    const entries = [...frames.entries()];
+    frames.clear();
+    for (const [, fn] of entries) fn(now);
+  };
 
   const pickNextDue = (target) => {
     let nextDue = Infinity;
@@ -1011,12 +1058,14 @@ export function createVirtualTimers({ startTime = 1000, onScheduleTimeout = null
     getNow: () => now,
     timeouts,
     intervals,
+    frames,
     setTimeout,
     clearTimeout,
     setInterval,
     clearInterval,
     requestAnimationFrame,
     cancelAnimationFrame,
+    flushFrames,
     advanceSync,
     advanceAsync,
     flushMicrotasks,
