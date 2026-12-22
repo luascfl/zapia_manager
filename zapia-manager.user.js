@@ -1,8 +1,10 @@
 // ==UserScript==
 // @name         Zapia Manager
+// @name:pt-BR   Zapia Manager
 // @namespace    https://github.com/luascfl/userscripts
-// @version      0.5.86
+// @version      0.5.87
 // @description  Enhance Zapia's sidebar with a searchable chat catalogue, filters, selection, native actions and configurable shortcuts.
+// @description:pt-BR Melhora a barra lateral do Zapia com catálogo pesquisável de conversas, filtros, seleção, ações nativas e atalhos configuráveis.
 // @updateURL    https://raw.githubusercontent.com/luascfl/zapia_manager/main/zapia-manager.user.js
 // @downloadURL  https://raw.githubusercontent.com/luascfl/zapia_manager/main/zapia-manager.user.js
 // @match        https://app.zapia.com/chat*
@@ -17,10 +19,10 @@
 (() => {
   'use strict';
 
-  const SCRIPT_VERSION = '0.5.86';
+  const SCRIPT_VERSION = '0.5.87';
 
   const DEFAULT_PREFERENCES = Object.freeze({
-    locale: 'auto',
+    locale: 'en',
     prefixes: ['✔', '🟡'],
     view: { prioritizeAgents: false, prioritizeIds: false, hideCompleted: false, onlyUnprefixed: false, pauseAnimations: false },
     panel: { minimized: false },
@@ -84,6 +86,7 @@
       'panel.batchPrefix': '{emoji} Prefixar ({shortcut})',
       'panel.batchPrefixFirstTooltip': 'Aplicar o primeiro prefixo às conversas selecionadas',
       'panel.batchPrefixSecondTooltip': 'Aplicar o segundo prefixo às conversas selecionadas',
+      'panel.batchRemovePrefixTooltip': 'Remover o prefixo de emoji gerenciado das conversas selecionadas',
       'panel.batchDelete': 'Excluir ({shortcut})',
       'panel.batchDeleteTooltip': 'Excluir conversas selecionadas',
       'panel.clearSelection': 'Limpar seleção',
@@ -95,14 +98,56 @@
       'menu.renameTooltip': 'Renomear conversa',
       'menu.prefix': '{emoji} Prefixar',
       'menu.prefixTooltip': 'Prefixar com {emoji}',
+      'menu.removePrefix': 'Remover prefixo',
+      'menu.removePrefixTooltip': 'Remover o prefixo de emoji gerenciado desta conversa',
+      'menu.hideChat': 'Ocultar conversa',
+      'menu.hideChatTooltip': 'Ocultar esta conversa da barra lateral',
+      'menu.hiddenToast': '"{title}" ocultada. Restaure em Configurações → Conversas ocultas.',
       'menu.delete': 'Excluir',
       'menu.deleteTooltip': 'Excluir conversa',
+      'action.renaming': 'Renomeando "{title}"…',
+      'action.prefixing': 'Prefixando "{title}"…',
+      'action.deleting': 'Excluindo "{title}"…',
+      'action.opening': 'Abrindo "{title}"…',
+      'action.openingGeneric': 'Abrindo conversa…',
+      'progress.copyPage': '{chatIndex}/{totalChats}, página {page}',
+      'progress.scanning': 'Buscando conversas: {count} encontradas',
+      'progress.copying': 'Copiando {chatIndex}/{totalChats}, página {page}',
+      'progress.cancel': 'Cancelar',
+      'progress.cancelTooltip': 'Cancelar a operação atual',
+      'progress.working': 'Processando…',
+      'deleteConfirm.titleOne': 'Excluir conversa?',
+      'deleteConfirm.titleMany': 'Excluir {count} conversas selecionadas?',
+      'deleteConfirm.messageOne': 'Isso remove permanentemente esta conversa do Zapia e não pode ser desfeito.',
+      'deleteConfirm.messageMany': 'Isso remove permanentemente estas conversas do Zapia e não pode ser desfeito.',
+      'deleteConfirm.cancel': 'Cancelar',
+      'deleteConfirm.cancelTooltip': 'Cancelar exclusão',
+      'deleteConfirm.confirm': 'Excluir',
+      'deleteConfirm.confirmTooltip': 'Excluir permanentemente',
+      'deleteConfirm.currentChat': 'conversa atual',
+      'deleteConfirm.currentlyOpenChat': 'a conversa aberta no momento',
+      'deleteConfirm.shortcutScopeOne': '{shortcut} afeta a conversa aberta no momento ({target}), não a 1 conversa selecionada. Use Excluir na barra em lote para excluir conversas selecionadas.',
+      'deleteConfirm.shortcutScopeMany': '{shortcut} afeta a conversa aberta no momento ({target}), não as {count} conversas selecionadas. Use Excluir na barra em lote para excluir conversas selecionadas.',
+      'deleteConfirm.shortcutScopeToast': '{shortcut} afeta a conversa aberta. Use Excluir na barra em lote para excluir conversas selecionadas.',
+      'notifications.severityError': 'Erro',
+      'notifications.severityWarning': 'Aviso',
+      'notifications.severityInfo': 'Info',
+      'notifications.timeJustNow': 'Agora mesmo',
+      'notifications.timeMinutesAgo': 'há {count} min',
+      'notifications.timeHoursAgo': 'há {count} h',
+      'notifications.timeDaysAgo': 'há {count} d',
       'settings.title': 'Configurações',
       'settings.language': 'Idioma',
-      'settings.languageAuto': 'Padrão automático',
+      'settings.languageAuto': 'Automático',
       'settings.languagePtBr': 'Português (Brasil)',
       'settings.languageEn': 'English',
-      'settings.languageHint': 'Padrão automático ou English',
+      'settings.languageHint': 'English por padrão, Português (Brasil) ou Automático',
+      'validation.emojiOneRequired': 'O primeiro emoji de prefixo é obrigatório.',
+      'validation.emojiOneTooLong': 'O primeiro emoji de prefixo deve ter no máximo 16 caracteres.',
+      'validation.emojiTwoRequired': 'O segundo emoji de prefixo é obrigatório.',
+      'validation.emojiTwoTooLong': 'O segundo emoji de prefixo deve ter no máximo 16 caracteres.',
+      'validation.emojisMustDiffer': 'O primeiro e o segundo emoji de prefixo devem ser diferentes.',
+      'validation.shortcutUnique': 'Cada atalho deve ser único.',
       'settings.firstPrefix': 'Primeiro emoji de prefixo',
       'settings.secondPrefix': 'Segundo emoji de prefixo',
       'settings.shortcutFirstPrefix': 'Atalho: primeiro prefixo',
@@ -236,6 +281,7 @@
       'panel.batchPrefix': '{emoji} Prefix ({shortcut})',
       'panel.batchPrefixFirstTooltip': 'Apply the first prefix to selected chats',
       'panel.batchPrefixSecondTooltip': 'Apply the second prefix to selected chats',
+      'panel.batchRemovePrefixTooltip': 'Remove managed emoji prefix from selected chats',
       'panel.batchDelete': 'Delete ({shortcut})',
       'panel.batchDeleteTooltip': 'Delete selected chats',
       'panel.clearSelection': 'Clear selection',
@@ -247,14 +293,56 @@
       'menu.renameTooltip': 'Rename chat',
       'menu.prefix': '{emoji} Prefix',
       'menu.prefixTooltip': 'Prefix with {emoji}',
+      'menu.removePrefix': 'Remove prefix',
+      'menu.removePrefixTooltip': 'Remove managed emoji prefix from this chat',
+      'menu.hideChat': 'Hide chat',
+      'menu.hideChatTooltip': 'Hide this chat from the sidebar',
+      'menu.hiddenToast': 'Hidden "{title}". Restore it in Settings → Hidden chats.',
       'menu.delete': 'Delete',
       'menu.deleteTooltip': 'Delete chat',
+      'action.renaming': 'Renaming "{title}"…',
+      'action.prefixing': 'Prefixing "{title}"…',
+      'action.deleting': 'Deleting "{title}"…',
+      'action.opening': 'Opening "{title}"…',
+      'action.openingGeneric': 'Opening chat…',
+      'progress.copyPage': '{chatIndex}/{totalChats}, page {page}',
+      'progress.scanning': 'Scanning chats: {count} found',
+      'progress.copying': 'Copying {chatIndex}/{totalChats}, page {page}',
+      'progress.cancel': 'Cancel',
+      'progress.cancelTooltip': 'Cancel the current operation',
+      'progress.working': 'Working…',
+      'deleteConfirm.titleOne': 'Delete chat?',
+      'deleteConfirm.titleMany': 'Delete {count} selected chats?',
+      'deleteConfirm.messageOne': 'This permanently removes this chat from Zapia and cannot be undone.',
+      'deleteConfirm.messageMany': 'This permanently removes these chats from Zapia and cannot be undone.',
+      'deleteConfirm.cancel': 'Cancel',
+      'deleteConfirm.cancelTooltip': 'Cancel deletion',
+      'deleteConfirm.confirm': 'Delete',
+      'deleteConfirm.confirmTooltip': 'Permanently delete',
+      'deleteConfirm.currentChat': 'current chat',
+      'deleteConfirm.currentlyOpenChat': 'the currently open chat',
+      'deleteConfirm.shortcutScopeOne': '{shortcut} targets the currently open chat ({target}), not your 1 selected chat. Use Delete in the batch bar to delete selected chats.',
+      'deleteConfirm.shortcutScopeMany': '{shortcut} targets the currently open chat ({target}), not your {count} selected chats. Use Delete in the batch bar to delete selected chats.',
+      'deleteConfirm.shortcutScopeToast': '{shortcut} targets the open chat. Use Delete in the batch bar to delete selected chats.',
+      'notifications.severityError': 'Error',
+      'notifications.severityWarning': 'Warning',
+      'notifications.severityInfo': 'Info',
+      'notifications.timeJustNow': 'Just now',
+      'notifications.timeMinutesAgo': '{count}m ago',
+      'notifications.timeHoursAgo': '{count}h ago',
+      'notifications.timeDaysAgo': '{count}d ago',
       'settings.title': 'Settings',
       'settings.language': 'Language',
       'settings.languageAuto': 'Automatic',
       'settings.languagePtBr': 'Português (Brasil)',
       'settings.languageEn': 'English',
-      'settings.languageHint': 'Automatic default or Português (Brasil)',
+      'settings.languageHint': 'English default, Português (Brasil), or Automatic',
+      'validation.emojiOneRequired': 'First prefix emoji is required.',
+      'validation.emojiOneTooLong': 'First prefix emoji must be 16 characters or fewer.',
+      'validation.emojiTwoRequired': 'Second prefix emoji is required.',
+      'validation.emojiTwoTooLong': 'Second prefix emoji must be 16 characters or fewer.',
+      'validation.emojisMustDiffer': 'First and second prefix emojis must be different.',
+      'validation.shortcutUnique': 'Each shortcut must be unique.',
       'settings.firstPrefix': 'First prefix emoji',
       'settings.secondPrefix': 'Second prefix emoji',
       'settings.shortcutFirstPrefix': 'Shortcut: first prefix',
@@ -357,25 +445,25 @@
 
   function resolveLocale(preference, hostLang, browserLang) {
     if (preference === 'pt-BR' || preference === 'en') return preference;
-    return normalizeLocaleTag(hostLang) ?? normalizeLocaleTag(browserLang) ?? 'pt-BR';
+    return normalizeLocaleTag(hostLang) ?? normalizeLocaleTag(browserLang) ?? 'en';
   }
 
-  function detectHostLang() {
-    if (typeof document === 'undefined') return 'pt-BR';
-    const docLang = normalizeLocaleTag(document.documentElement?.lang);
+  function detectHostLang(doc = typeof document !== 'undefined' ? document : null) {
+    if (!doc) return null;
+    const docLang = normalizeLocaleTag(doc.documentElement?.lang || doc.documentElement?.getAttribute?.('lang'));
     if (docLang === 'pt-BR') return 'pt-BR';
-    if (document.querySelector?.('flt-semantics[aria-label="Menu de navegação"]')) return 'pt-BR';
-    return docLang ?? 'pt-BR';
+    if (doc.querySelector?.('flt-semantics[aria-label="Menu de navegação"]')) return 'pt-BR';
+    return docLang;
   }
 
-  function activeLocale() {
+  function activeLocale(doc = typeof document !== 'undefined' ? document : null) {
     const browserLang = typeof navigator !== 'undefined' ? navigator.language : '';
-    return resolveLocale(preferences.locale, detectHostLang(), browserLang);
+    return resolveLocale(preferences.locale, detectHostLang(doc), browserLang);
   }
 
   function t(key, vars = {}, locale = activeLocale()) {
-    const table = MESSAGES[locale] ?? MESSAGES['pt-BR'];
-    const template = table?.[key] ?? MESSAGES['pt-BR']?.[key] ?? key;
+    const table = MESSAGES[locale] ?? MESSAGES.en;
+    const template = table?.[key] ?? MESSAGES.en?.[key] ?? key;
     if (!vars || typeof vars !== 'object') return template;
     return template.replace(/\{([a-zA-Z0-9_]+)\}/gu, (match, name) => (
       Object.prototype.hasOwnProperty.call(vars, name) && vars[name] !== undefined
@@ -997,16 +1085,17 @@
     view = DEFAULT_PREFERENCES.view,
     searchQuery = '',
     translate = null,
+    locale = activeLocale(),
   } = {}) {
+    const localize = typeof translate === 'function'
+      ? translate
+      : (key, vars = {}) => t(key, vars, locale);
     if (batchProgress) return `${batchProgress}…`;
-    if (chatScanRunning) return translate ? translate('panel.loading') : 'Loading…';
+    if (chatScanRunning) return localize('panel.loading');
     if (selectedCount > 0) {
-      if (translate) {
-        return selectedCount === 1
-          ? translate('panel.selectedOne')
-          : translate('panel.selected', { count: selectedCount });
-      }
-      return `${selectedCount} selected`;
+      return selectedCount === 1
+        ? localize('panel.selectedOne')
+        : localize('panel.selected', { count: selectedCount });
     }
     const filterSize = activeFilters instanceof Set ? activeFilters.size : (activeFilters?.length ?? 0);
     const hasNarrowing = Boolean(
@@ -1017,9 +1106,7 @@
       || visibleCount < totalCount,
     );
     if (hasNarrowing) {
-      return translate
-        ? translate('panel.filteredCount', { shown: visibleCount, total: totalCount })
-        : `${visibleCount} of ${totalCount}`;
+      return localize('panel.filteredCount', { shown: visibleCount, total: totalCount });
     }
     return String(totalCount);
   }
@@ -1419,21 +1506,21 @@
     return kind === 'warning' || kind === 'error' ? 10000 : 4500;
   }
 
-  function deleteConfirmationSpec(titles) {
+  function deleteConfirmationSpec(titles, locale = activeLocale()) {
     const items = (Array.isArray(titles) ? titles : [titles])
       .map((title) => String(title ?? '').trim())
       .filter(Boolean);
     const count = items.length;
     if (count <= 1) {
       return {
-        title: 'Delete chat?',
-        message: 'This permanently removes this chat from Zapia and cannot be undone.',
+        title: t('deleteConfirm.titleOne', {}, locale),
+        message: t('deleteConfirm.messageOne', {}, locale),
         items,
       };
     }
     return {
-      title: `Delete ${count} selected chats?`,
-      message: 'This permanently removes these chats from Zapia and cannot be undone.',
+      title: t('deleteConfirm.titleMany', { count }, locale),
+      message: t('deleteConfirm.messageMany', {}, locale),
       items,
     };
   }
@@ -2204,25 +2291,25 @@
     });
   }
 
-  function validatePreferencesForm({ prefixes, shortcuts }) {
+  function validatePreferencesForm({ prefixes, shortcuts, locale = activeLocale() }) {
     const fieldErrors = {};
     const firstPrefix = String(prefixes?.[0] ?? '').trim();
     const secondPrefix = String(prefixes?.[1] ?? '').trim();
 
     if (!firstPrefix) {
-      fieldErrors.emojiOne = 'First prefix emoji is required.';
+      fieldErrors.emojiOne = t('validation.emojiOneRequired', {}, locale);
     } else if (firstPrefix.length > 16) {
-      fieldErrors.emojiOne = 'First prefix emoji must be 16 characters or fewer.';
+      fieldErrors.emojiOne = t('validation.emojiOneTooLong', {}, locale);
     }
 
     if (!secondPrefix) {
-      fieldErrors.emojiTwo = 'Second prefix emoji is required.';
+      fieldErrors.emojiTwo = t('validation.emojiTwoRequired', {}, locale);
     } else if (secondPrefix.length > 16) {
-      fieldErrors.emojiTwo = 'Second prefix emoji must be 16 characters or fewer.';
+      fieldErrors.emojiTwo = t('validation.emojiTwoTooLong', {}, locale);
     }
 
     if (!fieldErrors.emojiOne && !fieldErrors.emojiTwo && firstPrefix === secondPrefix) {
-      const duplicateEmojiError = 'First and second prefix emojis must be different.';
+      const duplicateEmojiError = t('validation.emojisMustDiffer', {}, locale);
       fieldErrors.emojiOne = duplicateEmojiError;
       fieldErrors.emojiTwo = duplicateEmojiError;
     }
@@ -2232,7 +2319,7 @@
 
     for (const action of actions) {
       const shortcut = shortcuts?.[action];
-      const error = shortcutValidationError(shortcut);
+      const error = shortcutValidationError(shortcut, locale);
       if (error) {
         fieldErrors[action] = error;
         continue;
@@ -2246,7 +2333,7 @@
     for (const group of actionsByLabel.values()) {
       if (group.length > 1) {
         for (const action of group) {
-          fieldErrors[action] = 'Each shortcut must be unique.';
+          fieldErrors[action] = t('validation.shortcutUnique', {}, locale);
         }
       }
     }
@@ -2742,10 +2829,14 @@
     return error;
   }
 
-  function formatCopyProgress(copyState) {
+  function formatCopyProgress(copyState, locale = activeLocale()) {
     if (!copyState || !copyState.totalChats) return '';
     const page = copyState.page > 0 ? copyState.page : 1;
-    return `${copyState.chatIndex}/${copyState.totalChats}, page ${page}`;
+    return t('progress.copyPage', {
+      chatIndex: copyState.chatIndex,
+      totalChats: copyState.totalChats,
+      page,
+    }, locale);
   }
 
   function formatProgressBanner({
@@ -2754,12 +2845,13 @@
     copyState = null,
     batchProgress = '',
     activeRowAction = null,
+    locale = activeLocale(),
   } = {}) {
     if (scanning) {
       const count = Math.max(0, Number(scanFound) || 0);
       return {
         visible: true,
-        text: `Scanning chats: ${count} found`,
+        text: t('progress.scanning', { count }, locale),
         cancelable: true,
         indeterminate: true,
         percent: null,
@@ -2771,7 +2863,7 @@
       const page = Math.max(1, Number(copyState.page) || 1);
       return {
         visible: true,
-        text: `Copying ${chatIndex}/${totalChats}, page ${page}`,
+        text: t('progress.copying', { chatIndex, totalChats, page }, locale),
         cancelable: true,
         indeterminate: false,
         percent: Math.min(100, Math.max(8, Math.round((chatIndex / totalChats) * 100))),
@@ -2861,25 +2953,40 @@
   const ERROR_TOAST_DURATION_MS = 8000;
   const COPY_FEEDBACK_DURATION_MS = 1800;
 
-  function notificationSeverityMeta(kind) {
+  function notificationSeverityMeta(kind, locale = activeLocale()) {
     if (kind === 'error') {
-      return { kind: 'error', label: 'Error', politeness: 'assertive', isAssertive: true };
+      return {
+        kind: 'error',
+        label: t('notifications.severityError', {}, locale),
+        politeness: 'assertive',
+        isAssertive: true,
+      };
     }
     if (kind === 'warning') {
-      return { kind: 'warning', label: 'Warning', politeness: 'assertive', isAssertive: true };
+      return {
+        kind: 'warning',
+        label: t('notifications.severityWarning', {}, locale),
+        politeness: 'assertive',
+        isAssertive: true,
+      };
     }
-    return { kind: 'info', label: 'Info', politeness: 'polite', isAssertive: false };
+    return {
+      kind: 'info',
+      label: t('notifications.severityInfo', {}, locale),
+      politeness: 'polite',
+      isAssertive: false,
+    };
   }
 
-  function formatNotificationTime(timestamp, nowMs = Date.now()) {
+  function formatNotificationTime(timestamp, nowMs = Date.now(), locale = activeLocale()) {
     const diffSeconds = Math.max(0, Math.floor((nowMs - timestamp) / 1000));
-    if (diffSeconds < 60) return 'Just now';
+    if (diffSeconds < 60) return t('notifications.timeJustNow', {}, locale);
     const diffMinutes = Math.floor(diffSeconds / 60);
-    if (diffMinutes < 60) return `${diffMinutes}m ago`;
+    if (diffMinutes < 60) return t('notifications.timeMinutesAgo', { count: diffMinutes }, locale);
     const diffHours = Math.floor(diffMinutes / 60);
-    if (diffHours < 24) return `${diffHours}h ago`;
+    if (diffHours < 24) return t('notifications.timeHoursAgo', { count: diffHours }, locale);
     const diffDays = Math.floor(diffHours / 24);
-    return `${diffDays}d ago`;
+    return t('notifications.timeDaysAgo', { count: diffDays }, locale);
   }
 
   function createPausableTimer(callback, delay, clock = {}) {
@@ -3702,7 +3809,7 @@
           metaRow.className = 'zapia-manager-drawer-item-meta';
           const severity = doc.createElement('span');
           severity.className = `zapia-manager-drawer-severity is-${item.kind}`;
-          severity.textContent = item.severityLabel;
+          severity.textContent = notificationSeverityMeta(item.kind).label;
           const time = doc.createElement('span');
           time.className = 'zapia-manager-drawer-time';
           time.textContent = formatNotificationTime(item.timestamp, nowMs);
@@ -4331,10 +4438,13 @@
     shouldPassThroughShortcutKey,
     shortcutFromEvent,
     shortcutValidationError,
+    DEFAULT_PREFERENCES,
     loadPreferences,
     MESSAGES,
     t,
     resolveLocale,
+    detectHostLang,
+    activeLocale,
     formatUserError,
     createCodedError,
     createAbortError,
@@ -5680,26 +5790,29 @@
   }
 
   async function confirmChatDeletion(titles, options = {}) {
-    const list = (Array.isArray(titles) ? titles : [titles])
-      .map((item) => String(item ?? '').trim())
-      .filter(Boolean);
-    const count = list.length;
-    const single = count <= 1;
-    const heading = single
-      ? 'Delete chat?'
-      : `Delete ${count} selected chats?`;
-    const description = options.description || (single
-      ? 'This permanently removes this chat from Zapia and cannot be undone.'
-      : 'This permanently removes these chats from Zapia and cannot be undone.');
+    const locale = options.locale ?? activeLocale();
+    const spec = deleteConfirmationSpec(titles, locale);
+    const count = spec.items.length;
+    const description = options.description || spec.message;
     const maxListed = 12;
     const choice = await showConfirmDialog({
-      title: heading,
+      title: spec.title,
       description,
-      items: list.slice(0, maxListed),
+      items: spec.items.slice(0, maxListed),
       itemsMoreCount: Math.max(0, count - maxListed),
       actions: [
-        { id: 'cancel', label: 'Cancel', title: 'Cancel deletion', isCancel: true },
-        { id: 'delete', label: 'Delete', title: 'Permanently delete', variant: 'danger' },
+        {
+          id: 'cancel',
+          label: t('deleteConfirm.cancel', {}, locale),
+          title: t('deleteConfirm.cancelTooltip', {}, locale),
+          isCancel: true,
+        },
+        {
+          id: 'delete',
+          label: t('deleteConfirm.confirm', {}, locale),
+          title: t('deleteConfirm.confirmTooltip', {}, locale),
+          variant: 'danger',
+        },
       ],
     });
     return choice === 'delete';
@@ -6573,21 +6686,23 @@
           || knownChats.find((chat) => chat.id === activeCatalogueId)?.title
           || '';
         if (selectedChatIds.size > 0) {
-          const targetLabel = currentTitle ? `"${currentTitle}"` : 'the currently open chat';
+          const targetLabel = currentTitle ? `"${currentTitle}"` : t('deleteConfirm.currentlyOpenChat');
           const count = selectedChatIds.size;
           const shortcut = shortcutLabel(preferences.shortcuts.delete);
-          const confirmed = await confirmChatDeletion([currentTitle || 'current chat'], {
-            description: `${shortcut} targets the currently open chat (${targetLabel}), not your ${count} selected chat${count === 1 ? '' : 's'}. Use Delete in the batch bar to delete selected chats.`,
+          const confirmed = await confirmChatDeletion([currentTitle || t('deleteConfirm.currentChat')], {
+            description: count === 1
+              ? t('deleteConfirm.shortcutScopeOne', { shortcut, target: targetLabel })
+              : t('deleteConfirm.shortcutScopeMany', { shortcut, target: targetLabel, count }),
           });
           if (!confirmed) {
             toast(
-              `${shortcut} targets the open chat. Use Delete in the batch bar to delete selected chats.`,
+              t('deleteConfirm.shortcutScopeToast', { shortcut }),
               'info',
             );
             return;
           }
         } else {
-          const confirmed = await confirmChatDeletion([currentTitle || 'current chat']);
+          const confirmed = await confirmChatDeletion([currentTitle || t('deleteConfirm.currentChat')]);
           if (!confirmed) return;
         }
       }
@@ -7553,8 +7668,9 @@
     }
 
     chatActionDepth += 1;
+    const workingLabel = t('progress.working');
     activeRowAction = chatId || label
-      ? { chatId, label: label || 'Working…', rowLabel: 'Working…' }
+      ? { chatId, label: label || workingLabel, rowLabel: workingLabel }
       : null;
     const actionCursors = new Set();
     const previousActionCursors = activeActionCursors;
@@ -8069,7 +8185,7 @@
           'the native rename action',
         );
         editAction.click();
-      }, { refresh: false, chatId: chat.id, label: `Renaming "${chat.title}"…` });
+      }, { refresh: false, chatId: chat.id, label: t('action.renaming', { title: chat.title }) });
     }, { role: 'menuitem', tabIndex: -1 });
 
     const copyContextItem = textButton(t('panel.copyContext'), t('panel.copyContextTooltip'), async () => {
@@ -8084,7 +8200,7 @@
         closeRowMenu({ restoreFocus: false });
         await runChatAction(async () => {
           await rediscoverAndApply(chat.id, `${preferences.prefixes[0]} `);
-        }, { chatId: chat.id, label: `Prefixing "${chat.title}"…` });
+        }, { chatId: chat.id, label: t('action.prefixing', { title: chat.title }) });
       },
       { role: 'menuitem', tabIndex: -1 },
     );
@@ -8096,12 +8212,12 @@
         closeRowMenu({ restoreFocus: false });
         await runChatAction(async () => {
           await rediscoverAndApply(chat.id, `${preferences.prefixes[1]} `);
-        }, { chatId: chat.id, label: `Prefixing "${chat.title}"…` });
+        }, { chatId: chat.id, label: t('action.prefixing', { title: chat.title }) });
       },
       { role: 'menuitem', tabIndex: -1 },
     );
 
-    const removePrefixItem = textButton('Remove prefix', 'Remove managed emoji prefix from this chat', async () => {
+    const removePrefixItem = textButton(t('menu.removePrefix'), t('menu.removePrefixTooltip'), async () => {
       closeRowMenu({ restoreFocus: false });
       await runChatAction(async () => {
         await rediscoverAndRemovePrefix(chat.id);
@@ -8111,10 +8227,10 @@
       removePrefixItem.disabled = true;
     }
 
-    const hideItem = textButton('Hide chat', 'Hide this chat from the sidebar', () => {
+    const hideItem = textButton(t('menu.hideChat'), t('menu.hideChatTooltip'), () => {
       closeRowMenu({ restoreFocus: true });
       hideChat(chat.id, chat.title);
-      toast(`Hidden "${chat.title}". Restore it in Settings → Hidden chats.`, 'info');
+      toast(t('menu.hiddenToast', { title: chat.title }), 'info');
     }, { role: 'menuitem', tabIndex: -1 });
 
     const deleteItem = textButton(t('menu.delete'), t('menu.deleteTooltip'), async () => {
@@ -8124,7 +8240,7 @@
       if (!confirmed) return;
       await runChatAction(async () => {
         await rediscoverAndDelete(chat.id);
-      }, { chatId: chat.id, label: `Deleting "${chat.title}"…` });
+      }, { chatId: chat.id, label: t('action.deleting', { title: chat.title }) });
     }, { role: 'menuitem', tabIndex: -1, className: 'is-danger' });
 
     activeRowMenu = rowMenuController.open({
@@ -8146,7 +8262,11 @@
         } finally {
           await scrollSidebarToTop();
         }
-      }, { refresh: false, chatId: id, label: targetChat ? `Opening "${targetChat.title}"…` : 'Opening chat…' });
+      }, {
+        refresh: false,
+        chatId: id,
+        label: targetChat ? t('action.opening', { title: targetChat.title }) : t('action.openingGeneric'),
+      });
     } catch (error) {
       if (!isUnavailableChatError(error)) throw error;
       const chat = knownChats.find((candidate) => candidate.id === id);
@@ -8761,7 +8881,7 @@
     progressRow.className = 'zapia-manager-progress-row';
     const progressText = document.createElement('span');
     progressText.className = 'zapia-manager-progress-text';
-    const progressCancel = textButton('Cancel', 'Cancel the current operation', cancelActiveOperation, {
+    const progressCancel = textButton(t('progress.cancel'), t('progress.cancelTooltip'), cancelActiveOperation, {
       className: 'zapia-manager-progress-cancel',
       focusKey: 'progress:cancel',
     });
@@ -8870,8 +8990,8 @@
       { focusKey: 'batch:prefix-1' },
     );
     const removePrefixBtn = textButton(
-      'Remove prefix',
-      'Remove managed emoji prefix from selected chats',
+      t('menu.removePrefix'),
+      t('panel.batchRemovePrefixTooltip'),
       removePrefixFromSelectedChats,
       { focusKey: 'batch:remove-prefix' },
     );
@@ -9188,6 +9308,8 @@
         const refreshLabel = t('panel.refresh');
         shell.refreshBtn.title = refreshLabel;
         shell.refreshBtn.setAttribute('aria-label', refreshLabel);
+        shell.progressCancel.textContent = t('progress.cancel');
+        shell.progressCancel.title = t('progress.cancelTooltip');
         shell.lastLocale = locale;
       }
 
@@ -9405,14 +9527,16 @@
       for (const chat of chats) {
         if (selectedChatIds.has(chat.id)) visibleSelectedCount += 1;
       }
-      const selectionBarKey = `${chats.length}|${visibleSelectedCount}|${busy}`;
+      const selectionBarKey = `${chats.length}|${visibleSelectedCount}|${busy}|${locale}`;
       if (shell.lastSelectionBarKey !== selectionBarKey) {
         const allSelected = chats.length > 0 && visibleSelectedCount === chats.length;
         const someSelected = visibleSelectedCount > 0 && visibleSelectedCount < chats.length;
         shell.selectAllCheckbox.checked = allSelected;
         shell.selectAllCheckbox.indeterminate = someSelected;
         shell.selectAllCheckbox.disabled = busy || chats.length === 0;
-        shell.selectionCount.textContent = `${visibleSelectedCount} selected`;
+        shell.selectionCount.textContent = visibleSelectedCount === 1
+          ? t('panel.selectedOne')
+          : t('panel.selected', { count: visibleSelectedCount });
         shell.lastSelectionBarKey = selectionBarKey;
       }
 
@@ -9428,6 +9552,8 @@
           shell.prefixOk.title = t('panel.batchPrefixFirstTooltip');
           shell.prefixYellow.textContent = t('menu.prefix', { emoji: preferences.prefixes[1] });
           shell.prefixYellow.title = t('panel.batchPrefixSecondTooltip');
+          shell.removePrefixBtn.textContent = t('menu.removePrefix');
+          shell.removePrefixBtn.title = t('panel.batchRemovePrefixTooltip');
           shell.removeBtn.textContent = t('menu.delete');
           shell.removeBtn.title = t('panel.batchDeleteTooltip');
           shell.clearBtn.textContent = t('panel.clearSelection');
@@ -10723,11 +10849,11 @@
     return `${(size / (1024 * 1024)).toFixed(2)} MB`;
   }
 
-  function formatBackupTimestamp(isoString) {
+  function formatBackupTimestamp(isoString, locale = activeLocale()) {
     const parsed = Date.parse(isoString);
     if (!isoString || Number.isNaN(parsed)) return String(isoString ?? '');
     try {
-      return new Date(parsed).toLocaleString();
+      return new Date(parsed).toLocaleString(locale || undefined);
     } catch {
       return String(isoString);
     }
