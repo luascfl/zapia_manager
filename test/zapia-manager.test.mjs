@@ -9152,3 +9152,132 @@ test('zero known chats after scan renders No chats found yet with working Refres
   }
 });
 
+test('Settings dialog hidden-chat restore moves focus to next Restore button, previous Restore button for last row, and Save when emptied', () => {
+  const chats = [
+    { id: 'c1', threadId: 't1', title: 'Alpha', pinned: false },
+    { id: 'c2', threadId: 't2', title: 'Beta', pinned: false },
+    { id: 'c3', threadId: 't3', title: 'Gamma', pinned: false },
+  ];
+  const env = bootUserscriptHarness(chats, {
+    setupDom: (doc) => { doc.documentElement.lang = 'en'; },
+  });
+  const clickEl = (el) => el.dispatchEvent({
+    type: 'click',
+    bubbles: true,
+    preventDefault() {},
+    stopPropagation() {},
+  });
+
+  try {
+    const panel = env.doc.querySelector('[data-zapia-manager-panel]');
+    for (const chatId of ['c1', 'c2', 'c3']) {
+      const row = [...panel.querySelectorAll('.zapia-manager-chat-option')]
+        .find((el) => el.dataset.chatId === chatId);
+      clickEl(row.querySelector('.zapia-manager-chat-menu'));
+      const hideItem = [...env.doc.querySelectorAll('.zapia-manager-row-menu button')]
+        .find((btn) => btn.textContent === 'Hide chat');
+      clickEl(hideItem);
+    }
+
+    const trigger = env.doc.querySelector('.zapia-manager-settings-trigger');
+    clickEl(trigger);
+    const dialog = env.doc.querySelector('dialog[open].zapia-manager-settings');
+    assert.ok(dialog, 'settings dialog must open');
+
+    const saveBtn = [...dialog.querySelectorAll('.zapia-manager-settings-actions button')]
+      .find((btn) => btn.textContent === 'Save');
+    assert.ok(saveBtn, 'Save button must exist in settings dialog');
+
+    const rows = [...dialog.querySelectorAll('.zapia-manager-settings-hidden-row')];
+    assert.equal(rows.length, 3);
+    const [btn0, btn1, btn2] = rows.map((r) => r.querySelector('button'));
+
+    // 1. Restoring a non-last row moves focus to the next row's Restore button.
+    btn0.focus();
+    assert.equal(env.doc.activeElement, btn0);
+    clickEl(btn0);
+    assert.equal(rows[0].isConnected, false);
+    assert.equal(env.doc.activeElement, btn1);
+    assert.equal(dialog.contains(env.doc.activeElement), true);
+
+    // 2. Restoring the last row moves focus to the previous row's Restore button.
+    btn2.focus();
+    assert.equal(env.doc.activeElement, btn2);
+    clickEl(btn2);
+    assert.equal(rows[2].isConnected, false);
+    assert.equal(env.doc.activeElement, btn1);
+    assert.equal(dialog.contains(env.doc.activeElement), true);
+
+    // 3. Restoring the final row removes hiddenSection and moves focus to Save.
+    btn1.focus();
+    assert.equal(env.doc.activeElement, btn1);
+    clickEl(btn1);
+    assert.equal(rows[1].isConnected, false);
+    assert.equal(dialog.querySelector('.zapia-manager-settings-hidden-section'), null);
+    assert.equal(env.doc.activeElement, saveBtn);
+    assert.equal(dialog.contains(env.doc.activeElement), true);
+  } finally {
+    env.sandbox.__zapiaManager.dispose();
+  }
+});
+
+test('Settings dialog hidden-chat restore keeps row mounted and preserves focus when unhideChat fails', () => {
+  const chats = [
+    { id: 'c1', threadId: 't1', title: 'Alpha', pinned: false },
+    { id: 'c2', threadId: 't2', title: 'Beta', pinned: false },
+  ];
+  const env = bootUserscriptHarness(chats, {
+    setupDom: (doc) => { doc.documentElement.lang = 'en'; },
+  });
+  const clickEl = (el) => el.dispatchEvent({
+    type: 'click',
+    bubbles: true,
+    preventDefault() {},
+    stopPropagation() {},
+  });
+
+  try {
+    const panel = env.doc.querySelector('[data-zapia-manager-panel]');
+    for (const chatId of ['c1', 'c2']) {
+      const row = [...panel.querySelectorAll('.zapia-manager-chat-option')]
+        .find((el) => el.dataset.chatId === chatId);
+      clickEl(row.querySelector('.zapia-manager-chat-menu'));
+      const hideItem = [...env.doc.querySelectorAll('.zapia-manager-row-menu button')]
+        .find((btn) => btn.textContent === 'Hide chat');
+      clickEl(hideItem);
+    }
+
+    const trigger = env.doc.querySelector('.zapia-manager-settings-trigger');
+    clickEl(trigger);
+    const dialog = env.doc.querySelector('dialog[open].zapia-manager-settings');
+    assert.ok(dialog);
+
+    const rows = [...dialog.querySelectorAll('.zapia-manager-settings-hidden-row')];
+    assert.equal(rows.length, 2);
+    const btn0 = rows[0].querySelector('button');
+
+    const origSetItem = env.sandbox.localStorage.setItem;
+    env.sandbox.localStorage.setItem = () => {
+      const err = new Error('Storage quota exceeded');
+      err.name = 'QuotaExceededError';
+      throw err;
+    };
+
+    try {
+      btn0.focus();
+      assert.equal(env.doc.activeElement, btn0);
+      clickEl(btn0);
+      assert.equal(rows[0].isConnected, true);
+      assert.equal(dialog.querySelectorAll('.zapia-manager-settings-hidden-row').length, 2);
+      assert.equal(env.doc.activeElement, btn0);
+      const alertNode = dialog.querySelector('.zapia-manager-dialog-alert');
+      assert.ok(alertNode && alertNode.textContent.trim().length > 0, 'error feedback should be announced');
+    } finally {
+      env.sandbox.localStorage.setItem = origSetItem;
+    }
+  } finally {
+    env.sandbox.__zapiaManager.dispose();
+  }
+});
+
+
