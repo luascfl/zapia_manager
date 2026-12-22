@@ -11329,3 +11329,116 @@ test('lifetime abort during an active batch throws AbortError and suppresses use
     env.sandbox.__zapiaManager.dispose();
   }
 });
+
+test('createChatRow delegates dynamic state to patchChatRow with identical DOM and normalized record state across all state combinations', () => {
+  const chats = [
+    { id: 'chat-a', title: 'Alpha', pinned: false, unread: 0, pending: false },
+  ];
+  const env = bootUserscriptHarness(chats, {
+    transformSource: (src) => src.replace(
+      'dispose: disposeRuntime,',
+      `dispose: disposeRuntime,
+      __rowTestApi: () => ({
+        createChatRow,
+        patchChatRow,
+        setEnvState: ({ activeId, workingChatId, workingLabel, selectedIds }) => {
+          activeCatalogueId = activeId;
+          activeRowAction = workingChatId ? { chatId: workingChatId, rowLabel: workingLabel } : null;
+          selectedChatIds.clear();
+          for (const id of selectedIds) selectedChatIds.add(id);
+        },
+      }),`,
+    ),
+  });
+
+  const snapshotRow = (record) => ({
+    className: record.el.className,
+    chatId: record.el.dataset.chatId,
+    pinnedDataset: record.el.dataset.pinned,
+    rowIndexDataset: record.el.dataset.rowIndex,
+    childClasses: Array.from(record.el.children, (child) => child.className),
+    selectChecked: record.select.checked,
+    selectDisabled: record.select.disabled,
+    selectAriaLabel: record.select.getAttribute('aria-label'),
+    selectFocusKey: record.select.dataset.focusKey,
+    openText: record.open.textContent,
+    openDisabled: record.open.disabled,
+    openAriaCurrent: record.open.getAttribute('aria-current'),
+    openLang: record.open.getAttribute('lang'),
+    menuTitle: record.menu.title,
+    menuAriaLabel: record.menu.getAttribute('aria-label'),
+    menuAriaHaspopup: record.menu.getAttribute('aria-haspopup'),
+    menuAriaExpanded: record.menu.getAttribute('aria-expanded'),
+    menuDisabled: record.menu.disabled,
+    statusText: record.statusEl ? record.statusEl.textContent : null,
+    spinnerLabel: record.spinner ? record.spinner.getAttribute('aria-label') : null,
+    spinnerTitle: record.spinner ? record.spinner.title : null,
+    badgeVisibleText: record.badgeVisible ? record.badgeVisible.textContent : null,
+    badgeSrText: record.badgeSr ? record.badgeSr.textContent : null,
+    recordRowIndex: record.rowIndex,
+    recordTitle: record.title,
+    recordPinned: record.pinned,
+    recordUnread: record.unread,
+    recordPending: record.pending,
+    recordSelected: record.selected,
+    recordCurrent: record.current,
+    recordWorking: record.working,
+    recordBusy: record.busy,
+    recordLocale: record.locale,
+  });
+
+  try {
+    const api = env.sandbox.__zapiaManager.__rowTestApi();
+    const cases = [
+      { current: false, isWorking: false, pinned: false, selected: false, busy: false, pending: false, unread: 0, rowIndex: 0 },
+      { current: true, isWorking: false, pinned: true, selected: true, busy: true, pending: true, unread: 1, rowIndex: 3 },
+      { current: false, isWorking: false, pinned: true, selected: false, busy: false, pending: true, unread: 120, rowIndex: 5 },
+      { current: true, isWorking: true, pinned: false, selected: true, busy: true, pending: true, unread: 7, rowIndex: 2 },
+      { current: false, isWorking: true, pinned: true, selected: false, busy: false, pending: false, unread: 0, rowIndex: 1 },
+      { current: true, isWorking: false, pinned: false, selected: false, busy: false, pending: false, unread: 5, rowIndex: 4 },
+    ];
+
+    for (const c of cases) {
+      const chat = {
+        id: 'chat-parity',
+        title: `Chat ${c.rowIndex}`,
+        pinned: c.pinned,
+        pending: c.pending,
+        unread: c.unread,
+      };
+      // Build a baseline row with opposite state, then patch it into target state
+      api.setEnvState({
+        activeId: c.current ? null : 'chat-parity',
+        workingChatId: c.isWorking ? null : 'chat-parity',
+        workingLabel: 'Deleting…',
+        selectedIds: c.selected ? [] : ['chat-parity'],
+      });
+      const patched = api.createChatRow(
+        { id: 'chat-parity', title: 'Previous title', pinned: !c.pinned, pending: !c.pending, unread: c.unread > 0 ? 0 : 9 },
+        !c.busy,
+        c.rowIndex + 10,
+      );
+
+      // Now configure target environment state and compare fresh createChatRow vs patchChatRow
+      api.setEnvState({
+        activeId: c.current ? 'chat-parity' : null,
+        workingChatId: c.isWorking ? 'chat-parity' : null,
+        workingLabel: 'Renaming…',
+        selectedIds: c.selected ? ['chat-parity'] : [],
+      });
+      api.patchChatRow(patched, chat, c.busy, c.rowIndex);
+      const fresh = api.createChatRow(chat, c.busy, c.rowIndex);
+
+      assert.deepEqual(snapshotRow(fresh), snapshotRow(patched));
+      if (c.isWorking) {
+        assert.equal(fresh.pending, false);
+        assert.equal(fresh.unread, 0);
+        assert.equal(fresh.spinner, null);
+        assert.equal(fresh.badge, null);
+        assert.ok(fresh.statusEl);
+      }
+    }
+  } finally {
+    env.sandbox.__zapiaManager.dispose();
+  }
+});
