@@ -6938,8 +6938,14 @@
             managed.announce(result.message, 'error');
             return;
           }
+          const nextTarget = row.nextElementSibling?.querySelector('button')
+            || row.previousElementSibling?.querySelector('button')
+            || null;
           row.remove();
           if (!hiddenList.children.length) hiddenSection.remove();
+          if (!focusIfAvailable(nextTarget, document)) {
+            focusIfAvailable(save, document);
+          }
         });
         row.append(label, restore);
         hiddenList.append(row);
