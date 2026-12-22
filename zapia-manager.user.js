@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Zapia Manager
 // @namespace    https://github.com/luascfl/userscripts
-// @version      0.5.90
+// @version      0.5.91
 // @description  Enhance Zapia's sidebar with a searchable chat catalogue, filters, selection, native actions and configurable shortcuts.
 // @updateURL    https://raw.githubusercontent.com/luascfl/zapia_manager/main/zapia-manager.user.js
 // @downloadURL  https://raw.githubusercontent.com/luascfl/zapia_manager/main/zapia-manager.user.js
@@ -17,7 +17,7 @@
 (() => {
   'use strict';
 
-  const SCRIPT_VERSION = '0.5.90';
+  const SCRIPT_VERSION = '0.5.91';
 
   const DEFAULT_PREFERENCES = Object.freeze({
     locale: 'auto',
@@ -47,8 +47,6 @@
       'panel.selectedOne': '1 selecionada',
       'panel.filteredCount': '{shown} de {total}',
       'panel.settingsTooltip': 'Configurações',
-      'panel.notifications': 'Notificações',
-      'panel.notificationsCount': 'Notificações ({count})',
       'panel.expand': 'Expandir painel de conversas',
       'panel.minimize': 'Minimizar painel de conversas',
       'panel.staleOne': '1 conversa não existe mais no Zapia e não pode abrir.',
@@ -123,15 +121,12 @@
       'panel.loadingChats': 'Carregando conversas…',
       'panel.noChats': 'Nenhuma conversa encontrada.',
       'panel.selectChat': 'Selecionar {title}',
-      'panel.openChat': 'Abrir {title}',
       'panel.moreActions': 'Mais ações para {title}',
       'panel.replying': 'Zapia está respondendo',
       'panel.unreadOne': '1 mensagem não lida',
       'panel.unreadMany': '{count} mensagens não lidas',
-      'panel.batchPrefix': '{emoji} Prefixar ({shortcut})',
       'panel.batchPrefixFirstTooltip': 'Aplicar o primeiro prefixo às conversas selecionadas',
       'panel.batchPrefixSecondTooltip': 'Aplicar o segundo prefixo às conversas selecionadas',
-      'panel.batchDelete': 'Excluir ({shortcut})',
       'panel.batchDeleteTooltip': 'Excluir conversas selecionadas',
       'panel.clearSelection': 'Limpar seleção',
       'panel.clearSelectionTooltip': 'Limpar seleção de conversas',
@@ -236,13 +231,8 @@
       'batch.resumeButton': 'Retomar',
       'batch.resumeTooltip': 'Retomar a ação nas conversas restantes selecionadas',
       'stale.titleNotFound': '(título não encontrado, id {shortId})',
-      'stale.more': '… e mais {count}',
-      'stale.confirmOne': '1 conversa ainda aparece no Zapia, mas não existe mais no servidor e não pode ser aberta ou excluída.{listed}\n\nRemover do cache local do Zapia neste navegador? Uma cópia de segurança ficará salva e a página será recarregada.',
-      'stale.confirmMany': '{count} conversas ainda aparecem no Zapia, mas não existem mais no servidor e não podem ser abertas ou excluídas.{listed}\n\nRemover do cache local do Zapia neste navegador? Uma cópia de segurança ficará salva e a página será recarregada.',
       'recovery.slowLoad': '"{title}" está demorando para carregar no Zapia. Aguarde um instante e tente novamente.',
       'recovery.defaultChatName': 'Esta conversa',
-      'recovery.confirmDelete': 'O Zapia não conseguiu carregar "{title}".\n\nDeseja tentar excluir esta conversa do Zapia?\n(Se não for possível excluir, ela será ocultada no Zapia Manager e os detalhes técnicos serão registrados no console.)',
-      'recovery.deleted': '"{title}" excluída.',
       'recovery.hiddenAfterFailure': 'Não foi possível excluir "{title}" no Zapia. Ela foi ocultada no Zapia Manager e os detalhes foram salvos no console.',
       'error.chatHeaderTimeout': 'Não foi possível abrir esta conversa agora. Aguarde um instante e tente novamente.',
       'error.chatNotRendered': 'Não foi possível encontrar esta conversa na barra lateral. Atualize a lista e tente novamente.',
@@ -259,8 +249,6 @@
       'error.actionInProgress': 'Aguarde a ação atual terminar antes de iniciar outra.',
       'error.noChatsSelected': 'Selecione pelo menos uma conversa.',
       'error.nativeDialogOpen': 'Conclua ou cancele a janela aberta do Zapia antes de excluir outra conversa.',
-      'error.settingsInvalidEmojis': 'Use dois emojis diferentes para os prefixos.',
-      'error.settingsInvalidShortcuts': 'Use atalhos válidos e diferentes entre si.',
       'error.cacheCleanFailed': 'Não foi possível limpar o cache local do Zapia agora. Recarregue a página e tente novamente.',
       'error.copyTitleFailed': 'Não foi possível copiar o título da conversa.',
       'error.copySelectionFailed': 'Não foi possível copiar o texto selecionado.',
@@ -274,8 +262,6 @@
       'panel.selectedOne': '1 selected',
       'panel.filteredCount': '{shown} of {total}',
       'panel.settingsTooltip': 'Settings',
-      'panel.notifications': 'Notifications',
-      'panel.notificationsCount': 'Notifications ({count})',
       'panel.expand': 'Expand chat panel',
       'panel.minimize': 'Minimize chat panel',
       'panel.staleOne': '1 chat no longer exists on Zapia and cannot open.',
@@ -350,15 +336,12 @@
       'panel.loadingChats': 'Loading chats…',
       'panel.noChats': 'No chats found.',
       'panel.selectChat': 'Select {title}',
-      'panel.openChat': 'Open {title}',
       'panel.moreActions': 'More actions for {title}',
       'panel.replying': 'Zapia is replying',
       'panel.unreadOne': '1 unread message',
       'panel.unreadMany': '{count} unread messages',
-      'panel.batchPrefix': '{emoji} Prefix ({shortcut})',
       'panel.batchPrefixFirstTooltip': 'Apply the first prefix to selected chats',
       'panel.batchPrefixSecondTooltip': 'Apply the second prefix to selected chats',
-      'panel.batchDelete': 'Delete ({shortcut})',
       'panel.batchDeleteTooltip': 'Delete selected chats',
       'panel.clearSelection': 'Clear selection',
       'panel.clearSelectionTooltip': 'Clear chat selection',
@@ -463,13 +446,8 @@
       'batch.resumeButton': 'Resume',
       'batch.resumeTooltip': 'Resume action on remaining selected chats',
       'stale.titleNotFound': '(title not found, id {shortId})',
-      'stale.more': '… and {count} more',
-      'stale.confirmOne': '1 chat is still listed by Zapia but does not exist on its servers, so it cannot open or be deleted.{listed}\n\nRemove it from the Zapia cache stored in this browser? A backup is kept in this browser\'s local storage and the page will reload.',
-      'stale.confirmMany': '{count} chats are still listed by Zapia but do not exist on its servers, so they cannot open or be deleted.{listed}\n\nRemove them from the Zapia cache stored in this browser? A backup is kept in this browser\'s local storage and the page will reload.',
       'recovery.slowLoad': '"{title}" is taking long to load in Zapia. Wait a moment and try again.',
       'recovery.defaultChatName': 'This chat',
-      'recovery.confirmDelete': 'Zapia could not load "{title}".\n\nDo you want to try deleting it from Zapia?\n(If Zapia cannot delete this chat, it will be hidden in Zapia Manager and diagnostic details will be logged in the console for Zapia support.)',
-      'recovery.deleted': 'Deleted "{title}".',
       'recovery.hiddenAfterFailure': 'Zapia could not delete "{title}". It has been hidden in Zapia Manager and diagnostic details were logged to the console.',
       'error.chatHeaderTimeout': 'Could not open this chat right now. Wait a moment and try again.',
       'error.chatNotRendered': 'Could not find this chat in the sidebar. Refresh the list and try again.',
@@ -486,8 +464,6 @@
       'error.actionInProgress': 'Wait for the current action to finish.',
       'error.noChatsSelected': 'Select at least one chat.',
       'error.nativeDialogOpen': 'Finish or cancel the open Zapia dialog before deleting another chat.',
-      'error.settingsInvalidEmojis': 'Use two different emojis for the prefixes.',
-      'error.settingsInvalidShortcuts': 'Use valid shortcuts that differ from one another.',
       'error.cacheCleanFailed': 'Could not clean the local Zapia cache right now. Reload the page and try again.',
       'error.copyTitleFailed': 'Could not copy the chat title.',
       'error.copySelectionFailed': 'Could not copy the selected text.',
@@ -556,9 +532,6 @@
     ACTION_IN_PROGRESS: 'error.actionInProgress',
     NO_CHATS_SELECTED: 'error.noChatsSelected',
     NATIVE_DIALOG_OPEN: 'error.nativeDialogOpen',
-    SETTINGS_INVALID_EMOJIS: 'error.settingsInvalidEmojis',
-    SETTINGS_INVALID_SHORTCUTS: 'error.settingsInvalidShortcuts',
-    CACHE_CLEAN_FAILED: 'error.cacheCleanFailed',
   });
 
   function formatUserError(error, locale = activeLocale()) {
