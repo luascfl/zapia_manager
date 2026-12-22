@@ -1277,8 +1277,31 @@ test('formatProgressBanner reports scan counts, per-page copy progress, batch pr
   const batch = manager.formatProgressBanner({ batchProgress: 'Prefixing 1/4' });
   assert.equal(batch.visible, true);
   assert.equal(batch.text, 'Prefixing 1/4…');
-  assert.equal(batch.cancelable, false);
+  assert.equal(batch.cancelable, true);
+  assert.equal(batch.cancelDisabled, false);
   assert.equal(batch.percent, 25);
+
+  const batchCancelingEn = manager.formatProgressBanner({
+    batchProgress: 'Prefixing 1/4',
+    batchCanceling: true,
+    locale: 'en',
+  });
+  assert.equal(batchCancelingEn.visible, true);
+  assert.equal(batchCancelingEn.text, 'Stopping after current chat (Prefixing 1/4)…');
+  assert.equal(batchCancelingEn.cancelable, true);
+  assert.equal(batchCancelingEn.cancelDisabled, true);
+  assert.equal(batchCancelingEn.percent, 25);
+
+  const batchCancelingPt = manager.formatProgressBanner({
+    batchProgress: 'Prefixando 2/4',
+    batchCanceling: true,
+    locale: 'pt-BR',
+  });
+  assert.equal(batchCancelingPt.visible, true);
+  assert.equal(batchCancelingPt.text, 'Parando após a conversa atual (Prefixando 2/4)…');
+  assert.equal(batchCancelingPt.cancelable, true);
+  assert.equal(batchCancelingPt.cancelDisabled, true);
+  assert.equal(batchCancelingPt.percent, 50);
 
   const singleRow = manager.formatProgressBanner({
     activeRowAction: { chatId: 'text:Lacan', label: 'Renaming "Lacan"…', rowLabel: 'Working…' },
@@ -10109,6 +10132,216 @@ test('copySelectedChatsContext aborts cleanly on cancelActiveOperation without w
     assert.equal(copyBtn.disabled, false);
     assert.equal(env.doc.querySelector('.zapia-manager-toast-warning'), null);
     assert.equal(env.doc.querySelector('.zapia-manager-toast-error'), null);
+  } finally {
+    env.sandbox.__zapiaManager.dispose();
+  }
+});
+
+test('summarizeBatch formats canceled runs in both en and pt-BR with completed and remaining counts', () => {
+  assert.deepEqual(
+    manager.summarizeBatch('Prefixed', 5, 2, [], 'en', { canceled: true }),
+    { kind: 'info', text: 'Canceled. Prefixed 2 of 5. 3 chats remaining.' },
+  );
+  assert.deepEqual(
+    manager.summarizeBatch('Deleted', 3, 2, [], 'en', { canceled: true }),
+    { kind: 'info', text: 'Canceled. Deleted 2 of 3. 1 chat remaining.' },
+  );
+  assert.deepEqual(
+    manager.summarizeBatch('Prefixadas', 5, 2, [], 'pt-BR', { canceled: true }),
+    { kind: 'info', text: 'Cancelado. Prefixadas 2 de 5. 3 conversas restantes.' },
+  );
+  assert.deepEqual(
+    manager.summarizeBatch('Excluídas', 3, 2, [], 'pt-BR', { canceled: true }),
+    { kind: 'info', text: 'Cancelado. Excluídas 2 de 3. 1 conversa restante.' },
+  );
+
+  const failed = [{ id: 'c2', title: 'Beta', message: 'Zapia took too long to respond.' }];
+  assert.deepEqual(
+    manager.summarizeBatch('Prefixed', 4, 1, failed, 'en', { canceled: true }),
+    {
+      kind: 'warning',
+      text: 'Canceled. Prefixed 1 of 4. 2 chats remaining. Failed: "Beta". Zapia took too long to respond.',
+    },
+  );
+  assert.deepEqual(
+    manager.summarizeBatch('Prefixadas', 3, 1, failed, 'pt-BR', { canceled: true }),
+    {
+      kind: 'warning',
+      text: 'Cancelado. Prefixadas 1 de 3. 1 conversa restante. Falha em: "Beta". Zapia took too long to respond.',
+    },
+  );
+});
+
+test('cooperative batch cancellation aborts between chats, preserves remaining selection, unlocks controls, and supports Resume', async () => {
+  const chats = [
+    { id: 'c1', threadId: 't1', title: 'Alpha', pinned: false },
+    { id: 'c2', threadId: 't2', title: 'Beta', pinned: false },
+    { id: 'c3', threadId: 't3', title: 'Gamma', pinned: false },
+    { id: 'c4', threadId: 't4', title: 'Delta', pinned: false },
+  ];
+  const env = bootUserscriptHarness(chats, {
+    setupDom: (doc) => { doc.documentElement.lang = 'en-US'; },
+    transformSource: (source) => source.replace(
+      'window.__zapiaManager = Object.freeze({',
+      `window.__batchCancelTest = {
+        runBatchAction,
+        cancelActiveOperation,
+        selectedChatIds,
+        getState: () => ({
+          batchProgress,
+          chatActionDepth,
+          batchAborted: Boolean(batchAbortController?.signal.aborted),
+          hasBatchController: Boolean(batchAbortController),
+        }),
+        getNotifications: () => notificationCenter.getHistory(),
+        getActiveToasts: () => [...document.querySelectorAll('.zapia-manager-toast')],
+      };
+      window.__zapiaManager = Object.freeze({`,
+    ),
+  });
+
+  try {
+    const hooks = env.sandbox.__batchCancelTest;
+    const panel = env.doc.querySelector('[data-zapia-manager-panel]');
+    assert.ok(panel);
+
+    for (const chat of chats) hooks.selectedChatIds.add(chat.id);
+
+    const processed = [];
+    let releaseFirstChat = null;
+    const firstChatStarted = new Promise((resolve) => {
+      releaseFirstChat = resolve;
+    });
+    let finishFirstChat = null;
+
+    const batchPromise = hooks.runBatchAction('Prefixing', 'Prefixed', async (id) => {
+      processed.push(id);
+      if (id === 'c1') {
+        releaseFirstChat();
+        await new Promise((resolve) => { finishFirstChat = resolve; });
+      }
+    });
+
+    await firstChatStarted;
+
+    // Banner is visible with Cancel enabled, and sidebar controls are locked while chatActionDepth > 0.
+    const progressBanner = panel.querySelector('.zapia-manager-progress-banner');
+    const progressText = panel.querySelector('.zapia-manager-progress-text');
+    const progressCancel = panel.querySelector('.zapia-manager-progress-cancel');
+    const refreshBtn = panel.querySelector('.zapia-manager-refresh');
+
+    assert.equal(progressBanner.hidden, false);
+    assert.equal(progressText.textContent, 'Prefixing 1/4…');
+    assert.equal(progressCancel.hidden, false);
+    assert.equal(progressCancel.disabled, false);
+    assert.equal(progressCancel.textContent, 'Cancel');
+    assert.equal(refreshBtn.disabled, true);
+    assert.equal(hooks.getState().chatActionDepth, 1);
+    assert.equal(hooks.getState().hasBatchController, true);
+    assert.equal(hooks.getState().batchAborted, false);
+
+    // Click Cancel while chat 1 is still running.
+    progressCancel.click();
+
+    assert.equal(hooks.getState().batchAborted, true);
+    assert.equal(progressBanner.hidden, false);
+    assert.equal(progressText.textContent, 'Stopping after current chat (Prefixing 1/4)…');
+    assert.equal(progressCancel.disabled, true);
+    assert.equal(progressCancel.textContent, 'Stopping…');
+    // Controls remain locked until active chat finishes.
+    assert.equal(refreshBtn.disabled, true);
+
+    // Finish the active chat cleanly.
+    finishFirstChat();
+    await batchPromise;
+
+    // Only chat 1 ran; remaining 3 chats stay selected; controls unlock and banner hides.
+    assert.deepEqual(processed, ['c1']);
+    assert.deepEqual([...hooks.selectedChatIds], ['c2', 'c3', 'c4']);
+    assert.equal(hooks.getState().batchProgress, '');
+    assert.equal(hooks.getState().chatActionDepth, 0);
+    assert.equal(hooks.getState().hasBatchController, false);
+    assert.equal(progressBanner.hidden, true);
+    assert.equal(refreshBtn.disabled, false);
+
+    // Summary toast reports completed and remaining counts and offers a working Resume button.
+    const toasts = hooks.getActiveToasts();
+    assert.ok(toasts.length >= 1);
+    const cancelToast = toasts[toasts.length - 1];
+    assert.ok(
+      cancelToast.textContent.includes('Canceled. Prefixed 1 of 4. 3 chats remaining.'),
+      `Expected canceled toast text, got: ${cancelToast.textContent}`,
+    );
+    const resumeBtn = [...cancelToast.querySelectorAll('button')].find(
+      (btn) => btn.textContent === 'Resume',
+    );
+    assert.ok(resumeBtn, 'Expected Resume action button in canceled toast');
+
+    // Click Resume to finish the remaining 3 chats.
+    resumeBtn.click();
+    await new Promise((resolve) => setTimeout(resolve, 10));
+
+    assert.deepEqual(processed, ['c1', 'c2', 'c3', 'c4']);
+    assert.equal(hooks.selectedChatIds.size, 0);
+    assert.equal(hooks.getState().chatActionDepth, 0);
+  } finally {
+    if (env.sandbox.__batchCancelTest.getState().chatActionDepth === 0) {
+      env.sandbox.__zapiaManager.dispose();
+    }
+  }
+});
+
+test('lifetime abort during an active batch throws AbortError and suppresses user-facing cancel toast', async () => {
+  const chats = [
+    { id: 'c1', threadId: 't1', title: 'Alpha', pinned: false },
+    { id: 'c2', threadId: 't2', title: 'Beta', pinned: false },
+  ];
+  const env = bootUserscriptHarness(chats, {
+    setupDom: (doc) => { doc.documentElement.lang = 'en-US'; },
+    transformSource: (source) => source.replace(
+      'window.__zapiaManager = Object.freeze({',
+      `window.__batchLifetimeTest = {
+        runBatchAction,
+        selectedChatIds,
+        abortLifetime: () => lifetime.abort(),
+        getState: () => ({
+          batchProgress,
+          chatActionDepth,
+          hasBatchController: Boolean(batchAbortController),
+        }),
+        getNotifications: () => notificationCenter.getHistory(),
+      };
+      window.__zapiaManager = Object.freeze({`,
+    ),
+  });
+
+  try {
+    const hooks = env.sandbox.__batchLifetimeTest;
+    hooks.selectedChatIds.add('c1');
+    hooks.selectedChatIds.add('c2');
+
+    let finishFirstChat = null;
+    const started = new Promise((resolve) => {
+      finishFirstChat = resolve;
+    });
+    let releaseWorker = null;
+
+    const batchPromise = hooks.runBatchAction('Deleting', 'Deleted', async (id) => {
+      if (id === 'c1') {
+        finishFirstChat();
+        await new Promise((resolve) => { releaseWorker = resolve; });
+      }
+    });
+
+    await started;
+    hooks.abortLifetime();
+    releaseWorker();
+
+    await assert.rejects(batchPromise, (err) => err?.name === 'AbortError');
+    assert.equal(hooks.getState().batchProgress, '');
+    assert.equal(hooks.getState().chatActionDepth, 0);
+    assert.equal(hooks.getState().hasBatchController, false);
+    assert.equal(hooks.getNotifications().length, 0);
   } finally {
     env.sandbox.__zapiaManager.dispose();
   }
