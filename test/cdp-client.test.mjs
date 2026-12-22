@@ -1,6 +1,13 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { connectZapiaTab } from '../scripts/cdp-client.mjs';
+import {
+  DEFAULT_ENDPOINT,
+  connectZapiaTab,
+  normalizeCdpEndpoint,
+  resolveCdpEndpoint,
+} from '../scripts/cdp-client.mjs';
+import { parseReloadArgs } from '../scripts/reload-userscript.mjs';
+import { parseSmokeArgs } from '../scripts/smoke-zapia.mjs';
 
 function createFakeWebSocketClass(onCreate = () => {}) {
   return class FakeWebSocket extends EventTarget {
@@ -200,4 +207,71 @@ test('connectZapiaTab rejects pending commands immediately on WebSocket close', 
   await assert.rejects(client.send('Runtime.evaluate', { expression: '2' }), /CDP tab disconnected\./);
 
   client.close();
+});
+
+test('resolveCdpEndpoint and connectZapiaTab respect explicit endpoint, ZAPIA_CDP_ENDPOINT, and default 9222', async () => {
+  assert.equal(resolveCdpEndpoint({ env: {} }), DEFAULT_ENDPOINT);
+  assert.equal(
+    resolveCdpEndpoint({ env: { ZAPIA_CDP_ENDPOINT: 'http://127.0.0.1:9333/' } }),
+    'http://127.0.0.1:9333',
+  );
+  assert.equal(
+    resolveCdpEndpoint({
+      endpoint: 'http://localhost:9444///',
+      env: { ZAPIA_CDP_ENDPOINT: 'http://127.0.0.1:9333' },
+    }),
+    'http://localhost:9444',
+  );
+  assert.throws(() => normalizeCdpEndpoint('ws://127.0.0.1:9222'), /Invalid CDP endpoint protocol/);
+  assert.throws(() => normalizeCdpEndpoint('not-a-url'), /Invalid CDP endpoint URL/);
+
+  const targets = [
+    { id: 'tab-1', type: 'page', url: 'https://app.zapia.com/chat', webSocketDebuggerUrl: 'ws://127.0.0.1:9333/devtools/tab-1' },
+  ];
+
+  let requestedUrl = null;
+  const envClient = await connectZapiaTab({
+    env: { ZAPIA_CDP_ENDPOINT: 'http://127.0.0.1:9333/' },
+    fetchImpl: createMockFetch(targets, (url) => {
+      requestedUrl = url;
+    }),
+    WebSocketImpl: createFakeWebSocketClass(),
+  });
+  assert.equal(requestedUrl, 'http://127.0.0.1:9333/json/list');
+  envClient.close();
+
+  const flagClient = await connectZapiaTab({
+    endpoint: 'http://127.0.0.1:9555/',
+    env: { ZAPIA_CDP_ENDPOINT: 'http://127.0.0.1:9333' },
+    fetchImpl: createMockFetch(targets, (url) => {
+      requestedUrl = url;
+    }),
+    WebSocketImpl: createFakeWebSocketClass(),
+  });
+  assert.equal(requestedUrl, 'http://127.0.0.1:9555/json/list');
+  flagClient.close();
+});
+
+test('parseReloadArgs and parseSmokeArgs parse --endpoint alongside existing flags', () => {
+  assert.deepEqual(
+    parseReloadArgs(['--endpoint', 'http://127.0.0.1:9333', '--target', 'abc', '--migrate']),
+    { endpoint: 'http://127.0.0.1:9333', targetId: 'abc', migrate: true },
+  );
+  assert.deepEqual(
+    parseReloadArgs(['--endpoint=http://localhost:9444']),
+    { endpoint: 'http://localhost:9444', targetId: null, migrate: false },
+  );
+  assert.throws(() => parseReloadArgs(['--endpoint']), /Usage:/);
+  assert.throws(() => parseReloadArgs(['--bogus']), /Usage:/);
+
+  assert.deepEqual(
+    parseSmokeArgs(['--endpoint', 'http://127.0.0.1:9333', '--target', 'tab-9', '--version', '0.5.86']),
+    { endpoint: 'http://127.0.0.1:9333', targetId: 'tab-9', expectedVersion: '0.5.86' },
+  );
+  assert.deepEqual(
+    parseSmokeArgs(['--endpoint=http://localhost:9444', '--version=1.2.3']),
+    { endpoint: 'http://localhost:9444', targetId: null, expectedVersion: '1.2.3' },
+  );
+  assert.throws(() => parseSmokeArgs(['--endpoint']), /Usage:/);
+  assert.throws(() => parseSmokeArgs(['--unknown']), /Usage:/);
 });

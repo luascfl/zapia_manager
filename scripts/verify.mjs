@@ -93,6 +93,9 @@ export function runVerify({ rootDir = DEFAULT_ROOT_DIR, stdio = 'inherit' } = {}
   }
 
   runCommand(process.execPath, ['scripts/check-version.mjs'], { cwd, stdio });
+  if (existsSync(join(cwd, 'scripts/check-hygiene.mjs'))) {
+    runCommand(process.execPath, ['scripts/check-hygiene.mjs'], { cwd, stdio });
+  }
   runCommand(process.execPath, ['--test', ...discovered.testFiles], { cwd, stdio });
 
   return discovered;

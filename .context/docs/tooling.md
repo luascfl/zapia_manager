@@ -1,88 +1,58 @@
 ---
 type: doc
 name: tooling
-description: Scripts, IDE settings, automation, and developer productivity tips
+description: Scripts, git hooks, CDP helpers, and developer workflow commands for Zapia Manager
 category: tooling
 generated: 2026-09-06
-status: unfilled
-scaffoldVersion: "2.0.0"
+status: curated
 ---
 ## Tooling & Productivity Guide
 
-This guide covers the tools, scripts, and configurations that make development efficient.
-
-Following these setup recommendations ensures a consistent development experience across the team.
+Zapia Manager is a strictly zero-dependency repository. There is no `package.json`, no third-party package install, and no build or bundling step.
 
 ## Required Tooling
 
-**Runtime**:
-- Node.js (v18+ recommended)
-- npm / yarn / pnpm
+- **Node.js 22+**: Required for the built-in test runner (`node --test`), native global `WebSocket` used by CDP helpers, and `node --check` syntax validation.
+- **Git**: Used for version control and repository-local hooks via `.githooks/`.
+- **Optional (live browser checks)**: Chrome or Chromium started with `--remote-debugging-port=9222` (or a custom port).
 
-**Version Management** (recommended):
-- [nvm](https://github.com/nvm-sh/nvm) for Node.js version management
-- `.nvmrc` file specifies project Node version
+## Local Setup & Pre-commit Hooks
 
-**Installation**:
-```bash
-# Using nvm (recommended)
-nvm install
-nvm use
+Run the idempotent setup script once per clone to verify Node.js 22+, set `git config core.hooksPath .githooks`, and optionally configure a custom CDP endpoint:
 
-# Install dependencies
-npm install
+```sh
+node scripts/setup-dev.mjs
+# Non-interactive mode for scripted environments:
+node scripts/setup-dev.mjs --non-interactive
 ```
 
-## Recommended Automation
+When enabled, `.githooks/pre-commit` automatically runs `node scripts/check-hygiene.mjs` and `node scripts/verify.mjs` before every commit.
 
-**Pre-commit Hooks**:
-The project uses [husky](https://typicode.github.io/husky/) for git hooks:
-- Pre-commit: Runs linting and type checking
-- Commit message: Validates commit message format
+## Repository Scripts
 
-**Code Quality Commands**:
-```bash
-npm run lint          # Check code style
-npm run lint:fix      # Auto-fix style issues
-npm run format        # Format code with Prettier
-npm run typecheck     # TypeScript type checking
+| Script | Purpose |
+| --- | --- |
+| `node scripts/setup-dev.mjs` | Idempotent developer setup (Node.js version check, `.githooks` activation, optional CDP endpoint config and connectivity probe). |
+| `node scripts/verify.mjs` | Full CI-equivalent verification: `bash -n .githooks/pre-commit`, `node --check` across the userscript/scripts/tests, `check-version.mjs`, `check-hygiene.mjs`, and `node --test test/*.test.mjs`. |
+| `node scripts/check-version.mjs` | Verifies that `// @version` in `zapia-manager.user.js` matches `const SCRIPT_VERSION`. |
+| `node scripts/check-hygiene.mjs` | Fails fast if tracked files contain personal filesystem paths, private tool references, fictional package-manager commands, or unfilled doc templates. |
+| `node scripts/bump-version.mjs` | Increments the patch version in both `// @version` and `SCRIPT_VERSION`. |
+| `node scripts/reload-userscript.mjs` | Hot-replaces `zapia-manager.user.js` in an open authenticated Zapia CDP tab without reloading the page. Supports `--endpoint URL`, `--target ID`, and `--migrate`. |
+| `node scripts/smoke-zapia.mjs` | Runs non-destructive runtime and layout assertions against an open authenticated `/chat` tab. Supports `--endpoint URL`, `--target ID`, and `--version X.Y.Z`. |
+
+## CDP Endpoint Configuration
+
+Both `scripts/reload-userscript.mjs` and `scripts/smoke-zapia.mjs` default to `http://127.0.0.1:9222`. Override the endpoint in either of two ways (`--endpoint` takes precedence):
+
+```sh
+# Per-command flag
+node scripts/smoke-zapia.mjs --endpoint http://127.0.0.1:9333
+
+# Environment variable (or via Node 22 --env-file=.env)
+ZAPIA_CDP_ENDPOINT=http://127.0.0.1:9333 node scripts/reload-userscript.mjs
 ```
-
-**Watch Mode**:
-```bash
-npm run dev           # Development with hot reload
-npm run test:watch    # Tests in watch mode
-```
-
-## IDE / Editor Setup
-
-**VS Code Recommended Extensions**:
-- ESLint — Inline linting
-- Prettier — Code formatting
-- TypeScript + JavaScript Language Features — IntelliSense
-- Error Lens — Inline error highlighting
-
-**Workspace Settings**:
-The `.vscode/` folder contains shared settings:
-- `settings.json` — Editor configuration
-- `extensions.json` — Recommended extensions
-- `launch.json` — Debug configurations
-
-## Productivity Tips
-
-**Useful Aliases**:
-```bash
-alias nr='npm run'
-alias nrd='npm run dev'
-alias nrt='npm run test'
-```
-
-**Quick Commands**:
-- `npm run build && npm run test` — Full verification before PR
-- `npm run clean` — Clear build artifacts and caches
 
 ## Related Resources
 
-<!-- Link to related documents for cross-navigation. -->
-
 - [development-workflow.md](./development-workflow.md)
+- [testing-strategy.md](./testing-strategy.md)
