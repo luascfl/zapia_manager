@@ -161,7 +161,18 @@
       'batch.summaryOne': '{pastTense} 1 conversa.',
       'batch.summaryMany': '{pastTense} {count} conversas.',
       'batch.summaryFailed': '{pastTense} {done} de {total}. Falha em: {names}{more}. {reason}',
+      'batch.summaryCanceledOne': 'Cancelado. {pastTense} {done} de {total}. 1 conversa restante.',
+      'batch.summaryCanceledMany': 'Cancelado. {pastTense} {done} de {total}. {remaining} conversas restantes.',
+      'batch.summaryCanceledFailedOne': 'Cancelado. {pastTense} {done} de {total}. 1 conversa restante. Falha em: {names}{more}. {reason}',
+      'batch.summaryCanceledFailedMany': 'Cancelado. {pastTense} {done} de {total}. {remaining} conversas restantes. Falha em: {names}{more}. {reason}',
       'batch.moreFailed': ' e mais {count}',
+      'batch.cancelButton': 'Cancelar',
+      'batch.cancelTooltip': 'Cancelar a operação atual',
+      'batch.stoppingButton': 'Parando…',
+      'batch.stoppingTooltip': 'Aguardando a conversa atual terminar para cancelar',
+      'batch.stoppingBanner': 'Parando após a conversa atual ({progress})…',
+      'batch.resumeButton': 'Retomar',
+      'batch.resumeTooltip': 'Retomar a ação nas conversas restantes selecionadas',
       'stale.titleNotFound': '(título não encontrado, id {shortId})',
       'stale.more': '… e mais {count}',
       'stale.confirmOne': '1 conversa ainda aparece no Zapia, mas não existe mais no servidor e não pode ser aberta ou excluída.{listed}\n\nRemover do cache local do Zapia neste navegador? Uma cópia de segurança ficará salva e a página será recarregada.',
@@ -313,7 +324,18 @@
       'batch.summaryOne': '{pastTense} 1 chat.',
       'batch.summaryMany': '{pastTense} {count} chats.',
       'batch.summaryFailed': '{pastTense} {done} of {total}. Failed: {names}{more}. {reason}',
+      'batch.summaryCanceledOne': 'Canceled. {pastTense} {done} of {total}. 1 chat remaining.',
+      'batch.summaryCanceledMany': 'Canceled. {pastTense} {done} of {total}. {remaining} chats remaining.',
+      'batch.summaryCanceledFailedOne': 'Canceled. {pastTense} {done} of {total}. 1 chat remaining. Failed: {names}{more}. {reason}',
+      'batch.summaryCanceledFailedMany': 'Canceled. {pastTense} {done} of {total}. {remaining} chats remaining. Failed: {names}{more}. {reason}',
       'batch.moreFailed': ' and {count} more',
+      'batch.cancelButton': 'Cancel',
+      'batch.cancelTooltip': 'Cancel the current operation',
+      'batch.stoppingButton': 'Stopping…',
+      'batch.stoppingTooltip': 'Waiting for the current chat to finish before stopping',
+      'batch.stoppingBanner': 'Stopping after current chat ({progress})…',
+      'batch.resumeButton': 'Resume',
+      'batch.resumeTooltip': 'Resume action on remaining selected chats',
       'stale.titleNotFound': '(title not found, id {shortId})',
       'stale.more': '… and {count} more',
       'stale.confirmOne': '1 chat is still listed by Zapia but does not exist on its servers, so it cannot open or be deleted.{listed}\n\nRemove it from the Zapia cache stored in this browser? A backup is kept in this browser\'s local storage and the page will reload.',
@@ -2753,7 +2775,9 @@
     scanFound = 0,
     copyState = null,
     batchProgress = '',
+    batchCanceling = false,
     activeRowAction = null,
+    locale = 'en',
   } = {}) {
     if (scanning) {
       const count = Math.max(0, Number(scanFound) || 0);
@@ -2782,10 +2806,14 @@
       const percent = match && Number(match[2]) > 0
         ? Math.min(100, Math.max(8, Math.round((Number(match[1]) / Number(match[2])) * 100)))
         : null;
+      const canceling = Boolean(batchCanceling);
       return {
         visible: true,
-        text: `${batchProgress}…`,
-        cancelable: false,
+        text: canceling
+          ? t('batch.stoppingBanner', { progress: batchProgress }, locale)
+          : `${batchProgress}…`,
+        cancelable: true,
+        cancelDisabled: canceling,
         indeterminate: percent === null,
         percent,
       };
@@ -4664,6 +4692,7 @@
     lifetime.abort();
     scanAbortController?.abort();
     copyAbortController?.abort();
+    batchAbortController?.abort();
     closeRowMenu();
     threadCachePool.closeAll();
     sidebarWheelGuardAttached = false;
@@ -7118,6 +7147,7 @@
   let scanFoundCount = 0;
   let scanAbortController = null;
   let copyAbortController = null;
+  let batchAbortController = null;
   let copyState = null;
   let activeRowAction = null;
   let isSearchComposing = false;
@@ -7431,6 +7461,11 @@
     }
     if (copyAbortController) {
       copyAbortController.abort();
+      return;
+    }
+    if (batchAbortController) {
+      batchAbortController.abort();
+      updateBatchProgress();
     }
   }
 
@@ -7585,17 +7620,60 @@
   }
 
   // Summary of a batch of per-chat actions; failures are listed instead of aborting the batch.
-  function summarizeBatch(pastTense, total, done, failed, locale = 'en') {
+  function summarizeBatch(pastTense, total, done, failed, locale = 'en', options = {}) {
+    let resolvedLocale = locale;
+    let resolvedOptions = options;
+    if (locale && typeof locale === 'object') {
+      resolvedOptions = locale;
+      resolvedLocale = locale.locale ?? 'en';
+    }
+    const canceled = Boolean(resolvedOptions?.canceled);
+    const remaining = Math.max(0, total - done - failed.length);
+
+    if (canceled) {
+      if (!failed.length) {
+        return {
+          kind: 'info',
+          text: remaining === 1
+            ? t('batch.summaryCanceledOne', { pastTense, done, total }, resolvedLocale)
+            : t('batch.summaryCanceledMany', { pastTense, done, total, remaining }, resolvedLocale),
+        };
+      }
+      const names = failed.slice(0, 3).map((item) => `"${item.title}"`).join(', ');
+      const more = failed.length > 3 ? t('batch.moreFailed', { count: failed.length - 3 }, resolvedLocale) : '';
+      return {
+        kind: 'warning',
+        text: remaining === 1
+          ? t('batch.summaryCanceledFailedOne', {
+            pastTense,
+            done,
+            total,
+            names,
+            more,
+            reason: failed[0].message,
+          }, resolvedLocale)
+          : t('batch.summaryCanceledFailedMany', {
+            pastTense,
+            done,
+            total,
+            remaining,
+            names,
+            more,
+            reason: failed[0].message,
+          }, resolvedLocale),
+      };
+    }
+
     if (!failed.length) {
       return {
         kind: 'info',
         text: done === 1
-          ? t('batch.summaryOne', { pastTense }, locale)
-          : t('batch.summaryMany', { pastTense, count: done }, locale),
+          ? t('batch.summaryOne', { pastTense }, resolvedLocale)
+          : t('batch.summaryMany', { pastTense, count: done }, resolvedLocale),
       };
     }
     const names = failed.slice(0, 3).map((item) => `"${item.title}"`).join(', ');
-    const more = failed.length > 3 ? t('batch.moreFailed', { count: failed.length - 3 }, locale) : '';
+    const more = failed.length > 3 ? t('batch.moreFailed', { count: failed.length - 3 }, resolvedLocale) : '';
     return {
       kind: done ? 'warning' : 'error',
       text: t('batch.summaryFailed', {
@@ -7605,7 +7683,7 @@
         names,
         more,
         reason: failed[0].message,
-      }, locale),
+      }, resolvedLocale),
     };
   }
 
@@ -7617,81 +7695,125 @@
       throw createCodedError('NO_CHATS_SELECTED', 'Select at least one chat.');
     }
     const ids = [...deletionQueue];
-    const affectedThreadIds = ids
-      .map((id) => {
-        const chat = knownChats.find((candidate) => candidate.id === id);
-        return chat?.threadId ?? (chat ? threadIdsForTitle(chat.title)[0] : null);
-      })
-      .filter(Boolean);
+    const threadIdByChatId = new Map();
+    const affectedThreadIds = [];
+    for (const id of ids) {
+      const chat = knownChats.find((candidate) => candidate.id === id);
+      const threadId = chat?.threadId ?? (chat ? threadIdsForTitle(chat.title)[0] : null);
+      if (threadId) {
+        threadIdByChatId.set(id, threadId);
+        affectedThreadIds.push(threadId);
+      }
+    }
+    const { controller: batchController, cleanup } = createLinkedAbortController();
+    batchAbortController = batchController;
     const failed = [];
+    const completedThreadIds = [];
     let done = 0;
+    let canceled = false;
 
     try {
       await runChatAction(async () => {
-        for (const [index, id] of ids.entries()) {
-          batchProgress = `${verb} ${index + 1}/${ids.length}`;
-          updateBatchProgress();
-          try {
-            await worker(id);
-            selectedChatIds.delete(id);
-            done += 1;
-          } catch (error) {
-            if (error?.name === 'AbortError') throw error;
-            console.error('[Zapia Manager] Batch action failed for chat:', {
-              id,
-              code: error?.code ?? null,
-              message: error?.message ?? String(error),
-              details: error?.details ?? null,
-              error,
-            });
-            failed.push({
-              id,
-              title: knownChats.find((chat) => chat.id === id)?.title ?? id,
-              message: formatUserError(error),
-            });
-            // A confirmation left open would block every following chat.
-            if (nativeDeleteDialogOpen()) break;
+        try {
+          for (const [index, id] of ids.entries()) {
+            if (batchController.signal.aborted) {
+              if (lifetime.signal.aborted) {
+                throw batchController.signal.reason ?? createAbortError('Batch action canceled.');
+              }
+              canceled = true;
+              break;
+            }
+            batchProgress = `${verb} ${index + 1}/${ids.length}`;
+            updateBatchProgress();
+            try {
+              await worker(id);
+              selectedChatIds.delete(id);
+              done += 1;
+              const threadId = threadIdByChatId.get(id);
+              if (threadId) completedThreadIds.push(threadId);
+            } catch (error) {
+              if (error?.name === 'AbortError') throw error;
+              console.error('[Zapia Manager] Batch action failed for chat:', {
+                id,
+                code: error?.code ?? null,
+                message: error?.message ?? String(error),
+                details: error?.details ?? null,
+                error,
+              });
+              failed.push({
+                id,
+                title: knownChats.find((chat) => chat.id === id)?.title ?? id,
+                message: formatUserError(error),
+              });
+              // A confirmation left open would block every following chat.
+              if (nativeDeleteDialogOpen()) break;
+            }
           }
+          if (!canceled && batchController.signal.aborted) {
+            if (lifetime.signal.aborted) {
+              throw batchController.signal.reason ?? createAbortError('Batch action canceled.');
+            }
+            canceled = done + failed.length < ids.length;
+          }
+        } finally {
+          batchProgress = '';
         }
       }, { refresh: false });
     } finally {
+      cleanup();
+      if (batchAbortController === batchController) {
+        batchAbortController = null;
+      }
       batchProgress = '';
       deletionQueue = [];
     }
 
-    const cursors = pageCursorsForThreadIds(threadPages, affectedThreadIds);
-    refreshAfterAction({ targetCursors: cursors.length ? cursors : null });
-    const result = summarizeBatch(pastTense, ids.length, done, failed, activeLocale());
-    const toastOptions = failed.length
-      ? {
-        actions: [
-          {
-            label: 'Retry',
-            title: `Retry ${verb.toLowerCase()} failed chats`,
-            tone: 'warning',
-            dismissOnClick: true,
-            onClick: () => runBatchAction(verb, pastTense, worker),
-          },
-          {
-            label: 'Copy diagnostic',
-            title: 'Copy batch failure diagnostic report',
-            onClick: async () => {
-              const report = {
-                timestamp: new Date().toISOString(),
-                action: verb,
-                total: ids.length,
-                done,
-                failed,
-                currentUrl: location.href,
-                userAgent: navigator.userAgent,
-              };
-              await writeClipboardText(JSON.stringify(report, null, 2));
-              toast('Copied diagnostic report to clipboard.', 'info');
-            },
-          },
-        ],
-      }
-      : {};
+    const refreshThreadIds = canceled ? completedThreadIds : affectedThreadIds;
+    if (!canceled || done > 0) {
+      const cursors = pageCursorsForThreadIds(threadPages, refreshThreadIds);
+      refreshAfterAction({ targetCursors: cursors.length ? cursors : null });
+    }
+    const locale = activeLocale();
+    const remaining = Math.max(0, ids.length - done - failed.length);
+    const result = summarizeBatch(pastTense, ids.length, done, failed, locale, { canceled });
+    const actions = [];
+    if (canceled && remaining > 0) {
+      actions.push({
+        label: t('batch.resumeButton', {}, locale),
+        title: t('batch.resumeTooltip', {}, locale),
+        tone: 'info',
+        dismissOnClick: true,
+        onClick: () => runBatchAction(verb, pastTense, worker),
+      });
+    } else if (failed.length) {
+      actions.push({
+        label: 'Retry',
+        title: `Retry ${verb.toLowerCase()} failed chats`,
+        tone: 'warning',
+        dismissOnClick: true,
+        onClick: () => runBatchAction(verb, pastTense, worker),
+      });
+    }
+    if (failed.length) {
+      actions.push({
+        label: 'Copy diagnostic',
+        title: 'Copy batch failure diagnostic report',
+        onClick: async () => {
+          const report = {
+            timestamp: new Date().toISOString(),
+            action: verb,
+            total: ids.length,
+            done,
+            failed,
+            currentUrl: location.href,
+            userAgent: navigator.userAgent,
+          };
+          await writeClipboardText(JSON.stringify(report, null, 2));
+          toast('Copied diagnostic report to clipboard.', 'info');
+        },
+      });
+    }
+    const toastOptions = actions.length ? { actions } : {};
     toast(result.text, result.kind, toastOptions);
     mountControls();
   }
@@ -8592,14 +8714,25 @@
 
   function syncProgressBanner(shell) {
     if (!shell?.progressBanner) return;
+    const locale = activeLocale();
+    const batchCanceling = Boolean(batchAbortController?.signal.aborted && !lifetime.signal.aborted);
     const banner = formatProgressBanner({
       scanning: chatScanRunning,
       scanFound: scanFoundCount,
       copyState,
       batchProgress,
+      batchCanceling,
       activeRowAction,
+      locale,
     });
-    const bannerKey = `${banner.visible}|${banner.text}|${banner.cancelable}|${banner.indeterminate}|${banner.percent ?? ''}`;
+    const cancelDisabled = Boolean(banner.cancelDisabled);
+    const cancelLabel = cancelDisabled
+      ? t('batch.stoppingButton', {}, locale)
+      : t('batch.cancelButton', {}, locale);
+    const cancelTitle = cancelDisabled
+      ? t('batch.stoppingTooltip', {}, locale)
+      : t('batch.cancelTooltip', {}, locale);
+    const bannerKey = `${banner.visible}|${banner.text}|${banner.cancelable}|${cancelDisabled}|${cancelLabel}|${banner.indeterminate}|${banner.percent ?? ''}`;
     if (shell.lastBannerKey === bannerKey) return;
     shell.lastBannerKey = bannerKey;
     shell.progressBanner.hidden = !banner.visible;
@@ -8608,7 +8741,13 @@
         shell.progressText.textContent = banner.text;
       }
       shell.progressCancel.hidden = !banner.cancelable;
-      shell.progressCancel.disabled = false;
+      shell.progressCancel.disabled = cancelDisabled;
+      if (shell.progressCancel.textContent !== cancelLabel) {
+        shell.progressCancel.textContent = cancelLabel;
+      }
+      if (shell.progressCancel.title !== cancelTitle) {
+        shell.progressCancel.title = cancelTitle;
+      }
       shell.progressBar.classList.toggle('is-indeterminate', banner.indeterminate);
       shell.progressBar.style.width = banner.percent === null ? '' : `${banner.percent}%`;
     }
