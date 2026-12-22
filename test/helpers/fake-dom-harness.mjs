@@ -103,6 +103,34 @@ export class MockNode {
     return idx >= 0 ? (this.parentNode.childNodes[idx + 1] ?? null) : null;
   }
 
+  get previousSibling() {
+    if (!this.parentNode) return null;
+    const idx = this.parentNode.childNodes.indexOf(this);
+    return idx > 0 ? (this.parentNode.childNodes[idx - 1] ?? null) : null;
+  }
+
+  get nextElementSibling() {
+    if (!this.parentNode) return null;
+    const siblings = this.parentNode.childNodes;
+    const idx = siblings.indexOf(this);
+    if (idx < 0) return null;
+    for (let i = idx + 1; i < siblings.length; i += 1) {
+      if (siblings[i]?.nodeType === 1) return siblings[i];
+    }
+    return null;
+  }
+
+  get previousElementSibling() {
+    if (!this.parentNode) return null;
+    const siblings = this.parentNode.childNodes;
+    const idx = siblings.indexOf(this);
+    if (idx <= 0) return null;
+    for (let i = idx - 1; i >= 0; i -= 1) {
+      if (siblings[i]?.nodeType === 1) return siblings[i];
+    }
+    return null;
+  }
+
   remove() {
     this._hooks?.onWrite?.();
     if (!this.parentNode) {
