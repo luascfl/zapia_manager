@@ -27,25 +27,8 @@ jobs:
         with:
           node-version: '22'
 
-      - name: Syntax check
-        run: |
-          bash -n .githooks/pre-commit
-          node --check zapia-manager.user.js
-          node --check scripts/bump-version.mjs
-          node --check scripts/cdp-client.mjs
-          node --check scripts/check-version.mjs
-          node --check scripts/reload-userscript.mjs
-          node --check scripts/smoke-zapia.mjs
-          node --check test/bump-version.test.mjs
-          node --check test/cdp-client.test.mjs
-          node --check test/helpers/fake-dom-harness.mjs
-          node --check test/zapia-manager.test.mjs
-
-      - name: Verify userscript version consistency
-        run: node scripts/check-version.mjs
-
-      - name: Run unit tests
-        run: node --test test/zapia-manager.test.mjs test/cdp-client.test.mjs test/bump-version.test.mjs
+      - name: Run verification suite
+        run: node scripts/verify.mjs
 
   bump:
     needs: verify
