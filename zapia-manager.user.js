@@ -1,8 +1,10 @@
 // ==UserScript==
 // @name         Zapia Manager
+// @name:pt-BR   Zapia Manager
 // @namespace    https://github.com/luascfl/userscripts
 // @version      0.5.96
 // @description  Enhance Zapia's sidebar with a searchable chat catalogue, filters, selection, native actions and configurable shortcuts.
+// @description:pt-BR Melhora a barra lateral do Zapia com catálogo pesquisável de conversas, filtros, seleção, ações nativas e atalhos configuráveis.
 // @updateURL    https://raw.githubusercontent.com/luascfl/zapia_manager/main/zapia-manager.user.js
 // @downloadURL  https://raw.githubusercontent.com/luascfl/zapia_manager/main/zapia-manager.user.js
 // @match        https://app.zapia.com/chat*
@@ -20,7 +22,7 @@
   const SCRIPT_VERSION = '0.5.96';
 
   const DEFAULT_PREFERENCES = Object.freeze({
-    locale: 'auto',
+    locale: 'en',
     prefixes: ['✔', '🟡'],
     view: { prioritizeAgents: false, prioritizeIds: false, hideCompleted: false, onlyUnprefixed: false, pauseAnimations: false },
     panel: { minimized: false },
@@ -193,10 +195,10 @@
       'shortcut.deleteCurrentCancelledToast': '{shortcut} atua na conversa aberta. Use Excluir na barra de ações em lote para excluir conversas selecionadas.',
       'settings.title': 'Configurações',
       'settings.language': 'Idioma',
-      'settings.languageAuto': 'Padrão automático',
+      'settings.languageAuto': 'Automático',
       'settings.languagePtBr': 'Português (Brasil)',
       'settings.languageEn': 'English',
-      'settings.languageHint': 'Padrão automático ou English',
+      'settings.languageHint': 'English por padrão, Português (Brasil) ou Automático',
       'settings.firstPrefix': 'Primeiro emoji de prefixo',
       'settings.secondPrefix': 'Segundo emoji de prefixo',
       'settings.shortcutFirstPrefix': 'Atalho: primeiro prefixo',
@@ -490,7 +492,7 @@
       'settings.languageAuto': 'Automatic',
       'settings.languagePtBr': 'Português (Brasil)',
       'settings.languageEn': 'English',
-      'settings.languageHint': 'Automatic default or Português (Brasil)',
+      'settings.languageHint': 'English default, Português (Brasil), or Automatic',
       'settings.firstPrefix': 'First prefix emoji',
       'settings.secondPrefix': 'Second prefix emoji',
       'settings.shortcutFirstPrefix': 'Shortcut: first prefix',
@@ -640,15 +642,15 @@
 
   function resolveLocale(preference, hostLang, browserLang) {
     if (preference === 'pt-BR' || preference === 'en') return preference;
-    return normalizeLocaleTag(hostLang) ?? normalizeLocaleTag(browserLang) ?? 'pt-BR';
+    return normalizeLocaleTag(hostLang) ?? normalizeLocaleTag(browserLang) ?? 'en';
   }
 
   function detectHostLang(doc = typeof document !== 'undefined' ? document : null) {
-    if (!doc) return 'pt-BR';
-    const docLang = normalizeLocaleTag(doc.documentElement?.lang ?? doc.documentElement?.getAttribute?.('lang'));
+    if (!doc) return null;
+    const docLang = normalizeLocaleTag(doc.documentElement?.lang || doc.documentElement?.getAttribute?.('lang'));
     if (docLang === 'pt-BR') return 'pt-BR';
     if (doc.querySelector?.('flt-semantics[aria-label="Menu de navegação"]')) return 'pt-BR';
-    return docLang ?? 'pt-BR';
+    return docLang;
   }
 
   function activeLocale(doc = typeof document !== 'undefined' ? document : null) {
@@ -657,8 +659,8 @@
   }
 
   function t(key, vars = {}, locale = activeLocale()) {
-    const table = MESSAGES[locale] ?? MESSAGES['pt-BR'];
-    const template = table?.[key] ?? MESSAGES['pt-BR']?.[key] ?? key;
+    const table = MESSAGES[locale] ?? MESSAGES.en;
+    const template = table?.[key] ?? MESSAGES.en?.[key] ?? key;
     if (!vars || typeof vars !== 'object') return template;
     return template.replace(/\{([a-zA-Z0-9_]+)\}/gu, (match, name) => (
       Object.prototype.hasOwnProperty.call(vars, name) && vars[name] !== undefined
@@ -4873,6 +4875,7 @@
     MESSAGES,
     t,
     resolveLocale,
+    detectHostLang,
     activeLocale,
     formatUserError,
     createCodedError,

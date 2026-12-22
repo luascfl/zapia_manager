@@ -1266,7 +1266,7 @@ test('deletion is offered only when the server answers 404 for the chat', () => 
   assert.equal(manager.shouldOfferChatDeletion(undefined), false);
 });
 
-test('resolveLocale honors explicit preferences and defaults to pt-BR for Portuguese hosts', () => {
+test('resolveLocale honors explicit preferences and defaults to en when host and browser do not match', () => {
   assert.equal(manager.resolveLocale('pt-BR', 'en-US', 'en-US'), 'pt-BR');
   assert.equal(manager.resolveLocale('en', 'pt-BR', 'pt-BR'), 'en');
   assert.equal(manager.resolveLocale('auto', 'pt-BR', 'en-US'), 'pt-BR');
@@ -1274,18 +1274,35 @@ test('resolveLocale honors explicit preferences and defaults to pt-BR for Portug
   assert.equal(manager.resolveLocale('auto', 'en-US', 'pt-BR'), 'en');
   assert.equal(manager.resolveLocale('auto', '', 'en-US'), 'en');
   assert.equal(manager.resolveLocale('auto', '', 'pt-PT'), 'pt-BR');
-  assert.equal(manager.resolveLocale('auto', '', ''), 'pt-BR');
-  assert.equal(manager.resolveLocale('auto', 'es-ES', 'fr-FR'), 'pt-BR');
+  assert.equal(manager.resolveLocale('auto', '', ''), 'en');
+  assert.equal(manager.resolveLocale('auto', 'es-ES', 'fr-FR'), 'en');
   assert.equal(manager.resolveLocale('invalid', 'pt-BR', 'en-US'), 'pt-BR');
 });
 
-test('t formats variables, respects locale, and falls back to pt-BR then key', () => {
+test('t formats variables, respects locale, and falls back to en then key', () => {
   assert.equal(manager.t('panel.title', {}, 'pt-BR'), 'Conversas');
   assert.equal(manager.t('panel.title', {}, 'en'), 'Chats');
   assert.equal(manager.t('panel.filteredCount', { shown: 3, total: 10 }, 'pt-BR'), '3 de 10');
   assert.equal(manager.t('panel.filteredCount', { shown: 3, total: 10 }, 'en'), '3 of 10');
-  assert.equal(manager.t('panel.title', {}, 'unknown-locale'), 'Conversas');
+  assert.equal(manager.t('panel.title', {}, 'unknown-locale'), 'Chats');
   assert.equal(manager.t('nonexistent.translation.key', {}, 'en'), 'nonexistent.translation.key');
+});
+
+test('detectHostLang returns null when host has no supported language so browserLang fallback is reachable', () => {
+  assert.equal(manager.detectHostLang(null), null);
+  assert.equal(manager.detectHostLang({ documentElement: { lang: '', getAttribute: () => '' }, querySelector: () => null }), null);
+  assert.equal(manager.detectHostLang({ documentElement: { lang: 'es-ES', getAttribute: () => 'es-ES' }, querySelector: () => null }), null);
+  assert.equal(manager.detectHostLang({ documentElement: { lang: 'pt-BR', getAttribute: () => 'pt-BR' }, querySelector: () => null }), 'pt-BR');
+  assert.equal(manager.detectHostLang({ documentElement: { lang: 'en-US', getAttribute: () => 'en-US' }, querySelector: () => null }), 'en');
+  assert.equal(manager.detectHostLang({ documentElement: { lang: '', getAttribute: () => '' }, querySelector: (sel) => (sel.includes('Menu de navegação') ? {} : null) }), 'pt-BR');
+});
+
+test('userscript metadata header defines English @name/@description and localized @name:pt-BR/@description:pt-BR', () => {
+  const header = readFileSync(new URL('../zapia-manager.user.js', import.meta.url), 'utf8').split('// ==/UserScript==')[0];
+  assert.match(header, /^\/\/ @name\s+Zapia Manager$/m);
+  assert.match(header, /^\/\/ @name:pt-BR\s+Zapia Manager$/m);
+  assert.match(header, /^\/\/ @description\s+Enhance Zapia's sidebar\b/m);
+  assert.match(header, /^\/\/ @description:pt-BR\s+Melhora a barra lateral do Zapia\b/m);
 });
 
 test('MESSAGES dictionary maintains full key and placeholder parity between pt-BR and en', () => {
@@ -1396,7 +1413,7 @@ test('formatProgressBanner reports scan counts, per-page copy progress, batch pr
   const enT = (key, vars) => manager.t(key, vars, 'en');
   const scanning = manager.formatProgressBanner({ scanning: true, scanFound: 42 });
   assert.equal(scanning.visible, true);
-  assert.equal(scanning.text, 'Verificando conversas: 42 encontradas');
+  assert.equal(scanning.text, 'Scanning chats: 42 found');
   assert.equal(scanning.cancelable, true);
   assert.equal(scanning.indeterminate, true);
   assert.equal(
@@ -1408,11 +1425,11 @@ test('formatProgressBanner reports scan counts, per-page copy progress, batch pr
     copyState: { chatIndex: 2, totalChats: 5, page: 3 },
   });
   assert.equal(copying.visible, true);
-  assert.equal(copying.text, 'Copiando 2/5, página 3');
+  assert.equal(copying.text, 'Copying 2/5, page 3');
   assert.equal(copying.cancelable, true);
   assert.equal(copying.indeterminate, false);
   assert.equal(copying.percent, 40);
-  assert.equal(manager.formatCopyProgress({ chatIndex: 2, totalChats: 5, page: 3 }), '2/5, página 3');
+  assert.equal(manager.formatCopyProgress({ chatIndex: 2, totalChats: 5, page: 3 }), '2/5, page 3');
   assert.equal(
     manager.formatProgressBanner({ copyState: { chatIndex: 2, totalChats: 5, page: 3 }, translate: enT }).text,
     'Copying 2/5, page 3',
@@ -1555,7 +1572,7 @@ test('runWithSidebarHomeLock allows only one active scrollSidebarToTop call and 
 });
 
 test('filterChipDefinitions uses localized Plain/Unread labels and separates Unread from OR type chips', () => {
-  const ptChips = manager.filterChipDefinitions(['✅', '⭐']);
+  const ptChips = manager.filterChipDefinitions(['✅', '⭐'], 'pt-BR');
   assert.deepEqual(
     ptChips.map(({ key, label, group }) => ({ key, label, group })),
     [
@@ -2791,7 +2808,7 @@ test('createManagedSurface sets control/surface dataset, activeLocale lang, and 
   assert.equal(notice.className, 'zapia-manager-toast zapia-manager-toast-info');
   assert.equal(notice.dataset.zapiaManagerControl, 'true');
   assert.equal(notice.dataset.zapiaManagerSurface, 'true');
-  assert.equal(notice.getAttribute('lang'), 'pt-BR');
+  assert.equal(notice.getAttribute('lang'), 'en');
   assert.equal(notice.listeners.length, 0);
 
   const enDoc = makeFakeDoc('en');
@@ -3482,7 +3499,7 @@ test('installStyles scopes WCAG color tokens to root containers and meets AA con
   }
 });
 
-test('loadPreferences defaults missing or invalid locale to auto and preserves valid locales', () => {
+test('loadPreferences defaults missing or invalid locale to en and preserves valid locales', () => {
   const base = {
     prefixes: ['✔', '🟡'],
     shortcuts: {
@@ -3492,10 +3509,11 @@ test('loadPreferences defaults missing or invalid locale to auto and preserves v
     },
   };
 
-  assert.equal(manager.loadPreferences({ getItem: () => JSON.stringify(base) }).locale, 'auto');
+  assert.equal(manager.loadPreferences({ getItem: () => JSON.stringify(base) }).locale, 'en');
   assert.equal(manager.loadPreferences({ getItem: () => JSON.stringify({ ...base, locale: 'pt-BR' }) }).locale, 'pt-BR');
   assert.equal(manager.loadPreferences({ getItem: () => JSON.stringify({ ...base, locale: 'en' }) }).locale, 'en');
-  assert.equal(manager.loadPreferences({ getItem: () => JSON.stringify({ ...base, locale: 'es' }) }).locale, 'auto');
+  assert.equal(manager.loadPreferences({ getItem: () => JSON.stringify({ ...base, locale: 'auto' }) }).locale, 'auto');
+  assert.equal(manager.loadPreferences({ getItem: () => JSON.stringify({ ...base, locale: 'es' }) }).locale, 'en');
 });
 
 test('isUnavailableChatError checks error.code first and keeps legacy English fallback', () => {
@@ -3713,24 +3731,24 @@ test('notification center mounts persistent empty polite and assertive live regi
   const { politeRegion, assertiveRegion, toastContainer, toastStack } = center.getRegions();
   assert.equal(politeRegion.getAttribute('role'), 'status');
   assert.equal(politeRegion.getAttribute('aria-live'), 'polite');
-  assert.equal(politeRegion.getAttribute('lang'), 'pt-BR');
+  assert.equal(politeRegion.getAttribute('lang'), 'en');
   assert.equal(politeRegion.dataset.zapiaManagerControl, 'true');
   assert.equal(politeRegion.dataset.zapiaManagerSurface, 'true');
   assert.equal(politeRegion.textContent, '');
 
   assert.equal(assertiveRegion.getAttribute('role'), 'alert');
   assert.equal(assertiveRegion.getAttribute('aria-live'), 'assertive');
-  assert.equal(assertiveRegion.getAttribute('lang'), 'pt-BR');
+  assert.equal(assertiveRegion.getAttribute('lang'), 'en');
   assert.equal(assertiveRegion.dataset.zapiaManagerControl, 'true');
   assert.equal(assertiveRegion.dataset.zapiaManagerSurface, 'true');
   assert.equal(assertiveRegion.textContent, '');
 
   assert.equal(toastStack.getAttribute('role'), 'region');
-  assert.equal(toastStack.getAttribute('aria-label'), 'Notificações');
-  assert.equal(toastStack.getAttribute('lang'), 'pt-BR');
+  assert.equal(toastStack.getAttribute('aria-label'), 'Notifications');
+  assert.equal(toastStack.getAttribute('lang'), 'en');
   assert.equal(toastStack.dataset.zapiaManagerControl, 'true');
   assert.equal(toastStack.dataset.zapiaManagerSurface, 'true');
-  assert.equal(toastContainer.getAttribute('lang'), 'pt-BR');
+  assert.equal(toastContainer.getAttribute('lang'), 'en');
   assert.equal(toastContainer.dataset.zapiaManagerControl, 'true');
   assert.equal(toastContainer.dataset.zapiaManagerSurface, 'true');
   assert.deepEqual(protectedSurfaces, [toastContainer]);
@@ -3747,7 +3765,7 @@ test('notification center mounts persistent empty polite and assertive live regi
 
   // Dismiss first card via Dismiss button
   const dismissButton = toastStack.children[0].findAll((el) => el.classList.contains('zapia-manager-toast-dismiss'))[0];
-  assert.equal(dismissButton.textContent, 'Dispensar');
+  assert.equal(dismissButton.textContent, 'Dismiss');
   dismissButton.click();
   assert.equal(toastStack.children.length, 1);
 
@@ -3848,7 +3866,7 @@ test('info and copy notices default to auto-hide, respond immediately to Auto-hi
   assert.equal(copyFeedback.tagName, 'DIV');
   assert.equal(copyFeedback.dataset.zapiaManagerControl, 'true');
   assert.equal(copyFeedback.dataset.zapiaManagerSurface, 'true');
-  assert.equal(copyFeedback.getAttribute('lang'), 'pt-BR');
+  assert.equal(copyFeedback.getAttribute('lang'), 'en');
 
   // Hover pauses info toast while copy feedback auto-dismisses at 1800ms.
   const infoCard = toastStack.children[0];
@@ -3900,11 +3918,11 @@ test('notification history drawer caps at 50 entries, displays severity labels, 
   assert.equal(drawerElement.isConnected, true);
   assert.equal(drawerElement.dataset.zapiaManagerControl, 'true');
   assert.equal(drawerElement.dataset.zapiaManagerSurface, 'true');
-  assert.equal(drawerElement.getAttribute('lang'), 'pt-BR');
+  assert.equal(drawerElement.getAttribute('lang'), 'en');
   const severities = drawerElement.findAll((el) => el.classList.contains('zapia-manager-drawer-severity')).map((el) => el.textContent);
   assert.equal(severities.length, 50);
-  assert.ok(severities.includes('Erro'));
-  assert.ok(severities.includes('Aviso'));
+  assert.ok(severities.includes('Error'));
+  assert.ok(severities.includes('Warning'));
   assert.ok(severities.includes('Info'));
 
   const clearBtn = drawerElement.findAll((el) => el.classList.contains('zapia-manager-drawer-clear'))[0];
@@ -3983,8 +4001,8 @@ test('notification center persists autoHideInfo preference via callback, labels 
   const switchEl = center1.getRegions().drawerElement.findAll(
     (el) => el.classList.contains('zapia-manager-auto-hide-switch'),
   )[0];
-  assert.equal(toggleLabelEl.textContent, 'Ocultar avisos informativos automaticamente');
-  assert.equal(switchEl.getAttribute('aria-label'), 'Ocultar avisos informativos automaticamente');
+  assert.equal(toggleLabelEl.textContent, 'Auto-hide info notices');
+  assert.equal(switchEl.getAttribute('aria-label'), 'Auto-hide info notices');
   assert.equal(switchEl.getAttribute('aria-checked'), 'true');
   switchEl.click();
   assert.equal(center1.getState().autoHideInfo, false);
@@ -4086,8 +4104,8 @@ test('toast stack caps at 3 cards prioritizing error/warning over info, renders 
 
   const overflowBtn = toastControls.findAll((el) => el.classList.contains('zapia-manager-toast-overflow'))[0];
   const dismissAllBtn = toastControls.findAll((el) => el.classList.contains('zapia-manager-toast-dismiss-all'))[0];
-  assert.ok(overflowBtn.textContent.includes('+2 mais em Notificações'));
-  assert.equal(dismissAllBtn.textContent, 'Dispensar todas');
+  assert.ok(overflowBtn.textContent.includes('+2 more in Notifications'));
+  assert.equal(dismissAllBtn.textContent, 'Dismiss all');
 
   // Clicking overflow button opens the notification drawer
   overflowBtn.click();
@@ -4105,7 +4123,7 @@ test('toast stack caps at 3 cards prioritizing error/warning over info, renders 
   const updatedOverflowBtn = center.getRegions().toastControls.findAll(
     (el) => el.classList.contains('zapia-manager-toast-overflow'),
   )[0];
-  assert.ok(updatedOverflowBtn.textContent.includes('+1 mais em Notificações'));
+  assert.ok(updatedOverflowBtn.textContent.includes('+1 more in Notifications'));
 
   // Add a copy-feedback pill, then click Dismiss all
   center.notify('Copied chat title.', 'info', {
@@ -4176,7 +4194,7 @@ test('notification drawer supports Close button, outside-click and Escape dismis
   // Clicking header Close button closes drawer, restores focus to overflow trigger, and cleans up listeners
   const closeBtn = drawerElement.findAll((el) => el.classList.contains('zapia-manager-drawer-close'))[0];
   assert.ok(closeBtn);
-  assert.equal(closeBtn.textContent, 'Fechar');
+  assert.equal(closeBtn.textContent, 'Close');
   closeBtn.click();
   assert.equal(center.getState().drawerOpen, false);
   assert.equal(doc.activeElement, overflowBtn);
@@ -4656,7 +4674,7 @@ test('validatePreferencesForm identifies empty emojis, over-long emojis, duplica
     shortcuts: validShortcuts,
   });
   assert.equal(empty.valid, false);
-  assert.match(empty.fieldErrors.emojiOne, /obrigatório/i);
+  assert.match(empty.fieldErrors.emojiOne, /required/i);
   assert.equal(empty.fieldErrors.emojiTwo, undefined);
 
   const duplicateEmoji = manager.validatePreferencesForm({
@@ -4664,8 +4682,8 @@ test('validatePreferencesForm identifies empty emojis, over-long emojis, duplica
     shortcuts: validShortcuts,
   });
   assert.equal(duplicateEmoji.valid, false);
-  assert.match(duplicateEmoji.fieldErrors.emojiOne, /diferentes/i);
-  assert.match(duplicateEmoji.fieldErrors.emojiTwo, /diferentes/i);
+  assert.match(duplicateEmoji.fieldErrors.emojiOne, /different/i);
+  assert.match(duplicateEmoji.fieldErrors.emojiTwo, /different/i);
 
   const duplicateShortcuts = manager.validatePreferencesForm({
     prefixes: ['✔', '🟡'],
@@ -4676,8 +4694,8 @@ test('validatePreferencesForm identifies empty emojis, over-long emojis, duplica
     },
   });
   assert.equal(duplicateShortcuts.valid, false);
-  assert.match(duplicateShortcuts.fieldErrors['prefix-check'], /único/i);
-  assert.match(duplicateShortcuts.fieldErrors['prefix-yellow'], /único/i);
+  assert.match(duplicateShortcuts.fieldErrors['prefix-check'], /unique/i);
+  assert.match(duplicateShortcuts.fieldErrors['prefix-yellow'], /unique/i);
   assert.equal(duplicateShortcuts.fieldErrors.delete, undefined);
 });
 
@@ -5436,7 +5454,7 @@ test('persistent panel shell reconciles keyed rows without replaceChildren or pe
     assert.equal(env.metrics.removedElements, 0);
     assert.equal(env.metrics.listenersAttached, 0);
     assert.equal(env.metrics.nfdCalls, 0);
-    assert.equal(panel.querySelector('.zapia-manager-panel-heading-copy span').textContent, '1 selecionada');
+    assert.equal(panel.querySelector('.zapia-manager-panel-heading-copy span').textContent, '1 selected');
     assert.equal(panel.querySelector('.zapia-manager-notifications-trigger'), null);
     assert.ok(panel.querySelector('.zapia-manager-settings-trigger'));
     assert.ok(panel.querySelector('.zapia-manager-minimize-trigger'));
@@ -5450,7 +5468,7 @@ test('persistent panel shell reconciles keyed rows without replaceChildren or pe
     assert.equal(env.metrics.replaceChildrenCalls, 0);
     assert.equal(env.metrics.createdElements, 0);
     assert.equal(env.metrics.listenersAttached, 0);
-    assert.equal(panel.querySelector('.zapia-manager-panel-heading-copy span').textContent, '3 selecionadas');
+    assert.equal(panel.querySelector('.zapia-manager-panel-heading-copy span').textContent, '3 selected');
     assert.equal(initialRows[1].querySelector('input[type="checkbox"]').checked, true);
     assert.equal(thirdRow.querySelector('input[type="checkbox"]').checked, true);
 
@@ -5619,7 +5637,7 @@ test('copySelectedChatsContext updates only the copy button label without rebuil
 
     assert.equal(inFlightSnapshots.length, 3);
     for (const snap of inFlightSnapshots) {
-      assert.equal(snap.label, 'Copiando 0/3…');
+      assert.equal(snap.label, 'Copying 0/3…');
       assert.equal(snap.disabled, true);
       assert.equal(snap.created, 0);
       assert.equal(snap.removed, 0);
@@ -5627,14 +5645,14 @@ test('copySelectedChatsContext updates only the copy button label without rebuil
     }
     assert.deepEqual(
       labelTransitions.map((t) => t.label),
-      ['Copiando 0/3…', 'Copiando 1/3…', 'Copiando 2/3…', 'Copiando 3/3…', 'Copiar contexto'],
+      ['Copying 0/3…', 'Copying 1/3…', 'Copying 2/3…', 'Copying 3/3…', 'Copy context'],
     );
     for (const transition of labelTransitions) {
       assert.equal(transition.created, 0);
       assert.equal(transition.removed, 0);
       assert.equal(transition.replaceChildren, 0);
     }
-    assert.equal(copyBtn.textContent, 'Copiar contexto');
+    assert.equal(copyBtn.textContent, 'Copy context');
     assert.equal(copyBtn.disabled, false);
     assert.equal(capturedPanel.querySelectorAll('.zapia-manager-chat-option')[0], rowBefore);
   } finally {
@@ -5675,7 +5693,7 @@ test('showConfirmDialog focuses Cancel by default, lists affected chats, protect
   const items = dialog.findAll((el) => el.classList.contains('zapia-manager-confirm-item-text')).map((el) => el.textContent);
   assert.deepEqual(items, ['Weekly sync', 'Project roadmap', 'Draft notes']);
   const more = dialog.findAll((el) => el.classList.contains('zapia-manager-confirm-more'))[0];
-  assert.equal(more.textContent, '… e mais 2');
+  assert.equal(more.textContent, '… and 2 more');
 
   const cancelBtn = dialog.findAll((el) => el.dataset.confirmAction === 'cancel')[0];
   const deleteBtn = dialog.findAll((el) => el.dataset.confirmAction === 'delete')[0];
@@ -5887,12 +5905,12 @@ test('batch bar omits single-chat shortcut suffixes and exposes Remove prefix al
     assert.ok(actions);
     const labels = [...actions.querySelectorAll('button')].map((btn) => btn.textContent);
     assert.deepEqual(labels, [
-      'Copiar contexto',
-      '✔ Prefixar',
-      '🟡 Prefixar',
-      'Remover prefixo',
-      'Excluir',
-      'Limpar seleção',
+      'Copy context',
+      '✔ Prefix',
+      '🟡 Prefix',
+      'Remove prefix',
+      'Delete',
+      'Clear selection',
     ]);
     for (const label of labels) {
       assert.ok(!label.includes('Alt+'), `Unexpected shortcut hint in batch label: ${label}`);
@@ -5916,24 +5934,24 @@ test('Select all visible toolbar tracks unchecked, indeterminate, and checked st
     assert.ok(selectAll);
     assert.equal(selectAll.checked, false);
     assert.equal(selectAll.indeterminate, false);
-    assert.equal(countLabel.textContent, '0 selecionadas');
+    assert.equal(countLabel.textContent, '0 selected');
 
     // Row checkboxes expose Shift-click range selection tooltip
     const rowCheckboxes = panel.querySelectorAll('.zapia-manager-chat-option input[type="checkbox"]');
-    assert.equal(rowCheckboxes[0].title, 'Shift+clique para selecionar um intervalo');
+    assert.equal(rowCheckboxes[0].title, 'Shift+click to select a range');
 
     // Selecting one row puts Select all visible into indeterminate state
     rowCheckboxes[0].checked = true;
     rowCheckboxes[0].dispatchEvent({ type: 'click', bubbles: true });
     assert.equal(selectAll.checked, false);
     assert.equal(selectAll.indeterminate, true);
-    assert.equal(countLabel.textContent, '1 selecionada');
+    assert.equal(countLabel.textContent, '1 selected');
 
     // Clicking Select all visible selects all 3 visible chats
     selectAll.dispatchEvent({ type: 'change', bubbles: true });
     assert.equal(selectAll.checked, true);
     assert.equal(selectAll.indeterminate, false);
-    assert.equal(countLabel.textContent, '3 selecionadas');
+    assert.equal(countLabel.textContent, '3 selected');
     for (const cb of panel.querySelectorAll('.zapia-manager-chat-option input[type="checkbox"]')) {
       assert.equal(cb.checked, true);
     }
@@ -5942,7 +5960,7 @@ test('Select all visible toolbar tracks unchecked, indeterminate, and checked st
     selectAll.dispatchEvent({ type: 'change', bubbles: true });
     assert.equal(selectAll.checked, false);
     assert.equal(selectAll.indeterminate, false);
-    assert.equal(countLabel.textContent, '0 selecionadas');
+    assert.equal(countLabel.textContent, '0 selected');
     assert.equal(panel.querySelector('.zapia-manager-panel-actions'), null);
   } finally {
     env.sandbox.__zapiaManager.dispose();
@@ -5960,33 +5978,33 @@ test('pruneHiddenSelection shows warning toast with working Undo across filter, 
     const panel = env.doc.querySelector('[data-zapia-manager-panel]');
     const selectAll = panel.querySelector('[data-focus-key="selection:select-all"]');
     selectAll.dispatchEvent({ type: 'change', bubbles: true });
-    assert.equal(panel.querySelector('.zapia-manager-selection-count').textContent, '3 selecionadas');
+    assert.equal(panel.querySelector('.zapia-manager-selection-count').textContent, '3 selected');
 
     // 1. Toggle ✔ filter: drops 2 hidden chats and shows warning toast with Undo
     const prefix0Chip = panel.querySelector('[data-focus-key="filter:prefix-0"]');
     prefix0Chip.dispatchEvent({ type: 'click', bubbles: true });
     assert.equal(panel.querySelectorAll('.zapia-manager-chat-option').length, 1);
-    assert.equal(panel.querySelector('.zapia-manager-selection-count').textContent, '1 selecionada');
+    assert.equal(panel.querySelector('.zapia-manager-selection-count').textContent, '1 selected');
     let toast = env.doc.querySelector('.zapia-manager-toast-warning');
     assert.ok(toast);
-    assert.match(toast.querySelector('.zapia-manager-toast-message').textContent, /2 conversas ocultadas foram desmarcadas após alteração de filtro\./);
-    assert.equal(toast.querySelector('.zapia-manager-toast-action').textContent, 'Desfazer');
+    assert.match(toast.querySelector('.zapia-manager-toast-message').textContent, /2 hidden chats unselected after filter change\./);
+    assert.equal(toast.querySelector('.zapia-manager-toast-action').textContent, 'Undo');
     toast.querySelector('.zapia-manager-toast-action').dispatchEvent({ type: 'click', bubbles: true });
     assert.equal(panel.querySelectorAll('.zapia-manager-chat-option').length, 3);
-    assert.equal(panel.querySelector('.zapia-manager-selection-count').textContent, '3 selecionadas');
+    assert.equal(panel.querySelector('.zapia-manager-selection-count').textContent, '3 selected');
 
     // 2. Toggle Hide completed view option: drops 1 hidden chat and Undo restores it
     const hideCompleted = panel.querySelector('[data-focus-key="view:hideCompleted"]');
     hideCompleted.checked = true;
     hideCompleted.dispatchEvent({ type: 'change', bubbles: true });
     assert.equal(panel.querySelectorAll('.zapia-manager-chat-option').length, 2);
-    assert.equal(panel.querySelector('.zapia-manager-selection-count').textContent, '2 selecionadas');
+    assert.equal(panel.querySelector('.zapia-manager-selection-count').textContent, '2 selected');
     toast = env.doc.querySelector('.zapia-manager-toast-warning');
     assert.ok(toast);
-    assert.match(toast.querySelector('.zapia-manager-toast-message').textContent, /1 conversa ocultada foi desmarcada após alteração nas opções de visualização\./);
+    assert.match(toast.querySelector('.zapia-manager-toast-message').textContent, /1 hidden chat unselected after view option change\./);
     toast.querySelector('.zapia-manager-toast-action').dispatchEvent({ type: 'click', bubbles: true });
     assert.equal(panel.querySelectorAll('.zapia-manager-chat-option').length, 3);
-    assert.equal(panel.querySelector('.zapia-manager-selection-count').textContent, '3 selecionadas');
+    assert.equal(panel.querySelector('.zapia-manager-selection-count').textContent, '3 selected');
 
     // 3. Search query drops 2 hidden chats and Undo restores query + selection
     const searchInput = panel.querySelector('.zapia-manager-search-input');
@@ -5994,13 +6012,13 @@ test('pruneHiddenSelection shows warning toast with working Undo across filter, 
     searchInput.dispatchEvent({ type: 'input', bubbles: true });
     env.advanceTimers(150);
     assert.equal(panel.querySelectorAll('.zapia-manager-chat-option').length, 1);
-    assert.equal(panel.querySelector('.zapia-manager-selection-count').textContent, '1 selecionada');
+    assert.equal(panel.querySelector('.zapia-manager-selection-count').textContent, '1 selected');
     toast = env.doc.querySelector('.zapia-manager-toast-warning');
     assert.ok(toast);
-    assert.match(toast.querySelector('.zapia-manager-toast-message').textContent, /2 conversas ocultadas foram desmarcadas após alteração na busca\./);
+    assert.match(toast.querySelector('.zapia-manager-toast-message').textContent, /2 hidden chats unselected after search change\./);
     toast.querySelector('.zapia-manager-toast-action').dispatchEvent({ type: 'click', bubbles: true });
     assert.equal(panel.querySelectorAll('.zapia-manager-chat-option').length, 3);
-    assert.equal(panel.querySelector('.zapia-manager-selection-count').textContent, '3 selecionadas');
+    assert.equal(panel.querySelector('.zapia-manager-selection-count').textContent, '3 selected');
   } finally {
     env.sandbox.__zapiaManager.dispose();
   }
@@ -6541,10 +6559,10 @@ test('syncChatInfoTitleCopyButton sets activeLocale lang and surface marker on t
     const copyButton = env.doc.querySelector('.zapia-manager-chat-info-copy-button');
     assert.ok(copyButton);
     assert.equal(copyButton.tagName, 'BUTTON');
-    assert.equal(copyButton.textContent, 'Copiar título');
+    assert.equal(copyButton.textContent, 'Copy title');
     assert.equal(copyButton.dataset.zapiaManagerControl, 'true');
     assert.equal(copyButton.dataset.zapiaManagerSurface, 'true');
-    assert.equal(copyButton.getAttribute('lang'), 'pt-BR');
+    assert.equal(copyButton.getAttribute('lang'), 'en');
   } finally {
     env.sandbox.__zapiaManager.dispose();
   }
@@ -6590,7 +6608,7 @@ test('openRowMenu exposes Copy context, Remove prefix (disabled when unprefixed)
     let items = [...menu.querySelectorAll('button')];
     assert.deepEqual(
       items.map((item) => item.textContent),
-      ['Renomear', 'Copiar contexto', '✔ Prefixar', '🟡 Prefixar', 'Remover prefixo', 'Ocultar conversa', 'Excluir'],
+      ['Rename', 'Copy context', '✔ Prefix', '🟡 Prefix', 'Remove prefix', 'Hide chat', 'Delete'],
     );
     assert.equal(items[4].disabled, false);
 
@@ -6604,14 +6622,14 @@ test('openRowMenu exposes Copy context, Remove prefix (disabled when unprefixed)
     rows[1].querySelector('.zapia-manager-chat-menu').dispatchEvent({ type: 'click', bubbles: true });
     menu = env.doc.querySelector('.zapia-manager-row-menu');
     items = [...menu.querySelectorAll('button')];
-    assert.equal(items[4].textContent, 'Remover prefixo');
+    assert.equal(items[4].textContent, 'Remove prefix');
     assert.equal(items[4].disabled, true);
 
     // Click Hide chat: hides row and shows toast pointing to Settings -> Hidden chats
     items[5].dispatchEvent({ type: 'click', bubbles: true });
     assert.equal(panel.querySelectorAll('.zapia-manager-chat-option').length, 1);
     const infoToasts = [...env.doc.querySelectorAll('.zapia-manager-toast-info .zapia-manager-toast-message')].map((el) => el.textContent);
-    assert.ok(infoToasts.some((msg) => msg.includes('Configurações') && msg.includes('Conversas ocultas')));
+    assert.ok(infoToasts.some((msg) => msg.includes('Settings') && msg.includes('Hidden chats')));
   } finally {
     env.sandbox.__zapiaManager.dispose();
   }
@@ -6650,14 +6668,14 @@ test('Alt+X delete shortcut requires confirmation when chats are selected and do
     const dialog = env.doc.querySelector('dialog[open]');
     assert.ok(dialog);
     const dialogText = dialog.textContent;
-    assert.match(dialogText, /conversa aberta atualmente/i);
-    assert.match(dialogText, /1 conversa selecionada/i);
-    const cancelBtn = [...dialog.querySelectorAll('button')].find((btn) => btn.textContent === 'Cancelar');
+    assert.match(dialogText, /currently open chat/i);
+    assert.match(dialogText, /1 selected chat/i);
+    const cancelBtn = [...dialog.querySelectorAll('button')].find((btn) => btn.textContent === 'Cancel');
     assert.ok(cancelBtn);
     cancelBtn.dispatchEvent({ type: 'click', bubbles: true });
     await new Promise((resolve) => setTimeout(resolve, 0));
     const infoToasts = [...env.doc.querySelectorAll('.zapia-manager-toast-info .zapia-manager-toast-message')].map((el) => el.textContent);
-    assert.ok(infoToasts.some((msg) => msg.includes('atua na conversa aberta')));
+    assert.ok(infoToasts.some((msg) => msg.includes('targets the open chat')));
   } finally {
     env.sandbox.__zapiaManager.dispose();
   }
@@ -6835,7 +6853,7 @@ test('copySelectedChatsContext enforces a concurrency cap of 4 workers', async (
 
     assert.equal(completedFetches, 10);
     assert.equal(maxInFlight, 4);
-    assert.equal(copyBtn.textContent, 'Copiar contexto');
+    assert.equal(copyBtn.textContent, 'Copy context');
     assert.equal(copyBtn.disabled, false);
     assert.equal(copiedText.split('\n\n---\n\n').length, 10);
   } finally {
@@ -6902,10 +6920,10 @@ test('copySelectedChatsContext preserves exact selection order when responses fi
     assert.deepEqual(
       copiedText.split('\n\n---\n\n'),
       [
-        '# Alpha\n\n**Usuário**\nBody of thread-0',
-        '# Beta\n\n**Usuário**\nBody of thread-1',
-        '# Gamma\n\n**Usuário**\nBody of thread-2',
-        '# Delta\n\n**Usuário**\nBody of thread-3',
+        '# Alpha\n\n**User**\nBody of thread-0',
+        '# Beta\n\n**User**\nBody of thread-1',
+        '# Gamma\n\n**User**\nBody of thread-2',
+        '# Delta\n\n**User**\nBody of thread-3',
       ],
     );
   } finally {
@@ -6987,13 +7005,13 @@ test('copySelectedChatsContext preserves order for multi-thread titles and track
 
     // Missing Chat counted immediately (1/3), then Single Chat completes (2/3),
     // then Duplicate Title completes only after both t-dup-2 and t-dup-1 finish (3/3).
-    assert.deepEqual(progressLabels, ['Copiando 1/3…', 'Copiando 2/3…', 'Copiando 3/3…', 'Copiar contexto']);
+    assert.deepEqual(progressLabels, ['Copying 1/3…', 'Copying 2/3…', 'Copying 3/3…', 'Copy context']);
     assert.deepEqual(
       copiedText.split('\n\n---\n\n'),
       [
-        '# Duplicate Title\n\n**Usuário**\nFrom t-dup-1',
-        '# Duplicate Title\n\n**Usuário**\nFrom t-dup-2',
-        '# Single Chat\n\n**Usuário**\nFrom t-single',
+        '# Duplicate Title\n\n**User**\nFrom t-dup-1',
+        '# Duplicate Title\n\n**User**\nFrom t-dup-2',
+        '# Single Chat\n\n**User**\nFrom t-single',
       ],
     );
   } finally {
@@ -7072,7 +7090,7 @@ for (const statusCode of [401, 403]) {
       // Only the initial 4 workers started; queued threads 4..7 never started.
       assert.deepEqual(startedThreads, ['thread-0', 'thread-1', 'thread-2', 'thread-3']);
       assert.deepEqual(abortedThreads.sort(), ['thread-1', 'thread-2', 'thread-3']);
-      assert.equal(copyBtn.textContent, 'Copiar contexto');
+      assert.equal(copyBtn.textContent, 'Copy context');
       assert.equal(copyBtn.disabled, false);
 
       // Session was cleared on auth error: clicking again must not start new /messages fetches.
@@ -7340,7 +7358,7 @@ test('View Options and Settings Notification history actions open drawer with ze
     assert.equal(doc.querySelector('.zapia-manager-toast-controls'), null);
     const viewOptionsBtn = panel.querySelector('.zapia-manager-view-options-notifications');
     assert.ok(viewOptionsBtn);
-    assert.equal(viewOptionsBtn.textContent, 'Histórico de notificações');
+    assert.equal(viewOptionsBtn.textContent, 'Notification history');
     assert.equal(viewOptionsBtn.getAttribute('aria-expanded'), 'false');
 
     // Clicking View Options button opens drawer with zero toasts and focuses first enabled control
@@ -7364,13 +7382,13 @@ test('View Options and Settings Notification history actions open drawer with ze
     menuBtn.dispatchEvent({ type: 'click', bubbles: true });
     const rowMenu = doc.querySelector('.zapia-manager-row-menu');
     assert.ok(rowMenu);
-    const hideBtn = rowMenu.querySelectorAll('button').find((btn) => btn.textContent.includes('Ocultar'));
+    const hideBtn = rowMenu.querySelectorAll('button').find((btn) => btn.textContent.includes('Hide'));
     assert.ok(hideBtn);
     hideBtn.dispatchEvent({ type: 'click', bubbles: true });
 
     // Only 1 toast is active (no toast overflow controls), yet View Options shows updated count (1)
     assert.equal(doc.querySelector('.zapia-manager-toast-controls'), null);
-    assert.equal(viewOptionsBtn.textContent, 'Histórico de notificações (1)');
+    assert.equal(viewOptionsBtn.textContent, 'Notification history (1)');
 
     // Open Settings dialog from sidebar Settings trigger
     settingsTrigger.focus();
@@ -7379,7 +7397,7 @@ test('View Options and Settings Notification history actions open drawer with ze
     assert.ok(settingsDialog);
     const settingsHistoryBtn = settingsDialog.querySelector('.zapia-manager-settings-notifications');
     assert.ok(settingsHistoryBtn);
-    assert.equal(settingsHistoryBtn.textContent, 'Histórico de notificações (1)');
+    assert.equal(settingsHistoryBtn.textContent, 'Notification history (1)');
 
     // Clicking Notification history inside Settings closes modal dialog and opens drawer
     settingsHistoryBtn.dispatchEvent({ type: 'click', bubbles: true });
@@ -7388,11 +7406,11 @@ test('View Options and Settings Notification history actions open drawer with ze
     assert.ok(drawer);
     assert.equal(drawer.querySelectorAll('.zapia-manager-drawer-item').length, 1);
 
-    // Clear history inside drawer resets View Options button label back to 'Histórico de notificações'
+    // Clear history inside drawer resets View Options button label back to 'Notification history'
     const clearBtn = drawer.querySelector('.zapia-manager-drawer-clear');
     assert.equal(clearBtn.disabled, false);
     clearBtn.dispatchEvent({ type: 'click', bubbles: true });
-    assert.equal(viewOptionsBtn.textContent, 'Histórico de notificações');
+    assert.equal(viewOptionsBtn.textContent, 'Notification history');
 
     // Escape closes drawer opened from Settings and restores focus to .zapia-manager-settings-trigger
     doc.dispatchEvent({ type: 'keydown', key: 'Escape', bubbles: true });
@@ -7876,7 +7894,7 @@ test('Settings dialog exposes Auto-hide info notices opt-out, cancels active inf
     let dialog = env1.doc.querySelector('dialog[open].zapia-manager-settings');
     assert.ok(dialog);
     let checkboxLabels = dialog.querySelectorAll('.zapia-manager-settings-checkbox');
-    let autoHideLabel = checkboxLabels.find((el) => el.textContent.trim() === 'Ocultar avisos informativos automaticamente');
+    let autoHideLabel = checkboxLabels.find((el) => el.textContent.trim() === 'Auto-hide info notices');
     assert.ok(autoHideLabel, 'Settings dialog should render localized Auto-hide info notices checkbox');
     let autoHideCheckbox = autoHideLabel.querySelector('input[type="checkbox"]');
     assert.ok(autoHideCheckbox);
@@ -7892,7 +7910,7 @@ test('Settings dialog exposes Auto-hide info notices opt-out, cancels active inf
     firstRow.querySelector('.zapia-manager-chat-menu').dispatchEvent({ type: 'click', bubbles: true });
     const rowMenu = env1.doc.querySelector('.zapia-manager-row-menu');
     assert.ok(rowMenu);
-    const hideBtn = rowMenu.querySelectorAll('button').find((btn) => btn.textContent.trim() === 'Ocultar conversa');
+    const hideBtn = rowMenu.querySelectorAll('button').find((btn) => btn.textContent.trim() === 'Hide chat');
     assert.ok(hideBtn);
     hideBtn.dispatchEvent({ type: 'click', bubbles: true });
 
@@ -7904,7 +7922,7 @@ test('Settings dialog exposes Auto-hide info notices opt-out, cancels active inf
     settingsBtn.dispatchEvent({ type: 'click', bubbles: true });
     dialog = env1.doc.querySelector('dialog[open].zapia-manager-settings');
     autoHideLabel = dialog.querySelectorAll('.zapia-manager-settings-checkbox')
-      .find((el) => el.textContent.trim() === 'Ocultar avisos informativos automaticamente');
+      .find((el) => el.textContent.trim() === 'Auto-hide info notices');
     autoHideCheckbox = autoHideLabel.querySelector('input[type="checkbox"]');
     autoHideCheckbox.checked = false;
     const saveBtn = dialog.querySelectorAll('.zapia-manager-settings-actions button')[1];
@@ -7933,14 +7951,14 @@ test('Settings dialog exposes Auto-hide info notices opt-out, cancels active inf
       panel2.querySelector('.zapia-manager-settings-trigger').dispatchEvent({ type: 'click', bubbles: true });
       const dialog2 = env2.doc.querySelector('dialog[open].zapia-manager-settings');
       const autoHideLabel2 = dialog2.querySelectorAll('.zapia-manager-settings-checkbox')
-        .find((el) => el.textContent.trim() === 'Ocultar avisos informativos automaticamente');
+        .find((el) => el.textContent.trim() === 'Auto-hide info notices');
       assert.equal(autoHideLabel2.querySelector('input[type="checkbox"]').checked, false);
       dialog2.querySelectorAll('.zapia-manager-settings-actions button')[0].dispatchEvent({ type: 'click', bubbles: true });
 
       const row2 = panel2.querySelector('.zapia-manager-chat-option');
       row2.querySelector('.zapia-manager-chat-menu').dispatchEvent({ type: 'click', bubbles: true });
       const hideBtn2 = env2.doc.querySelector('.zapia-manager-row-menu').querySelectorAll('button')
-        .find((btn) => btn.textContent.trim() === 'Ocultar conversa');
+        .find((btn) => btn.textContent.trim() === 'Hide chat');
       hideBtn2.dispatchEvent({ type: 'click', bubbles: true });
 
       const toastStack2 = env2.doc.querySelector('.zapia-manager-toast-stack');
@@ -8472,8 +8490,8 @@ test('restoreStaleThreadsToCacheWithDb restores entries in one readwrite transac
 
 test('buildStalePurgeDescription warns before overwriting an existing valid or corrupted backup', () => {
   const noBackup = manager.buildStalePurgeDescription(3, null);
-  assert.match(noBackup, /3 conversas ainda aparecem/);
-  assert.doesNotMatch(noBackup, /Aviso:/);
+  assert.match(noBackup, /3 chats are still listed/);
+  assert.doesNotMatch(noBackup, /Warning:/);
 
   const validBackup = {
     exists: true,
@@ -8485,9 +8503,9 @@ test('buildStalePurgeDescription warns before overwriting an existing valid or c
     error: null,
   };
   const withValid = manager.buildStalePurgeDescription(2, validBackup);
-  assert.match(withValid, /Aviso: já existe um backup salvo em/);
-  assert.match(withValid, /4 conversas/);
-  assert.match(withValid, /Continuar irá sobrescrevê-lo/);
+  assert.match(withValid, /Warning: a previous backup from/);
+  assert.match(withValid, /4 chats/);
+  assert.match(withValid, /Continuing will overwrite it/);
 
   const corruptedBackup = {
     exists: true,
@@ -8499,8 +8517,8 @@ test('buildStalePurgeDescription warns before overwriting an existing valid or c
     error: 'corrupted',
   };
   const withCorrupted = manager.buildStalePurgeDescription(1, corruptedBackup);
-  assert.match(withCorrupted, /Aviso: há um backup ilegível/);
-  assert.match(withCorrupted, /Continuar irá substituí-lo/);
+  assert.match(withCorrupted, /Warning: an unreadable backup/);
+  assert.match(withCorrupted, /Continuing will replace it/);
 });
 
 test('savePreferences handles QuotaExceededError cleanly without throwing or mutating saved state', () => {
@@ -8515,8 +8533,8 @@ test('savePreferences handles QuotaExceededError cleanly without throwing or mut
   );
   assert.equal(result.ok, false);
   assert.equal(result.code, 'QUOTA_EXCEEDED');
-  assert.match(result.message, /armazenamento do navegador está cheio/i);
-  assert.match(result.message, /backup do cache desatualizado/i);
+  assert.match(result.message, /browser storage is full/i);
+  assert.match(result.message, /stale-cache backup/i);
 
   assert.equal(manager.isQuotaExceededError(quotaDomErr), true);
   assert.equal(manager.isQuotaExceededError(new Error('QuotaExceededError')), true);
@@ -8593,15 +8611,15 @@ test('Settings dialog renders Stale cache backup section conditionally, clears b
     assert.ok(backupSection, 'backup section must render for corrupted backup');
     assert.ok(backupSection.querySelector('.zapia-manager-settings-backup-warning'));
     let backupButtons = backupSection.querySelectorAll('button');
-    const corruptedRestoreBtn = backupButtons.find((btn) => btn.textContent === 'Restaurar cópia');
-    const corruptedClearBtn = backupButtons.find((btn) => btn.textContent === 'Limpar cópia');
+    const corruptedRestoreBtn = backupButtons.find((btn) => btn.textContent === 'Restore backup');
+    const corruptedClearBtn = backupButtons.find((btn) => btn.textContent === 'Clear backup');
     assert.equal(corruptedRestoreBtn.disabled, true);
     assert.equal(corruptedClearBtn.disabled, false);
 
     clickEl(corruptedClearBtn);
     assert.equal(env.sandbox.localStorage.getItem(manager.STALE_BACKUP_KEY), null);
     assert.equal(dialog.querySelector('.zapia-manager-settings-backup-section'), null);
-    assert.match(dialog.querySelector('.zapia-manager-dialog-status').textContent, /Cópia de segurança do cache obsoleto removida/i);
+    assert.match(dialog.querySelector('.zapia-manager-dialog-status').textContent, /Cleared stale-cache backup/i);
     dialog.close();
 
     // 3. Valid backup -> shows timestamp, chat count, size (no raw base64 or internal storage key), and QuotaExceededError keeps Settings open
@@ -8616,7 +8634,7 @@ test('Settings dialog renders Stale cache backup section conditionally, clears b
     backupSection = dialog.querySelector('.zapia-manager-settings-backup-section');
     assert.ok(backupSection);
     const summaryText = backupSection.querySelector('.zapia-manager-settings-backup-summary').textContent;
-    assert.match(summaryText, /1 conversa/);
+    assert.match(summaryText, /1 chat/);
     assert.match(summaryText, /\d+ B|KB|MB/);
     assert.equal(summaryText.includes(sampleBase64), false, 'must not expose raw base64');
     assert.equal(summaryText.includes(manager.STALE_BACKUP_KEY), false, 'must not expose internal storage key');
@@ -8632,11 +8650,11 @@ test('Settings dialog renders Stale cache backup section conditionally, clears b
     env.sandbox.localStorage.setItem = originalSetItem;
 
     assert.equal(dialog.open, true, 'Settings dialog must remain open on QuotaExceededError');
-    assert.match(dialog.querySelector('.zapia-manager-dialog-alert').textContent, /armazenamento do navegador está cheio/i);
+    assert.match(dialog.querySelector('.zapia-manager-dialog-alert').textContent, /browser storage is full/i);
 
     // 4. Restore backup -> confirms with showConfirmDialog, restores into IDB, clears key, reloads page
     backupButtons = backupSection.querySelectorAll('button');
-    const restoreBtn = backupButtons.find((btn) => btn.textContent === 'Restaurar cópia');
+    const restoreBtn = backupButtons.find((btn) => btn.textContent === 'Restore backup');
     assert.equal(restoreBtn.disabled, false);
 
     clickEl(restoreBtn);
@@ -8644,7 +8662,7 @@ test('Settings dialog renders Stale cache backup section conditionally, clears b
     const confirmDialog = env.doc.querySelector('dialog[open].zapia-manager-confirm-dialog');
     assert.ok(confirmDialog, 'Restore backup must open showConfirmDialog');
     const confirmRestoreBtn = confirmDialog.querySelectorAll('button')
-      .find((btn) => btn.textContent === 'Restaurar cópia');
+      .find((btn) => btn.textContent === 'Restore backup');
     assert.ok(confirmRestoreBtn);
     clickEl(confirmRestoreBtn);
 
@@ -8748,7 +8766,7 @@ test('describeEmptyChatListState classifies loading, zero chats, all-hidden, and
     activeFilters: new Set(['unread']),
   });
   assert.equal(loading.kind, 'loading');
-  assert.equal(loading.title, 'Carregando conversas…');
+  assert.equal(loading.title, 'Loading chats…');
   assert.equal(loading.detail, '');
   assert.deepEqual(loading.actions, []);
 
@@ -8758,9 +8776,9 @@ test('describeEmptyChatListState classifies loading, zero chats, all-hidden, and
     knownCount: 0,
   });
   assert.equal(noChats.kind, 'no-chats');
-  assert.equal(noChats.title, 'Nenhuma conversa encontrada ainda.');
+  assert.equal(noChats.title, 'No chats found yet.');
   assert.deepEqual(noChats.actions.map((a) => a.key), ['refresh']);
-  assert.equal(noChats.actions[0].label, 'Atualizar conversas');
+  assert.equal(noChats.actions[0].label, 'Refresh chats');
 
   // 3. All known chats hidden in settings (no search/filters)
   const allHidden = manager.describeEmptyChatListState({
@@ -8769,10 +8787,10 @@ test('describeEmptyChatListState classifies loading, zero chats, all-hidden, and
     hiddenCount: 3,
   });
   assert.equal(allHidden.kind, 'all-hidden');
-  assert.equal(allHidden.title, 'Todas as 3 conversas conhecidas estão ocultas.');
-  assert.match(allHidden.detail, /Configurações/i);
+  assert.equal(allHidden.title, 'All 3 known chats are hidden.');
+  assert.match(allHidden.detail, /Settings/i);
   assert.deepEqual(allHidden.actions.map((a) => a.key), ['open-settings']);
-  assert.equal(allHidden.actions[0].label, 'Abrir configurações');
+  assert.equal(allHidden.actions[0].label, 'Open settings');
 
   const singleHidden = manager.describeEmptyChatListState({
     scanning: false,
@@ -8780,7 +8798,7 @@ test('describeEmptyChatListState classifies loading, zero chats, all-hidden, and
     hiddenCount: 1,
   });
   assert.equal(singleHidden.kind, 'all-hidden');
-  assert.equal(singleHidden.title, 'Sua conversa conhecida está oculta.');
+  assert.equal(singleHidden.title, 'Your known chat is hidden.');
 
   // 4. Search + collapsed hideCompleted + filter chips + partial hidden chats
   const defaultView = manager.loadPreferences({ getItem: () => null }).view;
@@ -8794,10 +8812,10 @@ test('describeEmptyChatListState classifies loading, zero chats, all-hidden, and
     prefixes: ['✅', '⚡'],
   });
   assert.equal(combined.kind, 'filtered');
-  assert.equal(combined.title, 'Nenhuma conversa correspondente.');
+  assert.equal(combined.title, 'No matching chats.');
   assert.equal(
     combined.detail,
-    '0 de 6 conversas conhecidas correspondem a busca "quarterly report", Sem prefixo, [nº], ⚡, Não lidas, Ocultar conversas ✅ e 2 conversas ocultas.',
+    '0 of 6 known chats match search "quarterly report", Plain, [nº], ⚡, Unread, Hide ✅ chats, and 2 hidden chats.',
   );
   assert.deepEqual(combined.actions.map((a) => a.key), ['clear-search', 'reset-filters']);
 
@@ -8841,7 +8859,7 @@ test('describeEmptyChatListState classifies loading, zero chats, all-hidden, and
     searchQuery: 'budget',
   });
   assert.equal(searchOnly.kind, 'filtered');
-  assert.equal(searchOnly.detail, '0 de 4 conversas conhecidas correspondem a busca "budget".');
+  assert.equal(searchOnly.detail, '0 of 4 known chats match search "budget".');
   assert.deepEqual(searchOnly.actions.map((a) => a.key), ['clear-search']);
 
   // 6. All chats hidden AND search active -> offers Clear search and Open settings
@@ -9135,7 +9153,7 @@ test('loading empty state renders Loading chats… with no buttons and transitio
     await new Promise((r) => setTimeout(r, 0));
 
     assert.equal(empty.dataset.emptyKind, 'loading');
-    assert.equal(empty.querySelector('.zapia-manager-empty-title').textContent, 'Carregando conversas…');
+    assert.equal(empty.querySelector('.zapia-manager-empty-title').textContent, 'Loading chats…');
     assert.equal(empty.querySelectorAll('button').length, 0);
 
     // Complete scan -> returns to filtered empty state with Clear search enabled again.
@@ -9199,9 +9217,9 @@ test('zero known chats after scan renders No chats found yet with working Refres
         knownCount: 0,
       });
       assert.equal(zeroState.kind, 'no-chats');
-      assert.equal(zeroState.title, 'Nenhuma conversa encontrada ainda.');
+      assert.equal(zeroState.title, 'No chats found yet.');
       assert.deepEqual(zeroState.actions.map((a) => a.key), ['refresh']);
-      assert.equal(zeroState.actions[0].label, 'Atualizar conversas');
+      assert.equal(zeroState.actions[0].label, 'Refresh chats');
     } finally {
       env.sandbox.__zapiaManager.dispose();
     }
@@ -9345,7 +9363,19 @@ test('initial mount in pt-BR has zero hardcoded English controls and live locale
     { id: 'c1', threadId: 't1', title: 'Alpha thread', pinned: false },
     { id: 'c2', threadId: 't2', title: 'Beta thread', pinned: true },
   ];
-  const env = bootUserscriptHarness(chats);
+  const env = bootUserscriptHarness(chats, {
+    initialLocalStorage: {
+      zapia_manager_preferences_v1: JSON.stringify({
+        locale: 'pt-BR',
+        prefixes: ['✔', '🟡'],
+        shortcuts: {
+          'prefix-check': { altKey: true, shiftKey: false, ctrlKey: false, metaKey: false, code: 'KeyC' },
+          'prefix-yellow': { altKey: true, shiftKey: false, ctrlKey: false, metaKey: false, code: 'KeyY' },
+          delete: { altKey: true, shiftKey: false, ctrlKey: false, metaKey: false, code: 'KeyX' },
+        },
+      }),
+    },
+  });
   try {
     const panel = env.doc.querySelector('[data-zapia-manager-panel]');
     assert.ok(panel);
@@ -9480,7 +9510,19 @@ test('delete confirmation dialog renders localized title, overflow summary, and 
   }));
 
   // pt-BR check
-  const envPt = bootUserscriptHarness(chats);
+  const envPt = bootUserscriptHarness(chats, {
+    initialLocalStorage: {
+      zapia_manager_preferences_v1: JSON.stringify({
+        locale: 'pt-BR',
+        prefixes: ['✔', '🟡'],
+        shortcuts: {
+          'prefix-check': { altKey: true, shiftKey: false, ctrlKey: false, metaKey: false, code: 'KeyC' },
+          'prefix-yellow': { altKey: true, shiftKey: false, ctrlKey: false, metaKey: false, code: 'KeyY' },
+          delete: { altKey: true, shiftKey: false, ctrlKey: false, metaKey: false, code: 'KeyX' },
+        },
+      }),
+    },
+  });
   try {
     const panel = envPt.doc.querySelector('[data-zapia-manager-panel]');
     const selectAll = panel.querySelector('[data-focus-key="selection:select-all"]');
@@ -10438,13 +10480,13 @@ test('syncManagedSurfaceLanguages updates managed surface roots and notification
     center.openDrawer({ focusOnOpen: false });
 
     const { politeRegion, assertiveRegion, toastContainer, toastStack, drawerElement } = center.getRegions();
-    assert.equal(panel.getAttribute('lang'), 'pt-BR');
+    assert.equal(panel.getAttribute('lang'), 'en');
     assert.equal(userTitle.getAttribute('lang'), 'pt-BR');
     assert.equal(childControl.getAttribute('lang'), null);
-    assert.equal(toastStack.getAttribute('aria-label'), 'Notificações');
-    assert.equal(drawerElement.getAttribute('aria-label'), 'Histórico de notificações');
-    assert.equal(drawerElement.findAll((el) => el.tagName === 'H2')[0].textContent, 'Notificações');
-    assert.equal(toastStack.children[0].findAll((el) => el.classList.contains('zapia-manager-toast-dismiss'))[0].textContent, 'Dispensar');
+    assert.equal(toastStack.getAttribute('aria-label'), 'Notifications');
+    assert.equal(drawerElement.getAttribute('aria-label'), 'Notification History');
+    assert.equal(drawerElement.findAll((el) => el.tagName === 'H2')[0].textContent, 'Notifications');
+    assert.equal(toastStack.children[0].findAll((el) => el.classList.contains('zapia-manager-toast-dismiss'))[0].textContent, 'Dismiss');
 
     // Switch managed UI surfaces to 'en' without touching host document lang or user-authored content
     manager.syncManagedSurfaceLanguages('en', doc);
@@ -10487,6 +10529,17 @@ test('runtime locale switches in Settings sync lang and localized labels across 
   const env = bootUserscriptHarness(chats, {
     setupDom(doc) {
       doc.documentElement.setAttribute('lang', 'pt-BR');
+    },
+    initialLocalStorage: {
+      zapia_manager_preferences_v1: JSON.stringify({
+        locale: 'auto',
+        prefixes: ['✔', '🟡'],
+        shortcuts: {
+          'prefix-check': { altKey: true, shiftKey: false, ctrlKey: false, metaKey: false, code: 'KeyC' },
+          'prefix-yellow': { altKey: true, shiftKey: false, ctrlKey: false, metaKey: false, code: 'KeyY' },
+          delete: { altKey: true, shiftKey: false, ctrlKey: false, metaKey: false, code: 'KeyX' },
+        },
+      }),
     },
   });
 
@@ -10729,7 +10782,19 @@ test('unread filter chip localizes visible label and tooltip on boot and locale 
 
   const env = bootUserscriptHarness([
     { id: 'c1', threadId: 't1', title: 'Alpha', pinned: false, unreadCount: 2 },
-  ]);
+  ], {
+    initialLocalStorage: {
+      zapia_manager_preferences_v1: JSON.stringify({
+        locale: 'pt-BR',
+        prefixes: ['✔', '🟡'],
+        shortcuts: {
+          'prefix-check': { altKey: true, shiftKey: false, ctrlKey: false, metaKey: false, code: 'KeyC' },
+          'prefix-yellow': { altKey: true, shiftKey: false, ctrlKey: false, metaKey: false, code: 'KeyY' },
+          delete: { altKey: true, shiftKey: false, ctrlKey: false, metaKey: false, code: 'KeyX' },
+        },
+      }),
+    },
+  });
   try {
     const panel = env.doc.querySelector('[data-zapia-manager-panel]');
     const unreadChip = panel.querySelector('.zapia-manager-unread-filter');
@@ -10972,27 +11037,27 @@ test('copySelectedChatsContext isolates per-chat 404/500/cursor-loop/network err
     assert.deepEqual(
       clipboardWrites[0].split('\n\n---\n\n'),
       [
-        '# Alpha\n\n**Usuário**\nSECRET_BODY_thread-0',
-        '# Gamma\n\n**Usuário**\nSECRET_BODY_thread-2',
+        '# Alpha\n\n**User**\nSECRET_BODY_thread-0',
+        '# Gamma\n\n**User**\nSECRET_BODY_thread-2',
       ],
     );
     // Progress reached 6/6 and button reset.
     assert.ok(progressLabels.some((label) => label.includes('6/6')));
-    assert.equal(copyBtn.textContent, 'Copiar contexto');
+    assert.equal(copyBtn.textContent, 'Copy context');
     assert.equal(copyBtn.disabled, false);
 
     // Warning toast is shown with capped failed chat names (3 + 1 more) and both action buttons.
     const toastCard = env.doc.querySelector('.zapia-manager-toast-warning');
     assert.ok(toastCard, 'expected warning toast on partial failure');
     const toastText = toastCard.querySelector('.zapia-manager-toast-message').textContent;
-    assert.match(toastText, /Copiadas 2 conversas, 2 mensagens\./);
-    assert.match(toastText, /"Beta 404", "Delta 500", "Epsilon Loop" e mais 1/);
-    assert.match(toastText, /Não foi possível carregar as mensagens da conversa agora/);
+    assert.match(toastText, /Copied 2 chats, 2 messages\./);
+    assert.match(toastText, /"Beta 404", "Delta 500", "Epsilon Loop" and 1 more/);
+    assert.match(toastText, /Could not load messages for this chat right now/);
 
     const actionButtons = toastCard.querySelectorAll('.zapia-manager-toast-action');
     assert.equal(actionButtons.length, 2);
-    assert.equal(actionButtons[0].textContent, 'Tentar falhas novamente');
-    assert.equal(actionButtons[1].textContent, 'Copiar diagnóstico');
+    assert.equal(actionButtons[0].textContent, 'Retry failed');
+    assert.equal(actionButtons[1].textContent, 'Copy diagnostic');
 
     // Click Copy diagnostic and verify sanitized JSON (no message bodies, no auth token).
     actionButtons[1].dispatchEvent({ type: 'click', bubbles: true, preventDefault() {}, stopPropagation() {} });
@@ -11026,10 +11091,10 @@ test('copySelectedChatsContext isolates per-chat 404/500/cursor-loop/network err
     assert.deepEqual(
       clipboardWrites[2].split('\n\n---\n\n'),
       [
-        '# Beta 404\n\n**Usuário**\nSECRET_BODY_thread-1',
-        '# Delta 500\n\n**Usuário**\nSECRET_BODY_thread-3',
-        '# Epsilon Loop\n\n**Usuário**\nSECRET_BODY_thread-4',
-        '# Zeta Net\n\n**Usuário**\nSECRET_BODY_thread-5',
+        '# Beta 404\n\n**User**\nSECRET_BODY_thread-1',
+        '# Delta 500\n\n**User**\nSECRET_BODY_thread-3',
+        '# Epsilon Loop\n\n**User**\nSECRET_BODY_thread-4',
+        '# Zeta Net\n\n**User**\nSECRET_BODY_thread-5',
       ],
     );
   } finally {
@@ -11091,7 +11156,7 @@ test('copySelectedChatsContext writes nothing to clipboard and shows error toast
     const errorToast = env.doc.querySelector('.zapia-manager-toast-error');
     assert.ok(errorToast, 'expected error toast when all chats fail');
     const msg = errorToast.querySelector('.zapia-manager-toast-message').textContent;
-    assert.match(msg, /Não foi possível copiar o contexto\./);
+    assert.match(msg, /Could not copy context\./);
     assert.match(msg, /"Only Fail A", "Only Fail B"/);
     const actions = errorToast.querySelectorAll('.zapia-manager-toast-action');
     assert.equal(actions.length, 2);
@@ -11188,7 +11253,7 @@ test('copySelectedChatsContext aborts cleanly on cancelActiveOperation without w
 
     assert.deepEqual(abortedThreads, ['thread-2']);
     assert.equal(clipboardWrites.length, 0);
-    assert.equal(copyBtn.textContent, 'Copiar contexto');
+    assert.equal(copyBtn.textContent, 'Copy context');
     assert.equal(copyBtn.disabled, false);
     assert.equal(env.doc.querySelector('.zapia-manager-toast-warning'), null);
     assert.equal(env.doc.querySelector('.zapia-manager-toast-error'), null);
