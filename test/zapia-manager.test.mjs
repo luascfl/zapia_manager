@@ -5228,14 +5228,24 @@ test('syncLoop runs one consolidated 500ms tick with read-then-write ordering an
     assert.equal(intervals500.length, 0);
     assert.equal(timeouts500.length, 1);
 
-    // Consolidated mutation coordinator observes document.documentElement without style/class in attributeFilter
+    // Consolidated mutation coordinator observes document.documentElement without class in attributeFilter
     const activeObservers = h.observers.filter((obs) => obs.connected);
     assert.equal(activeObservers.length, 1);
     const titleObserver = activeObservers[0];
     assert.strictEqual(titleObserver.target, h.document.documentElement);
-    assert.deepEqual([...titleObserver.options.attributeFilter], ['aria-label', 'role']);
+    assert.deepEqual([...titleObserver.options.attributeFilter], ['aria-label', 'aria-expanded', 'role', 'style']);
 
-    // Steady-state 500ms tick executes all reads before writes -> 0 forced layout transitions
+    // Idle steady-state 500ms tick skips redundant DOM scans and geometry reads
+    h.resetMetrics();
+    h.advance(500);
+    assert.equal(h.metrics.rectCalls, 0);
+    assert.equal(h.metrics.forcedLayouts, 0);
+    assert.equal(h.metrics.containsCalls, 0);
+
+    // Dirty 500ms tick executes all reads before writes -> 0 forced layout transitions
+    const geometryObserver = h.observers.find((obs) => obs.target === h.document.documentElement);
+    assert.ok(geometryObserver);
+    geometryObserver.cb([{ type: 'attributes', attributeName: 'aria-label', target: h.headerBtn }]);
     h.resetMetrics();
     h.advance(500);
     assert.ok(h.metrics.rectCalls > 0);
@@ -9236,7 +9246,7 @@ test('consolidated mutation coordinator keeps 1 subtree observer on /chat, 0 com
     assert.equal(activeIdleObservers.length, 1, 'Expected exactly 1 active long-lived subtree observer on /chat');
     assert.strictEqual(activeIdleObservers[0].target, idleEnv.harness.document.documentElement);
     assert.equal(activeIdleObservers[0].options.characterData, true);
-    assert.deepEqual([...activeIdleObservers[0].options.attributeFilter], ['aria-label', 'role']);
+    assert.deepEqual([...activeIdleObservers[0].options.attributeFilter], ['aria-label', 'aria-expanded', 'role', 'style']);
 
     idleEnv.resetCounts();
     idleEnv.harness.timers.advanceSync(2000);
@@ -9274,9 +9284,13 @@ test('consolidated mutation coordinator keeps 1 subtree observer on /chat, 0 com
     assert.ok(streamEnv.counts.observerDeliveries <= 60, `Expected <= 60 deliveries, got ${streamEnv.counts.observerDeliveries}`);
     assert.equal(streamEnv.counts.composerRectReads, 0, 'Streaming message tokens must not rescan composer rect');
     assert.equal(
-      streamEnv.counts.headingQueries,
       idleHeadingQueries,
-      `Streaming tokens should not increase h1/h2/h3 queries over idle (${streamEnv.counts.headingQueries} vs ${idleHeadingQueries})`,
+      0,
+      `Idle syncLoop ticks should execute 0 h1/h2/h3 queries, got ${idleHeadingQueries}`,
+    );
+    assert.ok(
+      streamEnv.counts.headingQueries <= 4,
+      `Streaming tokens should query h1/h2/h3 at most once per 500ms tick over 2000ms, got ${streamEnv.counts.headingQueries}`,
     );
 
     // Heading mutation still schedules browser tab title sync
@@ -10828,6 +10842,281 @@ test('copySelectedChatsContext aborts cleanly on cancelActiveOperation without w
     assert.equal(env.doc.querySelector('.zapia-manager-toast-error'), null);
   } finally {
     env.sandbox.__zapiaManager.dispose();
+  }
+});
+
+test('idle syncLoop ticks execute 0 flt-semantics scans, 0 nav button queries, and 0 renderManagerPanel runs across 20 ticks, and active ticks use at most 1 sidebar button query', () => {
+  const pageUrl = 'https://app.zapia.com/chat?pulsusNumber=thread-1';
+  const counters = {
+    fltSemanticsScans: 0,
+    documentFltSemanticsScans: 0,
+    navButtonQueries: 0,
+    querySelectorAll: 0,
+    getBoundingClientRect: 0,
+    getClientRects: 0,
+    getComputedStyle: 0,
+    querySelector: 0,
+    renderManagerPanelCalls: 0,
+    titleSets: 0,
+  };
+  let docRootEl = null;
+  let navEl = null;
+  let headerBtn = null;
+  let sectionMarker = null;
+  let chatGroup = null;
+  let inputEl = null;
+
+  const resetCounters = () => {
+    counters.fltSemanticsScans = 0;
+    counters.documentFltSemanticsScans = 0;
+    counters.navButtonQueries = 0;
+    counters.querySelectorAll = 0;
+    counters.getBoundingClientRect = 0;
+    counters.getClientRects = 0;
+    counters.getComputedStyle = 0;
+    counters.querySelector = 0;
+    counters.renderManagerPanelCalls = 0;
+    counters.titleSets = 0;
+  };
+
+  const harness = createUserscriptVmHarness({
+    vmMode: 'createContext',
+    url: pageUrl,
+    virtualTimers: true,
+    dateMode: 'virtual',
+    includeDocumentElement: true,
+    trackConnectedFlag: true,
+    geometryCounters: counters,
+    transformSource: (src) => src
+      .replace(
+        'function renderManagerPanel(precomputedChats = null, options = {}) {',
+        'function renderManagerPanel(precomputedChats = null, options = {}) { window.__testOnRenderManagerPanel?.();',
+      )
+      .replace(
+        'window.__zapiaManager = Object.freeze({',
+        `window.__testHooks = {
+          getChatViewport,
+          discoverChatRows,
+          nativeNavigationAtHome,
+          hasChatHoverAction,
+          captureNativeSections,
+          renderManagerPanel,
+          setKnownChats,
+          getKnownChats: () => knownChats,
+          getSemanticsRevision: () => semanticsRevision,
+          getPanelShell: () => panelShell,
+        };
+        window.__zapiaManager = Object.freeze({`,
+      ),
+    windowOverrides: {
+      __testOnRenderManagerPanel: () => {
+        counters.renderManagerPanelCalls += 1;
+      },
+    },
+    hooks: {
+      onQuerySelectorAll: (sel, el) => {
+        if (sel === 'flt-semantics' && el === docRootEl) {
+          counters.documentFltSemanticsScans += 1;
+        }
+        if (el === navEl && String(sel).includes('flt-semantics[role="button"]')) {
+          counters.navButtonQueries += 1;
+        }
+      },
+    },
+    onTitleSet: () => {
+      counters.titleSets += 1;
+    },
+    sessionStorageEntries: {
+      zapia_manager_dev_snapshot: JSON.stringify({
+        chats: Array.from({ length: 12 }, (_, i) => ({
+          id: `text:Conversa ${i + 1}`,
+          title: `Conversa ${i + 1}`,
+          pinned: i < 2,
+          threadId: `thread-${i + 1}`,
+        })),
+        filters: [],
+        selection: [],
+        sidebarTopOffset: 100,
+        activeCatalogueId: 'text:Conversa 1',
+        activeCatalogueUrl: pageUrl,
+        listScroll: 0,
+        complete: true,
+      }),
+    },
+    fetch: async () => ({ ok: false, status: 500, json: async () => ({}) }),
+    setupDom({ document, body, MockElement }) {
+      docRootEl = document.documentElement;
+      document.head = new MockElement('head');
+      const host = new MockElement('flt-semantics-host');
+      const rootSem = new MockElement('flt-semantics');
+      navEl = new MockElement('flt-semantics', {
+        attrs: { role: 'navigation', 'aria-label': 'Menu de navegação' },
+        rect: { left: 0, top: 0, right: 280, bottom: 900, width: 280, height: 900 },
+      });
+      const newChatBtn = new MockElement('flt-semantics', {
+        attrs: { role: 'button' },
+        text: 'Novo Chat',
+        rect: { left: 12, top: 64, right: 260, bottom: 96, width: 248, height: 32 },
+      });
+      const profileBtn = new MockElement('flt-semantics', {
+        attrs: { role: 'button' },
+        text: 'user@example.com',
+        rect: { left: 16, top: 840, right: 260, bottom: 880, width: 244, height: 40 },
+      });
+      chatGroup = new MockElement('flt-semantics', {
+        attrs: { role: 'group' },
+        rect: { left: 0, top: 100, right: 280, bottom: 820, width: 280, height: 720 },
+      });
+      sectionMarker = new MockElement('flt-semantics', {
+        attrs: { role: 'button', 'aria-expanded': 'true' },
+        text: 'Fixados',
+        rect: { left: 8, top: 100, right: 270, bottom: 118, width: 262, height: 18 },
+      });
+      const conversasMarker = new MockElement('flt-semantics', {
+        attrs: { role: 'button', 'aria-expanded': 'true' },
+        text: 'Conversas',
+        rect: { left: 8, top: 196, right: 270, bottom: 214, width: 262, height: 18 },
+      });
+      chatGroup.append(sectionMarker);
+      for (let i = 0; i < 12; i += 1) {
+        if (i === 2) chatGroup.append(conversasMarker);
+        chatGroup.append(new MockElement('flt-semantics', {
+          attrs: { role: 'button' },
+          text: `Conversa ${i + 1}`,
+          rect: { left: 8, top: 120 + i * 40, right: 270, bottom: 156 + i * 40, width: 262, height: 36 },
+        }));
+      }
+      navEl.append(newChatBtn, chatGroup, profileBtn);
+
+      headerBtn = new MockElement('flt-semantics', {
+        attrs: { role: 'button', 'aria-description': 'Informações do chat' },
+        text: 'Projeto Alpha',
+        rect: { left: 320, top: 12, right: 600, bottom: 48, width: 280, height: 36 },
+      });
+      const attachBtn = new MockElement('flt-semantics', {
+        attrs: { role: 'button', 'aria-label': 'Adicionar anexo' },
+        text: 'Adicionar anexo',
+        rect: { left: 320, top: 820, right: 360, bottom: 860, width: 40, height: 40 },
+      });
+      const messagesPane = new MockElement('flt-semantics');
+      for (let i = 0; i < 180; i += 1) {
+        messagesPane.append(new MockElement('flt-semantics', {
+          attrs: { 'aria-label': `Mensagem de Zapia: Mensagem ${i}${i === 179 ? ' [42]' : ''}` },
+          rect: { left: 320, top: 120 + (i % 15) * 40, right: 900, bottom: 156 + (i % 15) * 40, width: 580, height: 36 },
+        }));
+      }
+      inputEl = new MockElement('input', {
+        attrs: { type: 'text' },
+        rect: { left: 320, top: 820, right: 800, bottom: 860, width: 480, height: 40 },
+      });
+      rootSem.append(navEl, headerBtn, attachBtn, messagesPane);
+      host.append(rootSem);
+      body.append(host, inputEl);
+    },
+  });
+
+  try {
+    const geometryObserver = harness.observers.find((obs) => obs.target === harness.document.documentElement);
+    assert.ok(geometryObserver, 'layoutGeometryObserver should observe documentElement');
+    assert.deepEqual(
+      [...geometryObserver.options.attributeFilter],
+      ['aria-label', 'aria-expanded', 'role', 'style'],
+    );
+
+    // Allow initial convergence (1 tick after boot)
+    harness.timers.advanceSync(500);
+
+    // 1. Idle benchmark: 20 idle 500ms ticks must perform 0 DOM scans, 0 nav button queries, and 0 panel rerenders
+    resetCounters();
+    for (let i = 0; i < 20; i += 1) {
+      harness.timers.advanceSync(500);
+    }
+    assert.equal(counters.fltSemanticsScans, 0, 'idle ticks must execute 0 flt-semantics scans');
+    assert.equal(counters.navButtonQueries, 0, 'idle ticks must execute 0 nav.querySelectorAll button queries');
+    assert.equal(counters.getBoundingClientRect, 0, 'idle ticks must execute 0 getBoundingClientRect calls');
+    assert.equal(counters.getComputedStyle, 0, 'idle ticks must execute 0 getComputedStyle calls');
+    assert.equal(counters.renderManagerPanelCalls, 0, 'idle ticks must execute 0 renderManagerPanel calls');
+
+    // Throttled browser tab title sync still restores clobbered title on idle tick without DOM scans
+    harness.document.title = 'Clobbered by Flutter';
+    resetCounters();
+    harness.timers.advanceSync(500);
+    assert.equal(counters.fltSemanticsScans, 0);
+    assert.equal(counters.navButtonQueries, 0);
+    assert.equal(counters.renderManagerPanelCalls, 0);
+    assert.equal(counters.titleSets, 1);
+    assert.ok(harness.document.title.includes('Projeto Alpha'));
+
+    // 2. Active tick with dirty semanticsRevision (aria-expanded / role / style): <= 1 nav button query, 0 panel rerender when inputs unchanged
+    for (const attr of ['aria-expanded', 'role', 'style']) {
+      resetCounters();
+      geometryObserver.cb([{ type: 'attributes', attributeName: attr, target: sectionMarker }]);
+      harness.timers.advanceSync(500);
+      assert.equal(counters.documentFltSemanticsScans, 1, `active tick (${attr}) should run 1 document flt-semantics scan`);
+      assert.equal(counters.navButtonQueries, 1, `active tick (${attr}) must run at most 1 nav.querySelectorAll button query`);
+      assert.equal(counters.renderManagerPanelCalls, 0, `active tick (${attr}) must skip renderManagerPanel when panel inputs did not change`);
+    }
+
+    // 3. Invalidation triggers:
+    // 3a. focusin / focusout bump semanticsRevision and focusing a text field triggers a full sync pass
+    const revBeforeFocus = harness.window.__testHooks.getSemanticsRevision();
+    harness.document.dispatchEvent(new Event('focusin'));
+    assert.equal(harness.window.__testHooks.getSemanticsRevision(), revBeforeFocus + 1);
+    harness.document.activeElement = inputEl;
+    resetCounters();
+    harness.timers.advanceSync(500);
+    assert.equal(counters.navButtonQueries, 1, 'focusing text field should trigger an active sync pass');
+    assert.equal(counters.renderManagerPanelCalls, 0, 'blocked focus pass without forceRender should not rerender panel');
+
+    harness.document.activeElement = harness.document.body;
+    harness.document.dispatchEvent(new Event('focusout'));
+    assert.equal(harness.window.__testHooks.getSemanticsRevision(), revBeforeFocus + 2);
+    resetCounters();
+    harness.timers.advanceSync(500);
+    assert.equal(counters.navButtonQueries, 1, 'blurring text field should trigger an active sync pass');
+
+    // 3b. Window resize triggers a full sync pass
+    harness.sandbox.innerWidth = 1024;
+    harness.window.dispatchEvent(new Event('resize'));
+    resetCounters();
+    harness.timers.advanceSync(500);
+    assert.equal(counters.navButtonQueries, 1, 'window resize should trigger an active sync pass');
+
+    // 3c. Changing location.href triggers a full sync pass AND panel update
+    harness.sandbox.location = new URL('https://app.zapia.com/chat?pulsusNumber=thread-2');
+    resetCounters();
+    harness.timers.advanceSync(500);
+    assert.equal(counters.navButtonQueries, 1, 'route change should trigger an active sync pass');
+    assert.equal(counters.renderManagerPanelCalls, 1, 'route change should trigger renderManagerPanel');
+
+    // Converge after activeCatalogueId reset on route change
+    harness.timers.advanceSync(500);
+
+    // 3d. Updating knownChats triggers a full sync pass AND panel update
+    resetCounters();
+    const updatedChats = [
+      ...harness.window.__testHooks.getKnownChats(),
+      { id: 'text:Conversa 13', title: 'Conversa 13', pinned: false, threadId: 'thread-13' },
+    ];
+    harness.window.__testHooks.setKnownChats(updatedChats);
+    harness.timers.advanceSync(500);
+    assert.equal(counters.navButtonQueries, 1, 'knownChats update should trigger an active sync pass');
+    assert.equal(counters.renderManagerPanelCalls, 1, 'knownChats update should trigger renderManagerPanel');
+
+    // 4. Public helper signatures work without precomputed arguments
+    const hooks = harness.window.__testHooks;
+    const vp = hooks.getChatViewport();
+    assert.equal(vp.nav, navEl);
+    assert.equal(hooks.nativeNavigationAtHome(vp), true);
+    assert.equal(hooks.hasChatHoverAction(vp), false);
+    hooks.captureNativeSections(vp);
+    const discovered = hooks.discoverChatRows(vp);
+    assert.equal(discovered.length, 12);
+    resetCounters();
+    hooks.renderManagerPanel();
+    assert.equal(counters.renderManagerPanelCalls, 1);
+  } finally {
+    harness.window.__zapiaManager.dispose();
   }
 });
 
