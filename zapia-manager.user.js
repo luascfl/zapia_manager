@@ -4428,6 +4428,9 @@
   let syncLoopTimer = null;
   let semanticsRevision = 0;
   let chatIdButtonPlanCache = null;
+  let lastSyncLoopKey = null;
+  let lastSyncActiveTabTitle = '';
+  let lastPanelRenderKey = null;
 
   function invalidateLayoutGeometryCache(scope = 'all') {
     semanticsRevision += 1;
@@ -4599,9 +4602,14 @@
       invalidateLayoutGeometryCache('all');
       syncSidebarWheelGuard();
     };
+    const handleFocusChange = () => {
+      semanticsRevision += 1;
+    };
     window.addEventListener('resize', handleViewportChange, { passive: true, signal: lifetime.signal });
     window.addEventListener('popstate', handleViewportChange, { passive: true, signal: lifetime.signal });
     window.addEventListener('hashchange', handleViewportChange, { passive: true, signal: lifetime.signal });
+    document.addEventListener('focusin', handleFocusChange, { passive: true, signal: lifetime.signal });
+    document.addEventListener('focusout', handleFocusChange, { passive: true, signal: lifetime.signal });
 
     if (layoutGeometryObserver || !document.documentElement) return;
     layoutGeometryObserver = new MutationObserver((mutations) => {
@@ -4630,7 +4638,7 @@
       childList: true,
       subtree: true,
       attributes: true,
-      attributeFilter: ['aria-label'],
+      attributeFilter: ['aria-label', 'aria-expanded', 'role', 'style'],
       characterData: true,
     });
   }
@@ -4651,6 +4659,9 @@
     lastPointerY = null;
     layoutGeometryObserver = null;
     invalidateLayoutGeometryCache('all');
+    lastSyncLoopKey = null;
+    lastSyncActiveTabTitle = '';
+    lastPanelRenderKey = null;
     syncLoopTimer = null;
     actionRefreshTimer = null;
     cancelSearchDebounce();
@@ -4935,7 +4946,7 @@
     } : null;
   }
 
-  function getChatViewport(allSemantics = null) {
+  function getChatViewport(allSemantics = null, navButtons = null) {
     const nav = allSemantics
       ? allSemantics.find((node) => node.getAttribute('aria-label') === 'Menu de navegação')
       : document.querySelector('flt-semantics[aria-label="Menu de navegação"]');
@@ -4944,7 +4955,7 @@
 
     const navRect = nav.getBoundingClientRect();
 
-    const buttons = [
+    const buttons = navButtons ?? [
       ...nav.querySelectorAll('flt-semantics[role="button"]'),
     ];
 
@@ -5012,14 +5023,16 @@
     };
   }
 
-  function hasChatHoverAction(viewport) {
+  function hasChatHoverAction(viewport, navButtons = null) {
     if (!viewport?.nav) return false;
 
-    return [
+    const buttons = navButtons ?? [
       ...viewport.nav.querySelectorAll(
         'flt-semantics[role="button"]',
       ),
-    ].some((element) => {
+    ];
+
+    return buttons.some((element) => {
       if (
         !isHoverActionLabel(semanticLabel(element))
         || !isVisible(element)
@@ -5034,13 +5047,14 @@
     });
   }
 
-  function discoverChatRows(viewport = getChatViewport(), clip = true, rowRects = null) {
+  function discoverChatRows(viewport = getChatViewport(), clip = true, rowRects = null, navButtons = null) {
     if (!viewport?.nav) return [];
 
     const cachedRects = rowRects ?? new Map();
     const candidates = [];
+    const buttons = navButtons ?? viewport.nav.querySelectorAll('flt-semantics[role="button"]');
 
-    for (const row of viewport.nav.querySelectorAll('flt-semantics[role="button"]')) {
+    for (const row of buttons) {
       if (row.closest('[data-zapia-manager-control]')) continue;
       const rawText = normalizeSpace(row.textContent);
       if (rawText.length === 0) continue;
@@ -6298,8 +6312,12 @@
   }
 
   function hasFocusedTextEntry() {
-    if (isEditableTarget(document.activeElement)) {
+    const active = document.activeElement;
+    if (isEditableTarget(active)) {
       return true;
+    }
+    if (!active || active === document.body || active === document.documentElement) {
+      return false;
     }
 
     return Boolean(
@@ -7229,9 +7247,16 @@
     });
   }
 
-  function captureNativeSections(viewport) {
+  function captureNativeSections(viewport, navButtons = null) {
     if (!viewport?.nav) return;
-    for (const marker of viewport.nav.querySelectorAll('flt-semantics[role="button"][aria-expanded]')) {
+    const markers = navButtons
+      ? navButtons.filter((node) => (
+        node.hasAttribute
+          ? node.hasAttribute('aria-expanded')
+          : node.getAttribute('aria-expanded') !== null
+      ))
+      : viewport.nav.querySelectorAll('flt-semantics[role="button"][aria-expanded]');
+    for (const marker of markers) {
       const label = semanticLabel(marker);
       if (label !== 'Fixados' && label !== 'Conversas') continue;
       const group = marker.parentElement;
@@ -7264,10 +7289,13 @@
 
   function collectSidebarChats() {
     const viewport = getChatViewport();
-    captureNativeSections(viewport);
+    const navButtons = viewport?.nav
+      ? [...viewport.nav.querySelectorAll('flt-semantics[role="button"]')]
+      : null;
+    captureNativeSections(viewport, navButtons);
     const rowRects = new Map();
     const groupOrigins = new Map();
-    return discoverChatRows(viewport, false, rowRects).map(
+    return discoverChatRows(viewport, false, rowRects, navButtons).map(
       (row) => nativeChatRecord(row, rowRects, groupOrigins),
     );
   }
@@ -7329,10 +7357,10 @@
     return scrollSidebar(deltaY, 1800, signal);
   }
 
-  function nativeNavigationAtHome(viewport = getChatViewport()) {
+  function nativeNavigationAtHome(viewport = getChatViewport(), navButtons = null) {
     if (!viewport?.nav) return false;
-    const first = [...viewport.nav.querySelectorAll('flt-semantics[role="button"]')]
-      .find((element) => isNewChatLabel(semanticLabel(element)));
+    const buttons = navButtons ?? [...viewport.nav.querySelectorAll('flt-semantics[role="button"]')];
+    const first = buttons.find((element) => isNewChatLabel(semanticLabel(element)));
     return Boolean(first && first.getBoundingClientRect().top >= viewport.navRect.top + HEADER_CLIP_TOP);
   }
 
@@ -9077,6 +9105,45 @@
     syncProgressBanner(panelShell);
   }
 
+  function isPanelShellConnected() {
+    return Boolean(panelShell && panelShell.panel.isConnected !== false && panelShell.panel.parentNode);
+  }
+
+  function panelRenderInputKey() {
+    const selectionKey = selectedChatIds.size === 0 ? '' : [...selectedChatIds].join('\0');
+    const copyRunning = Boolean(copyState || copyProgress);
+    const locks = computeControlLocks({
+      chatScanRunning,
+      chatActionDepth,
+      copyRunning,
+      onlyUnprefixed: preferences.view.onlyUnprefixed,
+    });
+    const locksKey = `${locks.mutatingLocked}|${locks.rowActionLocked}|${locks.refreshLocked}|${locks.copyLocked}|${locks.searchLocked}|${locks.filtersLocked}`;
+    return [
+      filteredChatsCacheKey(),
+      locksKey,
+      selectionKey,
+      activeLocale(),
+      preferences.panel.minimized ? '1' : '0',
+      location.href,
+      activeCatalogueId ?? '',
+      activeRowAction?.chatId ?? '',
+      activeRowAction?.kind ?? '',
+      chatScanRunning ? '1' : '0',
+      scanFoundCount,
+      batchProgress,
+      copyProgress,
+      staleThreadIds.length,
+      isSearchComposing ? '1' : '0',
+      searchDebounceTimer !== null ? '1' : '0',
+    ].join('\x1f');
+  }
+
+  function shouldRenderManagerPanel(forceRender = false) {
+    if (forceRender || !isPanelShellConnected()) return true;
+    return panelRenderInputKey() !== lastPanelRenderKey;
+  }
+
   function renderManagerPanel(precomputedChats = null, options = {}) {
     let skipLayoutSync = Boolean(options?.skipLayoutSync);
     let requestedFocusKey = options?.focusKey ?? null;
@@ -9201,6 +9268,7 @@
       if (minimized) {
         shell.lastBusy = busy;
         shell.lastLocksKey = locksKey;
+        lastPanelRenderKey = panelRenderInputKey();
         return;
       }
 
@@ -9417,6 +9485,7 @@
       shell.lastActionsVisible = actionsVisible;
       shell.lastBusy = locks.rowActionLocked;
       shell.lastLocksKey = locksKey;
+      lastPanelRenderKey = panelRenderInputKey();
     } finally {
       if (requestedFocusKey) {
         restoreFocusSnapshot(
@@ -9451,6 +9520,7 @@
     panelShell?.rowPool?.clear();
     panelShell?.panel.remove();
     panelShell = null;
+    lastPanelRenderKey = null;
     document.querySelector(
       '[data-zapia-manager-panel]',
     )?.remove();
@@ -9715,6 +9785,7 @@
     focusedTextEntry = hasFocusedTextEntry(),
     radarOpen = isRadarOverlayOpen(),
     sidebarLayoutPlan = null,
+    navButtons = null,
   } = {}) {
     const previousScroll = document.querySelector('[data-zapia-manager-panel] .zapia-manager-chat-list')?.scrollTop ?? null;
     const layoutPlan = sidebarLayoutPlan ?? readNativeSidebarLayoutPlan({ viewport, radarOpen });
@@ -9730,10 +9801,13 @@
     const hasAccessibilityPlaceholder = Boolean(
       document.querySelector('flt-semantics-placeholder[aria-label="Enable accessibility"]'),
     );
+    const sidebarButtons = navButtons ?? (
+      viewport?.nav ? [...viewport.nav.querySelectorAll('flt-semantics[role="button"]')] : null
+    );
     const rowRects = new Map();
-    const rows = discoverChatRows(viewport, true, rowRects);
-    const hoverActionOpen = hasChatHoverAction(viewport);
-    captureNativeSections(viewport);
+    const rows = discoverChatRows(viewport, true, rowRects, sidebarButtons);
+    const hoverActionOpen = hasChatHoverAction(viewport, sidebarButtons);
+    captureNativeSections(viewport, sidebarButtons);
     const groupOrigins = new Map();
     const rowRecords = !chatScanRunning && !hoverActionOpen
       ? rows.map((row) => nativeChatRecord(row, rowRects, groupOrigins))
@@ -9791,13 +9865,14 @@
     }
 
     if (hoverActionOpen) {
-      if (knownChats.length) {
+      if (knownChats.length && shouldRenderManagerPanel(forceRender)) {
         renderManagerPanel({ skipLayoutSync: true, previousScroll });
       }
       applyNativeSidebarLayoutPlan(layoutPlan);
       return;
     }
 
+    let knownChatsChanged = false;
     if (!chatScanRunning && rowRecords) {
       const merged = mergeChatList(
         knownChats,
@@ -9807,6 +9882,7 @@
       if (merged.length !== knownChats.length
         || merged.some((chat, index) => chat.pinned !== knownChats[index]?.pinned)) {
         setKnownChats(merged);
+        knownChatsChanged = true;
       }
     }
 
@@ -9815,7 +9891,9 @@
       void scanAllChats().catch((error) => reportActionError(error, 'Sidebar chat scan failed'));
     }
 
-    renderManagerPanel({ skipLayoutSync: true, previousScroll });
+    if (shouldRenderManagerPanel(forceRender || knownChatsChanged)) {
+      renderManagerPanel({ skipLayoutSync: true, previousScroll });
+    }
     applyNativeSidebarLayoutPlan(layoutPlan);
   }
 
@@ -11239,6 +11317,7 @@
         cancelBrowserTabTitleTimer();
         return;
       }
+      lastSyncLoopKey = null;
       reconcileCatalogue();
       void refreshPendingReplies();
       syncLoop();
@@ -11287,19 +11366,57 @@
     syncLoop();
   }
 
+  function readSyncLoopKey(focusedTextEntry) {
+    return [
+      semanticsRevision,
+      location.href,
+      `${window.innerWidth}x${window.innerHeight}`,
+      focusedTextEntry ? '1' : '0',
+      isRadarOverlayOpen() ? '1' : '0',
+      chatScanRunning ? '1' : '0',
+      chatActionDepth,
+      baseCatalogueCacheKey(),
+      catalogueSearchQuery,
+      activeCatalogueId ?? '',
+      selectedChatIds.size === 0 ? '' : [...selectedChatIds].join('\0'),
+      isPanelShellConnected() ? '1' : '0',
+      apiSession ? '1' : '0',
+      chatScanStarted ? '1' : '0',
+      sidebarHomePending ? '1' : '0',
+      staleThreadIds.length,
+      batchProgress,
+      copyProgress,
+      copyState ? '1' : '0',
+      activeRowAction?.chatId ?? '',
+    ].join('\x1f');
+  }
+
   function syncLoop() {
     cancelSyncLoopTimer();
     if (lifetime.signal.aborted || document.hidden) return;
 
     // Phase 1: DOM reads only (no style/class/DOM mutations)
     const openThreadReadChanged = syncOpenThreadRead({ deferRender: true });
+    const focusedTextEntry = hasFocusedTextEntry();
+    const syncKey = readSyncLoopKey(focusedTextEntry);
+    if (!openThreadReadChanged && syncKey === lastSyncLoopKey) {
+      if (Date.now() - lastBrowserTabTitleSyncAt >= BROWSER_TAB_TITLE_THROTTLE_MS) {
+        applyBrowserTabTitle(lastSyncActiveTabTitle);
+      }
+      if (!lifetime.signal.aborted && !document.hidden) {
+        syncLoopTimer = later(syncLoop, 500);
+      }
+      return;
+    }
+
     const allSemantics = [...document.querySelectorAll('flt-semantics')];
     const buttonNodes = allSemantics.filter((node) => node.getAttribute('role') === 'button');
     refreshRadarOverlayState(buttonNodes);
     const radarOpen = isRadarOverlayOpen();
-    const focusedTextEntry = hasFocusedTextEntry();
-    const viewport = getChatViewport(allSemantics);
-    const navAtHome = nativeNavigationAtHome(viewport);
+    const nav = allSemantics.find((node) => node.getAttribute('aria-label') === 'Menu de navegação') ?? null;
+    const navButtons = nav ? [...nav.querySelectorAll('flt-semantics[role="button"]')] : null;
+    const viewport = getChatViewport(allSemantics, navButtons);
+    const navAtHome = nativeNavigationAtHome(viewport, navButtons);
     const headerTitle = currentChatHeaderTitle(buttonNodes);
     const activeTabTitle = getActiveChatTitleForBrowserTab(headerTitle, buttonNodes);
     const renameMenuAction = visibleMenuAction(MENU_RENAME_ACTION, buttonNodes);
@@ -11325,9 +11442,11 @@
       focusedTextEntry,
       radarOpen,
       sidebarLayoutPlan,
+      navButtons,
     });
 
     // Phase 2: DOM writes only (no geometry reads)
+    lastSyncActiveTabTitle = activeTabTitle;
     if (Date.now() - lastBrowserTabTitleSyncAt >= BROWSER_TAB_TITLE_THROTTLE_MS) {
       applyBrowserTabTitle(activeTabTitle);
     }
@@ -11339,6 +11458,8 @@
     } else if (chatInfoTitleCopyButton) {
       removeChatInfoTitleCopyButton();
     }
+
+    lastSyncLoopKey = syncKey;
 
     if (!lifetime.signal.aborted && !document.hidden) {
       syncLoopTimer = later(syncLoop, 500);
