@@ -9267,3 +9267,72 @@ test('zero known chats after scan renders No chats found yet with working Refres
   }
 });
 
+test('unread filter chip localizes visible label and tooltip on boot and locale switches without overwriting aria-label', () => {
+  assert.equal(manager.MESSAGES.en['panel.filterUnreadLabel'], 'Unread');
+  assert.equal(manager.MESSAGES['pt-BR']['panel.filterUnreadLabel'], 'Não lidas');
+
+  const env = bootUserscriptHarness([
+    { id: 'c1', threadId: 't1', title: 'Alpha', pinned: false, unreadCount: 2 },
+  ]);
+  try {
+    const panel = env.doc.querySelector('[data-zapia-manager-panel]');
+    const unreadChip = panel.querySelector('.zapia-manager-unread-filter');
+    const numberedChip = panel.querySelector('[data-focus-key="filter:numbered"]');
+    const prefix0Chip = panel.querySelector('[data-focus-key="filter:prefix-0"]');
+    const prefix1Chip = panel.querySelector('[data-focus-key="filter:prefix-1"]');
+    assert.ok(unreadChip);
+    assert.ok(numberedChip);
+    assert.ok(prefix0Chip);
+    assert.ok(prefix1Chip);
+
+    // Initial boot in default pt-BR localizes visible label and hint without setting aria-label.
+    assert.equal(unreadChip.textContent, 'Não lidas');
+    assert.equal(unreadChip.title, manager.MESSAGES['pt-BR']['panel.filterUnread']);
+    assert.equal(unreadChip.getAttribute('aria-description'), manager.MESSAGES['pt-BR']['panel.filterUnread']);
+    assert.equal(unreadChip.getAttribute('aria-label'), null);
+
+    const switchLocale = (nextLocale) => {
+      panel.querySelector('.zapia-manager-settings-trigger').dispatchEvent({ type: 'click', bubbles: true });
+      const dialog = env.doc.querySelector('dialog[open].zapia-manager-settings');
+      assert.ok(dialog);
+      const select = dialog.querySelector('select');
+      assert.ok(select);
+      select.value = nextLocale;
+      dialog.querySelectorAll('.zapia-manager-settings-actions button')[1].dispatchEvent({ type: 'click', bubbles: true });
+    };
+
+    // Simulate a stale aria-label on the unread chip before switching locale to verify it is cleared.
+    unreadChip.setAttribute('aria-label', 'Stale label');
+
+    // Switch to English
+    switchLocale('en');
+    assert.equal(unreadChip.textContent, 'Unread');
+    assert.equal(unreadChip.title, manager.MESSAGES.en['panel.filterUnread']);
+    assert.equal(unreadChip.getAttribute('aria-description'), manager.MESSAGES.en['panel.filterUnread']);
+    assert.equal(unreadChip.getAttribute('aria-label'), null);
+    assert.equal(numberedChip.title, manager.MESSAGES.en['panel.filterNumbered']);
+    assert.equal(numberedChip.getAttribute('aria-description'), manager.MESSAGES.en['panel.filterNumbered']);
+    assert.equal(numberedChip.getAttribute('aria-label'), null);
+    assert.equal(prefix0Chip.title, manager.MESSAGES.en['panel.filterPrefixFirst']);
+    assert.equal(prefix0Chip.getAttribute('aria-label'), manager.MESSAGES.en['panel.filterPrefixFirst']);
+    assert.equal(prefix1Chip.title, manager.MESSAGES.en['panel.filterPrefixSecond']);
+    assert.equal(prefix1Chip.getAttribute('aria-label'), manager.MESSAGES.en['panel.filterPrefixSecond']);
+
+    // Switch back to pt-BR
+    switchLocale('pt-BR');
+    assert.equal(unreadChip.textContent, 'Não lidas');
+    assert.equal(unreadChip.title, manager.MESSAGES['pt-BR']['panel.filterUnread']);
+    assert.equal(unreadChip.getAttribute('aria-description'), manager.MESSAGES['pt-BR']['panel.filterUnread']);
+    assert.equal(unreadChip.getAttribute('aria-label'), null);
+    assert.equal(numberedChip.title, manager.MESSAGES['pt-BR']['panel.filterNumbered']);
+    assert.equal(numberedChip.getAttribute('aria-description'), manager.MESSAGES['pt-BR']['panel.filterNumbered']);
+    assert.equal(numberedChip.getAttribute('aria-label'), null);
+    assert.equal(prefix0Chip.title, manager.MESSAGES['pt-BR']['panel.filterPrefixFirst']);
+    assert.equal(prefix0Chip.getAttribute('aria-label'), manager.MESSAGES['pt-BR']['panel.filterPrefixFirst']);
+    assert.equal(prefix1Chip.title, manager.MESSAGES['pt-BR']['panel.filterPrefixSecond']);
+    assert.equal(prefix1Chip.getAttribute('aria-label'), manager.MESSAGES['pt-BR']['panel.filterPrefixSecond']);
+  } finally {
+    env.sandbox.__zapiaManager.dispose();
+  }
+});
+
