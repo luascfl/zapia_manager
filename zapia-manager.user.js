@@ -37,7 +37,6 @@
   const PREFERENCES_STORAGE_KEY = 'zapia_manager_preferences_v1';
   let preferences = structuredClone(DEFAULT_PREFERENCES);
 
-  const SUPPORTED_LOCALES = Object.freeze(['pt-BR', 'en']);
   const LOCALE_PREFERENCES = Object.freeze(['auto', 'pt-BR', 'en']);
 
   const MESSAGES = Object.freeze({
@@ -3959,7 +3958,6 @@
       .zapia-manager-settings-backup-summary { margin: 0 0 8px; font-size: 12px; color: #cbd4dc; line-height: 1.4; }
       .zapia-manager-settings-backup-warning { margin: 0 0 8px; font-size: 12px; color: #ffd6d6; line-height: 1.4; padding: 6px 8px; border-radius: 5px; background: #3b1818; border: 1px solid #f28b82; }
       .zapia-manager-settings-backup-actions { display: flex; flex-wrap: wrap; gap: 7px; }
-      .zapia-manager-toast-region { position: fixed; z-index: 2147483647 !important; right: 16px; bottom: 16px; display: grid; gap: 6px; max-inline-size: min(340px, calc(100vw - 32px)); pointer-events: none; }
       .zapia-manager-toast-container {
         position: fixed; z-index: 2147483647 !important; right: 16px; bottom: 16px;
         display: flex; flex-direction: column; gap: 6px;
@@ -4386,12 +4384,6 @@
     }, delay);
     ownedTimeouts.add(id);
     return id;
-  }
-
-  function cancelLater(id) {
-    if (id == null) return;
-    window.clearTimeout(id);
-    ownedTimeouts.delete(id);
   }
 
   function every(callback, delay) {
