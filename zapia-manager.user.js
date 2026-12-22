@@ -8190,28 +8190,17 @@
   }
 
   function createChatRow(chat, busy, rowIndex = 0) {
-    const locale = activeLocale();
     const option = document.createElement('li');
     option.className = 'zapia-manager-chat-option';
-    const current = chat.id === activeCatalogueId;
-    const isWorking = activeRowAction?.chatId === chat.id;
-    option.classList.toggle('is-current', current);
-    option.classList.toggle('is-working', isWorking);
     option.dataset.chatId = chat.id;
-    option.dataset.pinned = String(chat.pinned);
-    option.dataset.rowIndex = String(rowIndex);
 
     const selectTarget = document.createElement('label');
     selectTarget.className = 'zapia-manager-chat-select';
     selectTarget.title = 'Shift+click to select a range';
     const select = document.createElement('input');
     select.type = 'checkbox';
-    const selected = selectedChatIds.has(chat.id);
-    select.checked = selected;
-    select.disabled = busy;
     select.title = 'Shift+click to select a range';
     select.dataset.focusKey = `row:select:${chat.id}`;
-    select.setAttribute('aria-label', t('panel.selectChat', { title: chat.title }));
     selectTarget.append(select);
 
     const open = document.createElement('button');
@@ -8219,10 +8208,7 @@
     open.className = 'zapia-manager-button zapia-manager-chat-title';
     open.dataset.zapiaManagerControl = 'true';
     open.dataset.focusKey = `row:open:${chat.id}`;
-    open.textContent = chat.title;
     applyUserContentLang(open);
-    open.disabled = busy;
-    if (current) open.setAttribute('aria-current', 'page');
 
     const menuOpenForRow = rowMenuController.isOpenFor(chat.id);
     const menu = document.createElement('button');
@@ -8235,81 +8221,40 @@
     menuGlyph.setAttribute('aria-hidden', 'true');
     menuGlyph.textContent = '⋯';
     menu.append(menuGlyph);
-    const menuLabel = t('panel.moreActions', { title: chat.title });
-    menu.title = menuLabel;
-    menu.setAttribute('aria-label', menuLabel);
     menu.setAttribute('aria-haspopup', 'menu');
     menu.setAttribute('aria-expanded', String(menuOpenForRow));
     if (menuOpenForRow && rowMenuController.menuId()) {
       menu.setAttribute('aria-controls', rowMenuController.menuId());
     }
-    menu.disabled = busy;
 
-    option.append(selectTarget, open);
+    option.append(selectTarget, open, menu);
 
-    let statusEl = null;
-    if (isWorking) {
-      statusEl = document.createElement('span');
-      statusEl.className = 'zapia-manager-row-status';
-      statusEl.textContent = activeRowAction.rowLabel || 'Working…';
-      option.append(statusEl);
-    }
-
-    let spinner = null;
-    if (chat.pending && !isWorking) {
-      spinner = document.createElement('span');
-      spinner.className = 'zapia-manager-pending';
-      spinner.textContent = '\u21bb';
-      spinner.setAttribute('role', 'img');
-      const replyingLabel = t('panel.replying');
-      spinner.setAttribute('aria-label', replyingLabel);
-      spinner.title = replyingLabel;
-      option.append(spinner);
-    }
-
-    let badge = null;
-    let badgeVisible = null;
-    let badgeSr = null;
-    if (chat.unread > 0 && !isWorking) {
-      badge = document.createElement('span');
-      badge.className = 'zapia-manager-unread';
-      const visibleCount = document.createElement('span');
-      visibleCount.setAttribute('aria-hidden', 'true');
-      visibleCount.textContent = chat.unread > 99 ? '99+' : String(chat.unread);
-      const srCount = document.createElement('span');
-      srCount.className = 'zapia-manager-sr-only';
-      srCount.textContent = chat.unread === 1 ? t('panel.unreadOne') : t('panel.unreadMany', { count: chat.unread });
-      badge.append(visibleCount, srCount);
-      badgeVisible = visibleCount;
-      badgeSr = srCount;
-      option.append(badge);
-    }
-
-    option.append(menu);
-
-    return {
+    const record = {
       id: chat.id,
       el: option,
       select,
       open,
-      statusEl,
+      statusEl: null,
       menu,
-      spinner,
-      badge,
-      badgeVisible,
-      badgeSr,
+      spinner: null,
+      badge: null,
+      badgeVisible: null,
+      badgeSr: null,
       chat,
-      rowIndex,
-      title: chat.title,
-      pinned: chat.pinned,
-      unread: chat.unread,
-      pending: chat.pending,
-      selected,
-      current,
-      working: isWorking,
-      busy,
-      locale,
+      rowIndex: null,
+      title: null,
+      pinned: null,
+      unread: 0,
+      pending: false,
+      selected: false,
+      current: false,
+      working: false,
+      busy: false,
+      locale: null,
     };
+
+    patchChatRow(record, chat, busy, rowIndex);
+    return record;
   }
 
   function syncRowWorkingState(record, isWorking) {
