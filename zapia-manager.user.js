@@ -1490,31 +1490,97 @@
     }
   }
 
-  function mergeChatList(existing, found) {
-    const result = [...existing];
-    let anchor = -1;
-
-    for (const chat of found) {
-      const at = result.findIndex(({ id }) => id === chat.id);
-
-      if (at >= 0) {
-        // Keep what only the server list knows (thread id), refresh what the sidebar shows.
-        result[at] = { ...result[at], ...chat };
-        anchor = at;
-        continue;
+  function chatFieldsUnchanged(current, incoming) {
+    if (current === incoming) return true;
+    for (const key in incoming) {
+      if (!Object.prototype.hasOwnProperty.call(incoming, key)) continue;
+      if (!Object.prototype.hasOwnProperty.call(current, key) || !Object.is(current[key], incoming[key])) {
+        return false;
       }
+    }
+    return true;
+  }
 
-      let position = anchor + 1;
-      if (!chat.pinned) {
-        // A chat that is not pinned never goes inside the pinned block at the top.
-        const firstUnpinned = result.findIndex((other) => !other.pinned);
-        position = Math.max(position, firstUnpinned < 0 ? result.length : firstUnpinned);
+  function createChatListMerger(existing = []) {
+    const items = [...existing];
+    const indexById = new Map();
+    let firstUnpinned = items.length;
+
+    for (let i = 0; i < items.length; i += 1) {
+      const item = items[i];
+      if (!indexById.has(item.id)) indexById.set(item.id, i);
+      if (firstUnpinned === items.length && !item.pinned) {
+        firstUnpinned = i;
       }
-      result.splice(position, 0, chat);
-      anchor = position;
     }
 
-    return result;
+    return {
+      items,
+      merge(found) {
+        let anchor = -1;
+
+        for (const chat of found) {
+          const at = indexById.get(chat.id);
+
+          if (at !== undefined) {
+            const current = items[at];
+            if (!chatFieldsUnchanged(current, chat)) {
+              const prevPinned = Boolean(current.pinned);
+              // Keep what only the server list knows (thread id), refresh what the sidebar shows.
+              const next = { ...current, ...chat };
+              const nextPinned = Boolean(next.pinned);
+              items[at] = next;
+
+              if (prevPinned !== nextPinned) {
+                if (!nextPinned) {
+                  if (at < firstUnpinned) firstUnpinned = at;
+                } else if (at === firstUnpinned) {
+                  let nextFirst = firstUnpinned + 1;
+                  while (nextFirst < items.length && items[nextFirst].pinned) {
+                    nextFirst += 1;
+                  }
+                  firstUnpinned = nextFirst;
+                }
+              }
+            }
+            anchor = at;
+            continue;
+          }
+
+          let position = anchor + 1;
+          if (!chat.pinned) {
+            // A chat that is not pinned never goes inside the pinned block at the top.
+            position = Math.max(position, firstUnpinned);
+          }
+
+          if (position === items.length) {
+            items.push(chat);
+            indexById.set(chat.id, position);
+          } else {
+            items.splice(position, 0, chat);
+            indexById.set(chat.id, position);
+            for (let i = position + 1; i < items.length; i += 1) {
+              const id = items[i].id;
+              if (indexById.get(id) === i - 1) {
+                indexById.set(id, i);
+              }
+            }
+          }
+
+          if (position <= firstUnpinned && chat.pinned) {
+            firstUnpinned += 1;
+          }
+          anchor = position;
+        }
+
+        return items;
+      },
+    };
+  }
+
+  function mergeChatList(existing, found) {
+    if (Array.isArray(found) && found.length === 0) return existing;
+    return createChatListMerger(existing).merge(found);
   }
 
   function withoutChatId(chats, id) {
@@ -4538,6 +4604,7 @@
     normalizeSearchText,
     dedupeSemanticLabel,
     filterChatsByQuery,
+    createChatListMerger,
     mergeChatList,
     catalogueView,
     filterChipDefinitions,
@@ -7408,6 +7475,7 @@
   const activeFilters = new Set(restoredState?.filters ?? []);
   let filtersVersion = 0;
   let knownChats = restoredState?.chats ?? [];
+  let knownChatIndexById = new Map();
   let chatListVersion = 0;
   let normalizedTitleCache = new Map();
   let normalizedTitleCacheVersion = -1;
@@ -7469,14 +7537,25 @@
     return entry.normalized;
   }
 
+  function rebuildKnownChatIndex(chats) {
+    const nextIndex = new Map();
+    for (let i = 0; i < chats.length; i += 1) {
+      const { id } = chats[i];
+      if (!nextIndex.has(id)) nextIndex.set(id, i);
+    }
+    knownChatIndexById = nextIndex;
+  }
+
   if (knownChats.length) {
     rebuildNormalizedTitleCache(knownChats);
+    rebuildKnownChatIndex(knownChats);
   }
 
   function setKnownChats(next) {
     knownChats = next;
     chatListVersion += 1;
     rebuildNormalizedTitleCache(knownChats);
+    rebuildKnownChatIndex(knownChats);
     pruneRowPool();
   }
 
@@ -7751,7 +7830,7 @@
     chatListVersion += 1;
     renderManagerPanel();
 
-    let found = [];
+    const merger = createChatListMerger();
     let aborted = false;
 
     try {
@@ -7779,9 +7858,9 @@
 
       for (;;) {
         if (signal.aborted) throw createAbortError('Chat scan canceled.');
-        found = mergeChatList(found, collectSidebarChats());
-        if (found.length !== scanFoundCount) {
-          scanFoundCount = found.length;
+        merger.merge(collectSidebarChats());
+        if (merger.items.length !== scanFoundCount) {
+          scanFoundCount = merger.items.length;
           renderManagerPanel();
         }
 
@@ -7790,20 +7869,20 @@
 
       for (;;) {
         if (signal.aborted) throw createAbortError('Chat scan canceled.');
-        found = mergeChatList(found, collectSidebarChats());
-        if (found.length !== scanFoundCount) {
-          scanFoundCount = found.length;
+        merger.merge(collectSidebarChats());
+        if (merger.items.length !== scanFoundCount) {
+          scanFoundCount = merger.items.length;
           renderManagerPanel();
         }
 
         if (!(await scrollSidebarStep(-SIDEBAR_SCROLL_STEP, signal))) break;
       }
 
-      found = mergeChatList(found, collectSidebarChats());
-      scanFoundCount = found.length;
+      merger.merge(collectSidebarChats());
+      scanFoundCount = merger.items.length;
 
-      if (found.length) {
-        setKnownChats(found);
+      if (merger.items.length) {
+        setKnownChats(merger.items);
         catalogueComplete = true;
         pruneSelection();
       }
@@ -7812,8 +7891,8 @@
     } catch (error) {
       if (error?.name === 'AbortError') {
         aborted = true;
-        if (found.length) {
-          setKnownChats(mergeChatList(knownChats, found));
+        if (merger.items.length) {
+          setKnownChats(mergeChatList(knownChats, merger.items));
           pruneSelection();
         }
       } else {
@@ -10268,14 +10347,26 @@
     }
 
     if (!chatScanRunning && rowRecords) {
-      const merged = mergeChatList(
-        knownChats,
-        rowRecords.filter(isOnServer),
-      );
+      let needsMerge = false;
+      for (const record of rowRecords) {
+        if (!isOnServer(record)) continue;
+        const index = knownChatIndexById.get(record.id);
+        if (index === undefined || knownChats[index]?.pinned !== record.pinned) {
+          needsMerge = true;
+          break;
+        }
+      }
 
-      if (merged.length !== knownChats.length
-        || merged.some((chat, index) => chat.pinned !== knownChats[index]?.pinned)) {
-        setKnownChats(merged);
+      if (needsMerge) {
+        const merged = mergeChatList(
+          knownChats,
+          rowRecords.filter(isOnServer),
+        );
+
+        if (merged.length !== knownChats.length
+          || merged.some((chat, index) => chat.pinned !== knownChats[index]?.pinned)) {
+          setKnownChats(merged);
+        }
       }
     }
 
