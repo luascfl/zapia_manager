@@ -9769,6 +9769,108 @@ test('consolidated mutation coordinator coalesces 30 /chat-info bursts into 1 rA
   }
 });
 
+test('readPendingStatusForIdsFromDb checks only targeted IDs in 1 readonly transaction without full scans', async () => {
+  const entries = new Map([
+    ['t1', JSON.stringify({ status: 'pending' })],
+    ['t2', JSON.stringify(JSON.stringify({ status: 'pending', statusText: 'Analisando' }))],
+    ['t3', JSON.stringify({ status: 'completed' })],
+    ['t4', JSON.stringify({ status: 'pending' })],
+  ]);
+  const db = createMockIdbDatabase(entries);
+
+  // Empty id list opens zero transactions.
+  const empty = await manager.readPendingStatusForIdsFromDb(db, []);
+  assert.deepEqual([...empty], []);
+  assert.equal(db._transactions.length, 0);
+
+  // Targeted check fetches only the requested keys in 1 readonly transaction.
+  const stillPending = await manager.readPendingStatusForIdsFromDb(db, ['t1', 't2', 't3', 'missing']);
+  assert.deepEqual([...stillPending].sort(), ['t1', 't2']);
+  assert.equal(db._transactions.length, 1);
+  assert.equal(db._transactions[0].mode, 'readonly');
+  assert.deepEqual(db._transactions[0].gets, ['t1', 't2', 't3', 'missing']);
+  assert.equal(db._transactions[0].maxConcurrentGets, 4);
+});
+
+test('isKnownThreadId and labelForThreadId use O(1) threadById map invalidated on threadsVersion changes', async () => {
+  const harness = createUserscriptVmHarness({
+    vmMode: 'createContext',
+    alwaysConnected: true,
+    disableQueries: true,
+    transformSource: (source) => source.replace(
+      'installThreadListObserver();',
+      `window.__testThreadById = {
+        isKnownThreadId,
+        labelForThreadId,
+        titleIndex,
+        recordThreadsPages,
+        applyOptimisticThreadRename,
+        getTitleIndexCache: () => titleIndexCache,
+        getThreadsVersion: () => threadsVersion,
+      };
+      installThreadListObserver();`,
+    ),
+  });
+  try {
+    const api = harness.sandbox.__testThreadById;
+    assert.equal(api.isKnownThreadId('t1'), false);
+    assert.equal(api.labelForThreadId('t1'), null);
+
+    // Seed two pages, including a thread whose label is empty on page 1 and populated on page 2.
+    api.recordThreadsPages([
+      {
+        request: { before: null, unreadOnly: false },
+        body: {
+          threads: [
+            { id: 't1', label: 'Alpha', unread_count: 0 },
+            { id: 't2', label: '', unread_count: 0 },
+          ],
+          threads_pinned: [],
+          has_more: true,
+          next_cursor: 'c1',
+        },
+      },
+      {
+        request: { before: 'c1', unreadOnly: false },
+        body: {
+          threads: [
+            { id: 't2', label: 'Recovered Label', unread_count: 0 },
+            { id: 't3', label: '', unread_count: 0 },
+          ],
+          threads_pinned: [],
+          has_more: false,
+          next_cursor: null,
+        },
+      },
+    ]);
+
+    assert.equal(api.getTitleIndexCache(), null);
+    assert.equal(api.isKnownThreadId('t1'), true);
+    assert.equal(api.isKnownThreadId('t2'), true);
+    assert.equal(api.isKnownThreadId('t3'), true);
+    assert.equal(api.isKnownThreadId('missing'), false);
+    assert.equal(api.labelForThreadId('t1'), 'Alpha');
+    assert.equal(api.labelForThreadId('t2'), 'Recovered Label');
+    assert.equal(api.labelForThreadId('t3'), null);
+    assert.equal(api.labelForThreadId('missing'), null);
+
+    // Subsequent lookups reuse the same cached index object without rebuilding.
+    const cachedIndex = api.getTitleIndexCache();
+    assert.ok(cachedIndex);
+    assert.equal(cachedIndex.byId.size, 3);
+    assert.equal(api.titleIndex(), cachedIndex);
+
+    // Optimistic rename invalidates titleIndexCache and bumps threadsVersion.
+    const versionBefore = api.getThreadsVersion();
+    api.applyOptimisticThreadRename({ threadId: 't1', nextTitle: 'Alpha Renamed' });
+    assert.equal(api.getTitleIndexCache(), null);
+    assert.equal(api.getThreadsVersion(), versionBefore + 1);
+    assert.equal(api.labelForThreadId('t1'), 'Alpha Renamed');
+  } finally {
+    harness.dispose();
+  }
+});
+
 test('applyMountControlsPlan skips mergeChatList on unchanged sync ticks and updates when rows or pinned flags change', () => {
   let mergeCallCount = 0;
   const harness = createUserscriptVmHarness({
@@ -9860,6 +9962,396 @@ test('applyMountControlsPlan skips mergeChatList on unchanged sync ticks and upd
       { id: 'c3', title: 'Chat 3', pinned: false },
     ]));
     assert.equal(mergeCallCount, 0);
+  } finally {
+    harness.dispose();
+  }
+});
+
+test('adaptive pending-reply polling cuts 2000-record full scans to <=4/min, clears active pending in <=2s, and deduplicates visibilitychange', async () => {
+  const startTime = 1_700_000_000_000;
+  const replyRecords = new Map();
+  for (let i = 0; i < 2000; i += 1) {
+    const id = `thread-${i}`;
+    replyRecords.set(
+      id,
+      JSON.stringify({ status: i < 2 ? 'pending' : 'completed' }),
+    );
+  }
+
+  const idbStats = {
+    replyGetAllKeys: 0,
+    replyGetAll: 0,
+    replyGets: 0,
+    replyEntriesScanned: 0,
+  };
+
+  const makeMockIdb = () => ({
+    open(name) {
+      const req = {
+        onsuccess: null,
+        onerror: null,
+        onupgradeneeded: null,
+        result: {
+          objectStoreNames: { contains: () => true },
+          close() {},
+          transaction() {
+            return {
+              objectStore() {
+                if (name !== 'threadreplystatusbox') {
+                  return {
+                    getAllKeys() {
+                      const r = { onsuccess: null, onerror: null, result: [] };
+                      queueMicrotask(() => r.onsuccess?.());
+                      return r;
+                    },
+                    get() {
+                      const r = { onsuccess: null, onerror: null, result: undefined };
+                      queueMicrotask(() => r.onsuccess?.());
+                      return r;
+                    },
+                  };
+                }
+                return {
+                  getAllKeys() {
+                    idbStats.replyGetAllKeys += 1;
+                    idbStats.replyEntriesScanned += replyRecords.size;
+                    const r = { onsuccess: null, onerror: null, result: [...replyRecords.keys()] };
+                    queueMicrotask(() => r.onsuccess?.());
+                    return r;
+                  },
+                  getAll() {
+                    idbStats.replyGetAll += 1;
+                    idbStats.replyEntriesScanned += replyRecords.size;
+                    const r = { onsuccess: null, onerror: null, result: [...replyRecords.values()] };
+                    queueMicrotask(() => r.onsuccess?.());
+                    return r;
+                  },
+                  get(key) {
+                    idbStats.replyGets += 1;
+                    idbStats.replyEntriesScanned += 1;
+                    const r = { onsuccess: null, onerror: null, result: replyRecords.get(key) };
+                    queueMicrotask(() => r.onsuccess?.());
+                    return r;
+                  },
+                };
+              },
+            };
+          },
+        },
+      };
+      queueMicrotask(() => req.onsuccess?.());
+      return req;
+    },
+  });
+
+  const harness = createUserscriptVmHarness({
+    vmMode: 'createContext',
+    alwaysConnected: true,
+    disableQueries: true,
+    virtualTimers: { startTime },
+    dateMode: 'virtual',
+    fetch: () => Promise.resolve({
+      ok: true,
+      status: 200,
+      clone() { return this; },
+      async json() { return { threads: [], threads_pinned: [], has_more: false, next_cursor: null }; },
+    }),
+    sandboxOverrides: {
+      indexedDB: makeMockIdb(),
+      requestAnimationFrame: () => 1,
+      cancelAnimationFrame: () => {},
+    },
+    transformSource: (source) => source.replace(
+      'installThreadListObserver();',
+      `window.__testAdaptivePoll = {
+        getPendingThreadIds: () => [...pendingThreadIds],
+        getPendingVersion: () => pendingVersion,
+        recordThreadsPages,
+      };
+      installThreadListObserver();`,
+    ),
+  });
+
+  try {
+    const api = harness.sandbox.__testAdaptivePoll;
+    // Seed known thread labels so unlabeled cache resolution isn't triggered here.
+    api.recordThreadsPages([
+      {
+        request: { before: null, unreadOnly: false },
+        body: {
+          threads: [
+            { id: 'thread-0', label: 'Chat 0', unread_count: 0 },
+            { id: 'thread-1', label: 'Chat 1', unread_count: 0 },
+            { id: 'thread-500', label: 'Chat 500', unread_count: 0 },
+            { id: 'thread-600', label: 'Chat 600', unread_count: 0 },
+          ],
+          threads_pinned: [],
+          has_more: false,
+          next_cursor: null,
+        },
+      },
+    ]);
+
+    // Flush boot scan + run 1 full minute (60,000 ms) of polling with 2 active pending threads.
+    await harness.timers.advanceAsync(60_000);
+
+    assert.deepEqual([...api.getPendingThreadIds()].sort(), ['thread-0', 'thread-1']);
+    assert.ok(
+      idbStats.replyGetAllKeys <= 4,
+      `expected <= 4 full getAllKeys scans per minute, got ${idbStats.replyGetAllKeys}`,
+    );
+    assert.ok(
+      idbStats.replyGetAll <= 4,
+      `expected <= 4 full getAll scans per minute, got ${idbStats.replyGetAll}`,
+    );
+    assert.ok(
+      idbStats.replyGets >= 40 && idbStats.replyGets <= 60,
+      `expected targeted store.get calls scaling with 2 pending IDs, got ${idbStats.replyGets}`,
+    );
+    assert.ok(
+      idbStats.replyEntriesScanned < 18_000,
+      `expected >85% reduction from 120,000 entries/min, got ${idbStats.replyEntriesScanned}`,
+    );
+
+    // Complete thread-0: targeted store.get clears it within 2 seconds without a full scan.
+    const fullScansBeforeComplete = idbStats.replyGetAllKeys;
+    const getsBeforeComplete = idbStats.replyGets;
+    replyRecords.set('thread-0', JSON.stringify({ status: 'completed' }));
+    await harness.timers.advanceAsync(2_000);
+    assert.deepEqual([...api.getPendingThreadIds()], ['thread-1']);
+    assert.equal(idbStats.replyGetAllKeys, fullScansBeforeComplete);
+    assert.equal(idbStats.replyGets, getsBeforeComplete + 2);
+
+    // Complete thread-1: clears within 2 seconds, then idle ticks do zero IDB reads until backoff.
+    replyRecords.set('thread-1', JSON.stringify({ status: 'completed' }));
+    await harness.timers.advanceAsync(2_000);
+    assert.deepEqual([...api.getPendingThreadIds()], []);
+
+    const fullScansAtIdle = idbStats.replyGetAllKeys;
+    const getsAtIdle = idbStats.replyGets;
+    await harness.timers.advanceAsync(10_000);
+    assert.equal(idbStats.replyGetAllKeys, fullScansAtIdle);
+    assert.equal(idbStats.replyGets, getsAtIdle);
+
+    // A reply started in another tab appears within one idle backoff interval (<= 20s).
+    replyRecords.set('thread-500', JSON.stringify({ status: 'pending' }));
+    await harness.timers.advanceAsync(10_000);
+    assert.deepEqual([...api.getPendingThreadIds()], ['thread-500']);
+
+    // Observed chat network activity triggers full discovery on the next 2s poll.
+    replyRecords.set('thread-600', JSON.stringify({ status: 'pending' }));
+    await harness.sandbox.fetch('https://app.zapia.com/api/v1/threads/thread-600/messages', { method: 'POST' });
+    await harness.timers.advanceAsync(2_000);
+    assert.deepEqual([...api.getPendingThreadIds()].sort(), ['thread-500', 'thread-600']);
+
+    // While hidden, zero polls run; returning to visible triggers exactly 1 deduplicated full scan.
+    const scansBeforeHide = idbStats.replyGetAllKeys;
+    const getsBeforeHide = idbStats.replyGets;
+    harness.document.hidden = true;
+    harness.document.dispatchEvent({ type: 'visibilitychange' });
+    await harness.timers.advanceAsync(30_000);
+    assert.equal(idbStats.replyGetAllKeys, scansBeforeHide);
+    assert.equal(idbStats.replyGets, getsBeforeHide);
+
+    harness.document.hidden = false;
+    harness.document.dispatchEvent({ type: 'visibilitychange' });
+    await harness.timers.advanceAsync(0);
+    assert.equal(
+      idbStats.replyGetAllKeys,
+      scansBeforeHide + 1,
+      'visibilitychange must trigger exactly 1 deduplicated full scan',
+    );
+  } finally {
+    harness.dispose();
+  }
+});
+
+test('memoized titleKeysForUnlabeled decodes each unlabeled blob once per catalogue version and invalidates on label, completion, catalogue change, and miss TTL', async () => {
+  const startTime = 1_700_000_000_000;
+  const encoder = new TextEncoder();
+  const makeBlob = (title) => {
+    const prefix = 'x'.repeat(16_300);
+    return encoder.encode(`${prefix}${title}---`);
+  };
+
+  const replyRecords = new Map([
+    ['unlabeled-1', JSON.stringify({ status: 'pending' })],
+    ['unlabeled-2', JSON.stringify({ status: 'pending' })],
+  ]);
+  const cacheBlobs = new Map([
+    ['unlabeled-1', makeBlob('Unlabeled Alpha Chat')],
+    ['unlabeled-2', makeBlob('Unlabeled Beta Chat')],
+  ]);
+
+  const stats = {
+    cacheGets: 0,
+    decodeCalls: 0,
+    decodedBytes: 0,
+    decoderConstructions: 0,
+  };
+
+  class InstrumentedTextDecoder extends TextDecoder {
+    constructor(...args) {
+      super(...args);
+      stats.decoderConstructions += 1;
+    }
+    decode(input, options) {
+      stats.decodeCalls += 1;
+      stats.decodedBytes += input?.byteLength ?? 0;
+      return super.decode(input, options);
+    }
+  }
+
+  const makeMockIdb = () => ({
+    open(name) {
+      const req = {
+        onsuccess: null,
+        onerror: null,
+        onupgradeneeded: null,
+        result: {
+          objectStoreNames: { contains: () => true },
+          close() {},
+          transaction() {
+            return {
+              objectStore() {
+                if (name === 'threadreplystatusbox') {
+                  return {
+                    getAllKeys() {
+                      const r = { onsuccess: null, onerror: null, result: [...replyRecords.keys()] };
+                      queueMicrotask(() => r.onsuccess?.());
+                      return r;
+                    },
+                    getAll() {
+                      const r = { onsuccess: null, onerror: null, result: [...replyRecords.values()] };
+                      queueMicrotask(() => r.onsuccess?.());
+                      return r;
+                    },
+                    get(key) {
+                      const r = { onsuccess: null, onerror: null, result: replyRecords.get(key) };
+                      queueMicrotask(() => r.onsuccess?.());
+                      return r;
+                    },
+                  };
+                }
+                return {
+                  get(key) {
+                    stats.cacheGets += 1;
+                    const r = { onsuccess: null, onerror: null, result: cacheBlobs.get(key) };
+                    queueMicrotask(() => r.onsuccess?.());
+                    return r;
+                  },
+                };
+              },
+            };
+          },
+        },
+      };
+      queueMicrotask(() => req.onsuccess?.());
+      return req;
+    },
+  });
+
+  const harness = createUserscriptVmHarness({
+    vmMode: 'createContext',
+    alwaysConnected: true,
+    disableQueries: true,
+    virtualTimers: { startTime },
+    dateMode: 'virtual',
+    sandboxOverrides: {
+      indexedDB: makeMockIdb(),
+      TextDecoder: InstrumentedTextDecoder,
+      requestAnimationFrame: () => 1,
+      cancelAnimationFrame: () => {},
+    },
+    transformSource: (source) => source.replace(
+      'installThreadListObserver();',
+      `window.__testMemoTitles = {
+        setKnownChats,
+        recordThreadsPages,
+        refreshPendingReplies,
+        isReplyPendingForTitle,
+        getPendingTitleKeys: () => [...pendingTitleKeys],
+        getUnlabeledCacheSize: () => unlabeledTitleCache.size,
+      };
+      installThreadListObserver();`,
+    ),
+  });
+
+  try {
+    const api = harness.sandbox.__testMemoTitles;
+    // Seed 3,000 candidate titles in knownChats (matching the benchmark scale).
+    const chats = Array.from({ length: 2998 }, (_, i) => ({
+      id: `text:Historical Chat ${i}`,
+      title: `Historical Chat ${i}`,
+      pinned: false,
+      threadId: null,
+      duplicate: false,
+    }));
+    chats.push(
+      { id: 'text:Unlabeled Alpha Chat', title: 'Unlabeled Alpha Chat', pinned: false, threadId: null, duplicate: false },
+      { id: 'text:Unlabeled Beta Chat', title: 'Unlabeled Beta Chat', pinned: false, threadId: null, duplicate: false },
+    );
+    api.setKnownChats(chats);
+
+    // Run 1 full minute (30 polls at 2s) with 2 unlabeled pending threads and unchanged catalogue version.
+    await harness.timers.advanceAsync(60_000);
+
+    assert.equal(api.isReplyPendingForTitle('Unlabeled Alpha Chat'), true);
+    assert.equal(api.isReplyPendingForTitle('Unlabeled Beta Chat'), true);
+    assert.equal(stats.cacheGets, 2, `expected 2 cache reads (1 per blob), got ${stats.cacheGets}`);
+    assert.equal(stats.decodeCalls, 2, `expected 2 TextDecoder.decode calls, got ${stats.decodeCalls}`);
+    assert.ok(
+      stats.decodedBytes > 30_000 && stats.decodedBytes < 40_000,
+      `expected ~32,716 decoded bytes instead of ~981,480, got ${stats.decodedBytes}`,
+    );
+    assert.equal(stats.decoderConstructions, 1, 'should reuse a single module-level TextDecoder instance');
+
+    // When unlabeled-1 gains a server label, its cache entry is invalidated and removed.
+    api.recordThreadsPages([
+      {
+        request: { before: null, unreadOnly: false },
+        body: {
+          threads: [{ id: 'unlabeled-1', label: 'Server Alpha Label', unread_count: 0 }],
+          threads_pinned: [],
+          has_more: true,
+          next_cursor: 'c-more',
+        },
+      },
+    ]);
+    await harness.timers.advanceAsync(2_000);
+    assert.equal(api.isReplyPendingForTitle('Server Alpha Label'), true);
+    assert.equal(api.getUnlabeledCacheSize(), 1);
+    assert.equal(stats.decodeCalls, 2, 'labeled thread must not trigger another cache decode');
+
+    // When unlabeled-2 leaves pendingThreadIds, its cache entry is pruned.
+    replyRecords.set('unlabeled-2', JSON.stringify({ status: 'completed' }));
+    await harness.timers.advanceAsync(2_000);
+    assert.equal(api.getUnlabeledCacheSize(), 0);
+
+    // Negative miss caches briefly, then expires after TTL so newly written cache titles resolve.
+    replyRecords.set('unlabeled-3', JSON.stringify({ status: 'pending' }));
+    await api.refreshPendingReplies({ forceFullScan: true });
+    assert.equal(stats.cacheGets, 3);
+    assert.equal(stats.decodeCalls, 2); // undefined blob -> 0 decode calls
+
+    // Write blob and add title to knownChats:
+    // First test negative miss reuse within TTL when catalogue version is unchanged.
+    cacheBlobs.set('unlabeled-3', makeBlob('Unlabeled Alpha Chat'));
+    await harness.timers.advanceAsync(4_000);
+    assert.equal(stats.cacheGets, 3, 'negative miss should be memoized before TTL expires');
+
+    // Advance past 10s negative-miss TTL -> re-reads and resolves!
+    await harness.timers.advanceAsync(8_000);
+    assert.equal(stats.cacheGets, 4, 'negative miss should expire after TTL and re-read cache');
+    assert.equal(api.isReplyPendingForTitle('Unlabeled Alpha Chat'), true);
+
+    // Catalogue version change invalidates cached entries so renamed/new titles can match immediately.
+    const nextChats = [...chats, { id: 'text:Unlabeled Alpha Chat Extended', title: 'Unlabeled Alpha Chat Extended', pinned: false, threadId: null, duplicate: false }];
+    cacheBlobs.set('unlabeled-3', makeBlob('Unlabeled Alpha Chat Extended'));
+    api.setKnownChats(nextChats);
+    await harness.timers.advanceAsync(2_000);
+    assert.equal(stats.cacheGets, 5, 'catalogue version change must invalidate memoized entry');
+    assert.equal(api.isReplyPendingForTitle('Unlabeled Alpha Chat Extended'), true);
   } finally {
     harness.dispose();
   }
