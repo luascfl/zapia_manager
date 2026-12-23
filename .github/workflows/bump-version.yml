@@ -47,22 +47,43 @@ jobs:
         with:
           node-version: '22'
 
-      - name: Bump patch version if unchanged
+      - name: Bump, commit, and push version
         env:
           BEFORE_SHA: ${{ github.event.before }}
-        run: node scripts/bump-version.mjs --if-unchanged-since "$BEFORE_SHA"
-
-      - name: Commit and push bumped version
         run: |
-          if git diff --quiet zapia-manager.user.js; then
-            echo "No version bump needed."
-            exit 0
-          fi
-          node --check zapia-manager.user.js
-          node scripts/check-version.mjs
-          NEXT_VERSION="$(node -e "const fs=require('fs'); const m=fs.readFileSync('zapia-manager.user.js','utf8').match(/^\/\/\s*@version\s+(\S+)/m); if(!m) process.exit(1); console.log(m[1]);")"
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add zapia-manager.user.js
-          git commit -m "chore: bump userscript version to ${NEXT_VERSION} [skip ci]"
-          git push origin HEAD:main
+
+          MAX_ATTEMPTS=5
+          RETRY_DELAY_SECONDS="${RETRY_DELAY_SECONDS:-2}"
+
+          for attempt in $(seq 1 "$MAX_ATTEMPTS"); do
+            git fetch origin main
+            git reset --hard FETCH_HEAD
+
+            node scripts/bump-version.mjs --if-unchanged-since "$BEFORE_SHA"
+
+            if git diff --quiet zapia-manager.user.js; then
+              echo "No version bump needed."
+              exit 0
+            fi
+
+            node --check zapia-manager.user.js
+            node scripts/check-version.mjs
+            NEXT_VERSION="$(node -e "const fs=require('fs'); const m=fs.readFileSync('zapia-manager.user.js','utf8').match(/^\/\/\s*@version\s+(\S+)/m); if(!m) process.exit(1); console.log(m[1]);")"
+            git add zapia-manager.user.js
+            git commit -m "chore: bump userscript version to ${NEXT_VERSION} [skip ci]"
+
+            if git push origin HEAD:main; then
+              echo "Pushed version bump ${NEXT_VERSION} on attempt ${attempt}/${MAX_ATTEMPTS}."
+              exit 0
+            fi
+
+            if [ "$attempt" -lt "$MAX_ATTEMPTS" ]; then
+              echo "Push attempt ${attempt}/${MAX_ATTEMPTS} failed; retrying in ${RETRY_DELAY_SECONDS}s..." >&2
+              sleep "$RETRY_DELAY_SECONDS"
+            fi
+          done
+
+          echo "Failed to push bumped version after ${MAX_ATTEMPTS} attempts." >&2
+          exit 1
