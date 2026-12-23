@@ -12350,3 +12350,454 @@ test('createChatRow delegates dynamic state to patchChatRow with identical DOM a
     env.sandbox.__zapiaManager.dispose();
   }
 });
+
+test('fetchRecentAssistantTexts and fetchThreadMessages bypass observedFetch via rawFetch while external fetches still trigger pending discovery', async () => {
+  const startTime = 1_700_000_000_000;
+  let discoveryCalls = 0;
+  const fetchedUrls = [];
+  const harness = createUserscriptVmHarness({
+    vmMode: 'createContext',
+    url: 'https://app.zapia.com/chat?pulsusNumber=thread-0',
+    alwaysConnected: true,
+    virtualTimers: { startTime },
+    dateMode: 'virtual',
+    fetch: async (url) => {
+      const urlStr = String(url);
+      fetchedUrls.push(urlStr);
+      if (urlStr.includes('/messages')) {
+        return {
+          ok: true,
+          status: 200,
+          clone() { return this; },
+          async json() {
+            return {
+              messages: [
+                { role: 'assistant', message_type: 'TEXT', sequence: 2, content: 'Suggested title: **Bypass Verified**' },
+              ],
+              has_more: false,
+              next_cursor: null,
+            };
+          },
+        };
+      }
+      return {
+        ok: true,
+        status: 200,
+        clone() { return this; },
+        async json() { return { threads: [], threads_pinned: [], has_more: false, next_cursor: null }; },
+      };
+    },
+    sandboxOverrides: {
+      requestAnimationFrame: () => 1,
+      cancelAnimationFrame: () => {},
+    },
+    transformSource: (source) => source
+      .replace(
+        'function markPendingDiscoveryNeeded() {',
+        'function markPendingDiscoveryNeeded() { window.__testOnDiscovery?.();',
+      )
+      .replace(
+        'installThreadListObserver();',
+        `window.__testRawBypass = {
+          setApiSession: (session) => { apiSession = session; },
+          fetchRecentAssistantTexts,
+          fetchThreadMessages,
+          getPendingFullScanRequested: () => pendingFullScanRequested,
+          resetPendingFullScanRequested: () => { pendingFullScanRequested = false; },
+          clearRawFetch: () => { rawFetch = null; },
+        };
+        installThreadListObserver();`,
+      ),
+  });
+
+  try {
+    harness.sandbox.__testOnDiscovery = () => { discoveryCalls += 1; };
+    const api = harness.sandbox.__testRawBypass;
+    api.setApiSession({ origin: 'https://api.zapia.com', params: { user_id: 'u1' } });
+    api.resetPendingFullScanRequested();
+    discoveryCalls = 0;
+
+    // Internal suggestion fetch bypasses observedFetch
+    const texts = await api.fetchRecentAssistantTexts('thread-0');
+    assert.equal(texts.length, 1);
+    assert.equal(texts[0], 'Suggested title: **Bypass Verified**');
+    assert.equal(discoveryCalls, 0);
+    assert.equal(api.getPendingFullScanRequested(), false);
+
+    // Internal copy-context message paging bypasses observedFetch
+    const messages = await api.fetchThreadMessages('thread-0');
+    assert.equal(messages.length, 1);
+    assert.equal(discoveryCalls, 0);
+    assert.equal(api.getPendingFullScanRequested(), false);
+
+    // External host fetch through window.fetch still triggers observedFetch & pending discovery
+    await harness.window.fetch('https://api.zapia.com/api/v1/threads/thread-0/messages?limit=12');
+    assert.ok(discoveryCalls >= 2, `expected observedFetch to trigger discovery on dispatch and resolve, got ${discoveryCalls}`);
+    assert.equal(api.getPendingFullScanRequested(), true);
+
+    // Fallback safety: when rawFetch is null, internal helpers fall back to window.fetch cleanly
+    api.clearRawFetch();
+    const fallbackTexts = await api.fetchRecentAssistantTexts('thread-0');
+    assert.equal(fallbackTexts.length, 1);
+    const fallbackMessages = await api.fetchThreadMessages('thread-0');
+    assert.equal(fallbackMessages.length, 1);
+  } finally {
+    harness.dispose();
+  }
+});
+
+test('requestTitleSuggestion collapses 15s streaming and 6s scroll bursts to <=1 settled rawFetch with 0 observer-triggered full IDB scans', async () => {
+  const startTime = 1_700_000_000_000;
+  const replyRecords = new Map();
+  for (let i = 0; i < 500; i += 1) {
+    replyRecords.set(`thread-${i}`, JSON.stringify({ status: i === 0 ? 'pending' : 'completed' }));
+  }
+
+  const stats = {
+    messageLimit12Fetches: 0,
+    discoveryCalls: 0,
+    replyGetAllKeys: 0,
+    replyGetAll: 0,
+    replyGets: 0,
+    replyRecordsRead: 0,
+  };
+
+  let suggestedTitleText = 'Suggested title: **First Reply Title**';
+  let msgNode = null;
+
+  const makeMockIdb = () => ({
+    open(name) {
+      const req = {
+        onsuccess: null,
+        onerror: null,
+        onupgradeneeded: null,
+        result: {
+          objectStoreNames: { contains: () => true },
+          close() {},
+          transaction() {
+            return {
+              objectStore() {
+                if (name !== 'threadreplystatusbox') {
+                  return {
+                    getAllKeys() {
+                      const r = { onsuccess: null, onerror: null, result: [] };
+                      queueMicrotask(() => r.onsuccess?.());
+                      return r;
+                    },
+                    get() {
+                      const r = { onsuccess: null, onerror: null, result: undefined };
+                      queueMicrotask(() => r.onsuccess?.());
+                      return r;
+                    },
+                  };
+                }
+                return {
+                  getAllKeys() {
+                    stats.replyGetAllKeys += 1;
+                    const r = { onsuccess: null, onerror: null, result: [...replyRecords.keys()] };
+                    queueMicrotask(() => r.onsuccess?.());
+                    return r;
+                  },
+                  getAll() {
+                    stats.replyGetAll += 1;
+                    stats.replyRecordsRead += replyRecords.size;
+                    const r = { onsuccess: null, onerror: null, result: [...replyRecords.values()] };
+                    queueMicrotask(() => r.onsuccess?.());
+                    return r;
+                  },
+                  get(key) {
+                    stats.replyGets += 1;
+                    stats.replyRecordsRead += 1;
+                    const r = { onsuccess: null, onerror: null, result: replyRecords.get(key) };
+                    queueMicrotask(() => r.onsuccess?.());
+                    return r;
+                  },
+                };
+              },
+            };
+          },
+        },
+      };
+      queueMicrotask(() => req.onsuccess?.());
+      return req;
+    },
+  });
+
+  const harness = createUserscriptVmHarness({
+    vmMode: 'createContext',
+    url: 'https://app.zapia.com/chat?pulsusNumber=thread-0',
+    alwaysConnected: true,
+    virtualTimers: { startTime },
+    dateMode: 'virtual',
+    setupDom({ body, MockElement }) {
+      const header = new MockElement('h1', {
+        textContent: 'Chat 0',
+        rect: { left: 320, top: 10, right: 600, bottom: 50, width: 280, height: 40 },
+      });
+      const composer = new MockElement('flt-semantics', {
+        attrs: { 'aria-label': 'Adicionar anexo' },
+        textContent: 'Adicionar anexo',
+        rect: { left: 320, top: 700, right: 360, bottom: 740, width: 40, height: 40 },
+      });
+      msgNode = new MockElement('flt-semantics', {
+        attrs: { 'aria-label': 'Mensagem de Zapia: initial text' },
+        textContent: 'Mensagem de Zapia: initial text',
+        rect: { left: 340, top: 200, right: 900, bottom: 260, width: 560, height: 60 },
+      });
+      body.append(header);
+      body.append(composer);
+      body.append(msgNode);
+    },
+    fetch: async (url) => {
+      const urlStr = String(url);
+      if (urlStr.includes('/messages') && urlStr.includes('limit=12')) {
+        stats.messageLimit12Fetches += 1;
+        return {
+          ok: true,
+          status: 200,
+          clone() { return this; },
+          async json() {
+            return {
+              messages: [
+                { role: 'assistant', message_type: 'TEXT', sequence: 1, content: suggestedTitleText },
+              ],
+            };
+          },
+        };
+      }
+      return {
+        ok: true,
+        status: 200,
+        clone() { return this; },
+        async json() { return { threads: [], threads_pinned: [], has_more: false, next_cursor: null }; },
+      };
+    },
+    sandboxOverrides: {
+      indexedDB: makeMockIdb(),
+      requestAnimationFrame: () => 1,
+      cancelAnimationFrame: () => {},
+    },
+    transformSource: (source) => source
+      .replace(
+        'function markPendingDiscoveryNeeded() {',
+        'function markPendingDiscoveryNeeded() { window.__testOnDiscovery?.();',
+      )
+      .replace(
+        'installThreadListObserver();',
+        `window.__testTitleDebounce = {
+          setApiSession: (session) => { apiSession = session; },
+          recordThreadsPages,
+          bumpSemantics: () => { semanticsRevision += 1; },
+          getTitleSuggestion: () => (titleSuggestion ? { ...titleSuggestion } : null),
+          getPendingThreadIds: () => [...pendingThreadIds],
+        };
+        installThreadListObserver();`,
+      ),
+  });
+
+  try {
+    harness.sandbox.__testOnDiscovery = () => { stats.discoveryCalls += 1; };
+    const api = harness.sandbox.__testTitleDebounce;
+    api.setApiSession({ origin: 'https://api.zapia.com', params: { user_id: 'u1' } });
+    api.recordThreadsPages([
+      {
+        request: { before: null, unreadOnly: false },
+        body: {
+          threads: [{ id: 'thread-0', label: 'Chat 0', unread_count: 0 }],
+          threads_pinned: [],
+          has_more: false,
+          next_cursor: null,
+        },
+      },
+    ]);
+
+    // Settle initial boot scan (thread-0 is pending)
+    await harness.timers.advanceAsync(2_000);
+    assert.deepEqual([...api.getPendingThreadIds()], ['thread-0']);
+    assert.equal(stats.messageLimit12Fetches, 0, 'actively streaming route should not fire initial suggestion fetch');
+
+    stats.messageLimit12Fetches = 0;
+    stats.discoveryCalls = 0;
+    stats.replyGetAllKeys = 0;
+    stats.replyGetAll = 0;
+    stats.replyGets = 0;
+    stats.replyRecordsRead = 0;
+
+    // 15-second streaming reply: 30 chunks at 500ms intervals
+    for (let i = 1; i <= 30; i += 1) {
+      const label = `Mensagem de Zapia: streaming chunk ${i} ${'x'.repeat(i)}`;
+      msgNode.setAttribute('aria-label', label);
+      msgNode.textContent = label;
+      api.bumpSemantics();
+      await harness.timers.advanceAsync(500);
+    }
+
+    assert.equal(stats.messageLimit12Fetches, 0, '0 suggestion fetches during active streaming');
+    assert.equal(stats.discoveryCalls, 0, '0 markPendingDiscoveryNeeded calls during streaming');
+    assert.equal(stats.replyGetAll, 0, '0 full-store IDB scans during 15s streaming');
+    assert.equal(stats.replyGets, 7, 'targeted 1-record IDB reads per 2s poll during 15s streaming');
+    assert.equal(stats.replyRecordsRead, 7, 'only 7 total IDB records read during 15s streaming');
+
+    // Complete streaming: pending clears and 1 settled lookup runs
+    replyRecords.set('thread-0', JSON.stringify({ status: 'completed' }));
+    await harness.timers.advanceAsync(4_000);
+    assert.equal(stats.messageLimit12Fetches, 1, 'exactly 1 settled suggestion fetch after streaming completes');
+    assert.equal(stats.discoveryCalls, 0);
+    assert.equal(api.getTitleSuggestion()?.title, 'First Reply Title');
+
+    // 10-stop scroll burst over 6 seconds (every 600ms) on the already-loaded route
+    suggestedTitleText = 'Suggested title: **Scrolled Reply Title**';
+    stats.messageLimit12Fetches = 0;
+    stats.discoveryCalls = 0;
+    stats.replyGetAll = 0;
+    for (let i = 1; i <= 10; i += 1) {
+      const label = `Mensagem de Zapia: scrolled viewport ${i} ${'y'.repeat(i)}`;
+      msgNode.setAttribute('aria-label', label);
+      msgNode.textContent = label;
+      api.bumpSemantics();
+      await harness.timers.advanceAsync(600);
+    }
+    assert.equal(stats.messageLimit12Fetches, 0, '0 fetches while scrolling stops keep resetting debounce');
+    assert.equal(stats.discoveryCalls, 0);
+    assert.equal(stats.replyGetAll, 0, '0 full-store IDB scans during 6s scroll');
+
+    // Wait for 1500ms debounce to settle (+ syncLoop render tick)
+    await harness.timers.advanceAsync(2_000);
+    assert.equal(stats.messageLimit12Fetches, 1, '1 settled suggestion fetch after scrolling stops');
+    assert.equal(stats.discoveryCalls, 0);
+    assert.equal(api.getTitleSuggestion()?.title, 'Scrolled Reply Title');
+  } finally {
+    harness.dispose();
+  }
+});
+
+test('requestTitleSuggestion supports immediate initial lookup, debounce cancellation on route/remove/abort, and discards stale route responses', async () => {
+  const startTime = 1_700_000_000_000;
+  const pendingResolvers = [];
+  const fetchedRoutes = [];
+
+  const harness = createUserscriptVmHarness({
+    vmMode: 'createContext',
+    url: 'https://app.zapia.com/chat?pulsusNumber=thread-A',
+    alwaysConnected: true,
+    disableQueries: true,
+    virtualTimers: { startTime },
+    dateMode: 'virtual',
+    fetch: (url) => {
+      const urlStr = String(url);
+      if (urlStr.includes('/messages') && urlStr.includes('limit=12')) {
+        const match = /\/threads\/([^/]+)\/messages/.exec(urlStr);
+        const route = match ? decodeURIComponent(match[1]) : 'unknown';
+        fetchedRoutes.push(route);
+        return new Promise((resolve) => {
+          pendingResolvers.push({ route, resolve });
+        });
+      }
+      return Promise.resolve({
+        ok: true,
+        status: 200,
+        clone() { return this; },
+        async json() { return { threads: [], threads_pinned: [], has_more: false, next_cursor: null }; },
+      });
+    },
+    sandboxOverrides: {
+      requestAnimationFrame: () => 1,
+      cancelAnimationFrame: () => {},
+    },
+    transformSource: (source) => source.replace(
+      'installThreadListObserver();',
+      `window.__testTitleEdge = {
+        setApiSession: (session) => { apiSession = session; },
+        requestTitleSuggestion,
+        applyChatIdButtonPlan,
+        getTitleSuggestion: () => (titleSuggestion ? { ...titleSuggestion } : null),
+        hasDebounceTimer: () => suggestionDebounceTimer !== null,
+      };
+      installThreadListObserver();`,
+    ),
+  });
+
+  const makeResponse = (title) => ({
+    ok: true,
+    status: 200,
+    clone() { return this; },
+    async json() {
+      return {
+        messages: [
+          { role: 'assistant', message_type: 'TEXT', sequence: 1, content: `Suggested title: **${title}**` },
+        ],
+      };
+    },
+  });
+
+  const flushMicrotasks = async () => {
+    for (let i = 0; i < 6; i += 1) await Promise.resolve();
+  };
+
+  try {
+    harness.document.hidden = true;
+    const api = harness.sandbox.__testTitleEdge;
+    api.setApiSession({ origin: 'https://api.zapia.com', params: { user_id: 'u1' } });
+
+    // 1. Immediate (non-debounced) initial lookup on first open of thread-A
+    api.requestTitleSuggestion('thread-A', '10:sig-a1');
+    assert.deepEqual(fetchedRoutes, ['thread-A']);
+    assert.equal(api.hasDebounceTimer(), false);
+
+    // 2. Switch to thread-B while thread-A is still in flight
+    harness.location.href = 'https://app.zapia.com/chat?pulsusNumber=thread-B';
+    api.requestTitleSuggestion('thread-B', '10:sig-b1');
+    assert.deepEqual(fetchedRoutes, ['thread-A', 'thread-B']);
+
+    // Resolve thread-B first, then resolve stale thread-A
+    pendingResolvers[1].resolve(makeResponse('Title B'));
+    await flushMicrotasks();
+    assert.equal(api.getTitleSuggestion()?.route, 'thread-B');
+    assert.equal(api.getTitleSuggestion()?.title, 'Title B');
+
+    pendingResolvers[0].resolve(makeResponse('Stale Title A'));
+    await flushMicrotasks();
+    assert.equal(api.getTitleSuggestion()?.route, 'thread-B', 'stale thread-A response must not overwrite thread-B');
+    assert.equal(api.getTitleSuggestion()?.title, 'Title B');
+
+    // 3. Subsequent signature change on thread-B is debounced, and calling again with same signature does not reset timer
+    api.requestTitleSuggestion('thread-B', '10:sig-b2');
+    assert.equal(api.hasDebounceTimer(), true);
+    assert.equal(fetchedRoutes.length, 2);
+    await harness.timers.advanceAsync(1_000);
+    api.requestTitleSuggestion('thread-B', '10:sig-b2'); // same signature keeps existing timer
+    await harness.timers.advanceAsync(500);
+    assert.equal(fetchedRoutes.length, 3, 'debounce should fire at 1500ms without being reset by identical signature');
+    pendingResolvers[2].resolve(makeResponse('Title B2'));
+    await flushMicrotasks();
+    assert.equal(api.getTitleSuggestion()?.title, 'Title B2');
+
+    // 4. applyChatIdButtonPlan({ remove: true }) cancels pending debounce timer
+    api.requestTitleSuggestion('thread-B', '10:sig-b3');
+    assert.equal(api.hasDebounceTimer(), true);
+    api.applyChatIdButtonPlan({ remove: true });
+    assert.equal(api.hasDebounceTimer(), false);
+    await harness.timers.advanceAsync(2_000);
+    assert.equal(fetchedRoutes.length, 3, 'canceled debounce must not fire');
+
+    // 5. Route change cancels pending debounce timer for previous route
+    api.requestTitleSuggestion('thread-B', '10:sig-b4');
+    assert.equal(api.hasDebounceTimer(), true);
+    harness.location.href = 'https://app.zapia.com/chat?pulsusNumber=thread-C';
+    api.requestTitleSuggestion('thread-C', ''); // empty signature on new route cancels prior debounce
+    assert.equal(api.hasDebounceTimer(), false);
+    await harness.timers.advanceAsync(2_000);
+    assert.equal(fetchedRoutes.length, 3);
+
+    // 6. lifetime.signal abort cancels pending debounce timer
+    harness.location.href = 'https://app.zapia.com/chat?pulsusNumber=thread-B';
+    api.requestTitleSuggestion('thread-B', '10:sig-b5');
+    assert.equal(api.hasDebounceTimer(), true);
+    harness.dispose();
+    assert.equal(api.hasDebounceTimer(), false);
+    await harness.timers.advanceAsync(2_000);
+    assert.equal(fetchedRoutes.length, 3);
+  } finally {
+    harness.dispose();
+  }
+});
