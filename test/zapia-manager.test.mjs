@@ -3162,11 +3162,23 @@ test('installStyles scopes WCAG color tokens to root containers and meets AA con
   assert.ok(tokenRule, 'Expected --zm-* tokens to be declared on all Zapia Manager root containers');
 
   const tokens = extractCustomProperties(tokenRule.body);
+  const tokenRuleDecls = parseCssDeclarations(tokenRule.body);
+  assert.equal(
+    tokenRuleDecls['color-scheme'],
+    'dark',
+    'Expected color-scheme: dark on all Zapia Manager root containers',
+  );
+  assert.equal(
+    rules.some((rule) => rule.selector.includes(':root') && rule.body.includes('color-scheme')),
+    false,
+    'color-scheme must not be declared on :root',
+  );
   for (const requiredToken of [
     '--zm-surface',
     '--zm-surface-elevated',
     '--zm-surface-field',
     '--zm-surface-hover',
+    '--zm-text-muted',
     '--zm-border-control',
     '--zm-border-danger',
     '--zm-badge-bg',
@@ -3185,6 +3197,7 @@ test('installStyles scopes WCAG color tokens to root containers and meets AA con
     ['primary text on --zm-surface-elevated', '#f2f3f3', tokens['--zm-surface-elevated']],
     ['primary text on --zm-surface-field', '#f2f3f3', tokens['--zm-surface-field']],
     ['primary text on --zm-surface-hover', '#f2f3f3', tokens['--zm-surface-hover']],
+    ['search placeholder (--zm-text-muted) on --zm-surface-field', tokens['--zm-text-muted'], tokens['--zm-surface-field']],
     ['secondary copy (#a4abaa) on --zm-surface', '#a4abaa', tokens['--zm-surface']],
     ['trigger/summary (#b3baba) on --zm-surface', '#b3baba', tokens['--zm-surface']],
     ['label (#cbd4dc) on --zm-surface', '#cbd4dc', tokens['--zm-surface']],
@@ -3200,6 +3213,30 @@ test('installStyles scopes WCAG color tokens to root containers and meets AA con
     const ratio = contrastRatio(fg, bg);
     assert.ok(ratio >= 4.5, `${label} contrast ${ratio.toFixed(2)}:1 is below 4.5:1`);
   }
+
+  const searchPlaceholderRule = rules.find((entry) => entry.selector === '.zapia-manager-search-input::placeholder');
+  assert.ok(searchPlaceholderRule, 'Missing CSS rule for .zapia-manager-search-input::placeholder');
+  const searchPlaceholderDecls = parseCssDeclarations(searchPlaceholderRule.body);
+  assert.equal(
+    searchPlaceholderDecls.opacity,
+    '1',
+    '.zapia-manager-search-input::placeholder must set opacity: 1 for Firefox parity',
+  );
+  const resolvedPlaceholderRgb = resolveCssColor(
+    searchPlaceholderDecls.color,
+    tokens,
+    tokens['--zm-surface-field'],
+  );
+  assert.deepEqual(
+    resolvedPlaceholderRgb,
+    parseHexColor('#a4abaa'),
+    '.zapia-manager-search-input::placeholder color must resolve to #a4abaa',
+  );
+  const placeholderContrast = contrastRatio(resolvedPlaceholderRgb, tokens['--zm-surface-field']);
+  assert.ok(
+    placeholderContrast >= 4.5,
+    `.zapia-manager-search-input::placeholder contrast ${placeholderContrast.toFixed(2)}:1 is below 4.5:1`,
+  );
 
   const drawerTimeRule = rules.find((entry) => entry.selector === '.zapia-manager-drawer-time');
   assert.ok(drawerTimeRule, 'Missing CSS rule for .zapia-manager-drawer-time');
