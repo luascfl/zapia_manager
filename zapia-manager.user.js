@@ -111,6 +111,8 @@
       'rowAction.renaming': 'Renomeando "{title}"…',
       'rowAction.prefixing': 'Prefixando "{title}"…',
       'rowAction.deleting': 'Excluindo "{title}"…',
+      'rowAction.opening': 'Abrindo "{title}"…',
+      'rowAction.openingGeneric': 'Abrindo conversa…',
       'rowAction.working': 'Processando…',
       'list.pair': '{a} e {b}',
       'list.many': '{head} e {last}',
@@ -405,6 +407,8 @@
       'rowAction.renaming': 'Renaming "{title}"…',
       'rowAction.prefixing': 'Prefixing "{title}"…',
       'rowAction.deleting': 'Deleting "{title}"…',
+      'rowAction.opening': 'Opening "{title}"…',
+      'rowAction.openingGeneric': 'Opening chat…',
       'rowAction.working': 'Working…',
       'list.pair': '{a} and {b}',
       'list.many': '{head}, and {last}',
@@ -2924,6 +2928,19 @@
     return element;
   }
 
+  function setButtonTooltip(button, tooltip) {
+    if (!button) return button;
+    const normalized = typeof tooltip === 'string' ? tooltip.trim() : '';
+    if (normalized) {
+      button.title = normalized;
+      button.setAttribute?.('aria-description', normalized);
+    } else {
+      button.title = '';
+      button.removeAttribute?.('aria-description');
+    }
+    return button;
+  }
+
   function createButtonHelpers(doc, onError = () => {}) {
     function createBaseButton(handler, options = {}) {
       const element = doc.createElement('button');
@@ -2954,10 +2971,7 @@
       }
       const element = createBaseButton(handler, options);
       element.textContent = visibleLabel;
-      if (typeof tooltip === 'string' && tooltip.trim()) {
-        element.title = tooltip;
-        element.setAttribute('aria-description', tooltip);
-      }
+      setButtonTooltip(element, tooltip);
       return element;
     }
 
@@ -2979,7 +2993,7 @@
       return element;
     }
 
-    return { textButton, iconButton };
+    return { textButton, iconButton, setButtonTooltip };
   }
 
   function safeDomId(prefix, value) {
@@ -4455,8 +4469,7 @@
             const label = tr('notifications.dismiss', {}, resolvedLang);
             const tip = tr('notifications.dismissCopyTooltip', {}, resolvedLang);
             dismissBtn.textContent = label;
-            dismissBtn.title = tip;
-            dismissBtn.setAttribute?.('aria-description', tip);
+            setButtonTooltip(dismissBtn, tip);
           }
         } else {
           const dismissBtn = el.querySelector?.('.zapia-manager-toast-dismiss')
@@ -4465,8 +4478,7 @@
             const label = tr('notifications.dismiss', {}, resolvedLang);
             const tip = tr('notifications.dismissTooltip', {}, resolvedLang);
             dismissBtn.textContent = label;
-            dismissBtn.title = tip;
-            dismissBtn.setAttribute?.('aria-description', tip);
+            setButtonTooltip(dismissBtn, tip);
           }
         }
       }
@@ -6549,7 +6561,7 @@
     const labelKey = `${locale}|${label}`;
     if (shell.lastNotificationHistoryLabel !== labelKey) {
       shell.viewOptionsNotificationsBtn.textContent = label;
-      shell.viewOptionsNotificationsBtn.title = t('notifications.openHistoryTooltip', {}, locale);
+      setButtonTooltip(shell.viewOptionsNotificationsBtn, t('notifications.openHistoryTooltip', {}, locale));
       shell.lastNotificationHistoryLabel = labelKey;
     }
     const expanded = String(Boolean(drawerOpen));
@@ -6801,9 +6813,8 @@
       if (chatInfoTitleCopyButton.textContent !== buttonText) {
         chatInfoTitleCopyButton.textContent = buttonText;
       }
-      if (chatInfoTitleCopyButton.title !== label) {
-        chatInfoTitleCopyButton.title = label;
-        chatInfoTitleCopyButton.setAttribute('aria-description', label);
+      if (chatInfoTitleCopyButton.title !== label || chatInfoTitleCopyButton.getAttribute?.('aria-description') !== label) {
+        setButtonTooltip(chatInfoTitleCopyButton, label);
       }
     }
 
@@ -9332,7 +9343,13 @@
         } finally {
           await scrollSidebarToTop();
         }
-      }, { refresh: false, chatId: id, label: targetChat ? `Opening "${targetChat.title}"…` : 'Opening chat…' });
+      }, {
+        refresh: false,
+        chatId: id,
+        label: targetChat
+          ? t('rowAction.opening', { title: targetChat.title })
+          : t('rowAction.openingGeneric'),
+      });
     } catch (error) {
       if (!isUnavailableChatError(error)) throw error;
       const chat = knownChats.find((candidate) => candidate.id === id);
@@ -9764,8 +9781,8 @@
       if (shell.progressCancel.textContent !== cancelLabel) {
         shell.progressCancel.textContent = cancelLabel;
       }
-      if (shell.progressCancel.title !== cancelTitle) {
-        shell.progressCancel.title = cancelTitle;
+      if (shell.progressCancel.title !== cancelTitle || shell.progressCancel.getAttribute?.('aria-description') !== cancelTitle) {
+        setButtonTooltip(shell.progressCancel, cancelTitle);
       }
       shell.progressBar.classList.toggle('is-indeterminate', banner.indeterminate);
       shell.progressBar.style.width = banner.percent === null ? '' : `${banner.percent}%`;
@@ -9779,7 +9796,7 @@
     shell.settingsBtn.title = settingsTooltip;
     shell.settingsBtn.setAttribute('aria-label', settingsTooltip);
     shell.staleCleanBtn.textContent = tr('panel.cleanUp');
-    shell.staleCleanBtn.title = tr('panel.cleanUpTooltip');
+    setButtonTooltip(shell.staleCleanBtn, tr('panel.cleanUpTooltip'));
     shell.searchInput.placeholder = tr('panel.searchPlaceholder');
     shell.searchInput.setAttribute('aria-label', tr('panel.searchLabel'));
     const searchClearLabel = tr('panel.searchClear');
@@ -9790,8 +9807,7 @@
     const unprefixedDef = chipDefsByKey.get('onlyUnprefixed');
     if (unprefixedDef) {
       shell.unprefixedBtn.textContent = unprefixedDef.label;
-      shell.unprefixedBtn.title = unprefixedDef.hint;
-      shell.unprefixedBtn.setAttribute('aria-description', unprefixedDef.hint);
+      setButtonTooltip(shell.unprefixedBtn, unprefixedDef.hint);
     }
     for (const [key, chip] of shell.filterButtons) {
       const def = chipDefsByKey.get(key);
@@ -9800,27 +9816,27 @@
         chip.textContent = def.label;
         chip.removeAttribute?.('aria-label');
       }
-      chip.title = def.hint;
       if (key === 'prefix-0' || key === 'prefix-1') {
+        chip.title = def.hint;
         chip.setAttribute('aria-label', def.hint);
       } else {
-        chip.setAttribute('aria-description', def.hint);
+        setButtonTooltip(chip, def.hint);
       }
     }
     const refreshLabel = tr('panel.refresh');
     shell.refreshBtn.title = refreshLabel;
     shell.refreshBtn.setAttribute('aria-label', refreshLabel);
     shell.progressCancel.textContent = tr('panel.progressCancel');
-    shell.progressCancel.title = tr('panel.progressCancelTooltip');
+    setButtonTooltip(shell.progressCancel, tr('panel.progressCancelTooltip'));
     shell.viewOptionsNote.textContent = tr('panel.viewOptionsNote');
-    shell.viewOptionsNotificationsBtn.title = tr('notifications.openHistoryTooltip');
+    setButtonTooltip(shell.viewOptionsNotificationsBtn, tr('notifications.openHistoryTooltip'));
     shell.lastNotificationHistoryLabel = null;
     syncViewOptionsNotificationButton(shell);
     shell.selectAllText.textContent = tr('panel.selectAllVisible');
     shell.removePrefixBtn.textContent = tr('panel.removePrefix');
-    shell.removePrefixBtn.title = tr('panel.removePrefixTooltip');
+    setButtonTooltip(shell.removePrefixBtn, tr('panel.removePrefixTooltip'));
     shell.clearBtn.textContent = tr('panel.clearSelection');
-    shell.clearBtn.title = tr('panel.clearSelectionTooltip');
+    setButtonTooltip(shell.clearBtn, tr('panel.clearSelectionTooltip'));
     shell.lastLocale = locale;
   }
 
@@ -10654,14 +10670,14 @@
         const actionsPrefsKey = `${preferencesVersion}|${locale}`;
         if (shell.lastActionsPrefsKey !== actionsPrefsKey) {
           shell.prefixOk.textContent = t('menu.prefix', { emoji: preferences.prefixes[0] });
-          shell.prefixOk.title = t('panel.batchPrefixFirstTooltip');
+          setButtonTooltip(shell.prefixOk, t('panel.batchPrefixFirstTooltip'));
           shell.prefixYellow.textContent = t('menu.prefix', { emoji: preferences.prefixes[1] });
-          shell.prefixYellow.title = t('panel.batchPrefixSecondTooltip');
+          setButtonTooltip(shell.prefixYellow, t('panel.batchPrefixSecondTooltip'));
           shell.removeBtn.textContent = t('menu.delete');
-          shell.removeBtn.title = t('panel.batchDeleteTooltip');
+          setButtonTooltip(shell.removeBtn, t('panel.batchDeleteTooltip'));
           shell.clearBtn.textContent = t('panel.clearSelection');
-          shell.clearBtn.title = t('panel.clearSelectionTooltip');
-          shell.copyContextBtn.title = t('panel.copyContextTooltip');
+          setButtonTooltip(shell.clearBtn, t('panel.clearSelectionTooltip'));
+          setButtonTooltip(shell.copyContextBtn, t('panel.copyContextTooltip'));
           shell.lastActionsPrefsKey = actionsPrefsKey;
         }
         if (shell.lastLocksKey !== locksKey || !shell.lastActionsVisible) {
