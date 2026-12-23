@@ -835,6 +835,11 @@
         combined: /(?:sugeri|sugest|sugiro|recomend|\b(?:suggest\w*|recommend\w*|propos\w*)\b)/iu,
       }),
     }),
+    assistantMessage: Object.freeze({
+      'pt-BR': Object.freeze(['Mensagem de Zapia', 'Mensagem da Zapia']),
+      en: Object.freeze(['Message from Zapia', 'Zapia message']),
+      prefixPattern: /^(?:mensagem d[ea] zapia|message from zapia|zapia message)\b/iu,
+    }),
   });
 
   function collectBilingualLabels(entry) {
@@ -7105,7 +7110,7 @@
     const messages = [];
     for (const node of nodes) {
       const label = readLeafOrAriaLabel(node);
-      if (!label || !label.trim().startsWith('Mensagem de Zapia')) continue;
+      if (!label || !HOST_SELECTORS.assistantMessage.prefixPattern.test(label.trim())) continue;
       const rect = node.getBoundingClientRect();
       if (rect.left >= navRight && rect.bottom > CHAT_HEADER_BOTTOM && rect.top < composerTop) {
         messages.push({ node, rect, label });

@@ -11825,6 +11825,32 @@ test('HOST_SELECTORS centralizes bilingual en and pt-BR host labels and patterns
   assert.ok(registry.backButton.en.includes('Back'));
   assert.ok(registry.radar.close['pt-BR'].includes('Fechar'));
   assert.ok(registry.radar.close.en.includes('Close'));
+  assert.ok(registry.assistantMessage['pt-BR'].includes('Mensagem de Zapia'));
+  assert.ok(registry.assistantMessage.en.includes('Message from Zapia'));
+  assert.ok(registry.assistantMessage.prefixPattern instanceof RegExp);
+
+  for (const label of [
+    'Mensagem de Zapia: Atualizei para [42]',
+    'Mensagem da Zapia: Resumo pronto [7]',
+    'Message from Zapia: Updated to [42]',
+    'message from zapia\nHere is a suggested title',
+    'Zapia message: Ready to rename [12]',
+  ]) {
+    assert.equal(registry.assistantMessage.prefixPattern.test(label), true, `expected assistant message match: ${label}`);
+  }
+
+  for (const label of [
+    'Message from You: Please update [99]',
+    'Mensagem de Você: Atualizar para [99]',
+    'Your message: [99]',
+    'Sua mensagem: [99]',
+    'System notice: Message from Zapia [88]',
+    'Zapia messages [77]',
+    'Zapia Logo',
+    'Zapia Pro',
+  ]) {
+    assert.equal(registry.assistantMessage.prefixPattern.test(label), false, `unexpected assistant message match: ${label}`);
+  }
 });
 
 test('navigation action, primary navigation, new chat, and unread title helpers work in English and Portuguese', () => {
@@ -12234,6 +12260,220 @@ test('Radar overlay detection, target classification, card lookup, and discard b
       assert.equal(h.api.radarDiscardButton(), discardBtn);
     } finally {
       h.dispose();
+    }
+  }
+});
+
+test('readChatIdButtonPlan matches English and Portuguese assistant messages, excludes non-assistant nodes, and aligns right edge to message column', () => {
+  for (const fixture of [
+    {
+      locale: 'en',
+      navLabel: 'Navigation menu',
+      composerLabel: 'Add attachment',
+      assistantMessages: [
+        'Message from Zapia: Earlier context about [12]',
+        '  Zapia message: Latest update moved to [42]',
+      ],
+      nonAssistantLabels: [
+        'Message from You: Ignore user mention [99]',
+        'System notice: Message from Zapia [88]',
+        'Zapia messages [77]',
+      ],
+    },
+    {
+      locale: 'pt-BR',
+      navLabel: 'Menu de navegação',
+      composerLabel: 'Adicionar anexo',
+      assistantMessages: [
+        'Mensagem de Zapia: Contexto anterior sobre [12]',
+        '  Mensagem da Zapia: Atualização final em [42]',
+      ],
+      nonAssistantLabels: [
+        'Mensagem de Você: Ignorar menção do usuário [99]',
+        'Aviso do sistema: Mensagem de Zapia [88]',
+        'Conversas [77]',
+      ],
+    },
+  ]) {
+    const harness = createUserscriptVmHarness({
+      vmMode: 'runInNewContext',
+      url: 'https://app.zapia.com/chat?pulsusNumber=thread-bilingual',
+      innerWidth: 1280,
+      innerHeight: 900,
+      queryRoot: 'body',
+      activeElementIsBody: true,
+      fetch: async () => ({ ok: false, status: 500, json: async () => ({}) }),
+      transformSource: (rawSource) => rawSource.replace(
+        'window.__zapiaManager = Object.freeze({',
+        `window.__testBilingualChatId = {
+          readChatIdButtonPlan,
+          invalidateLayoutGeometryCache,
+        };
+        window.__zapiaManager = Object.freeze({`,
+      ),
+      setupDom: ({ body, MockElement: DomElement }) => {
+        const host = new DomElement('flt-semantics-host');
+        const nav = new DomElement('flt-semantics', {
+          attrs: { role: 'navigation', 'aria-label': fixture.navLabel },
+          rect: { left: 0, top: 0, right: 280, bottom: 900, width: 280, height: 900 },
+        });
+        const sidebarItem = new DomElement('flt-semantics', {
+          attrs: { role: 'button', 'aria-label': 'Message from Zapia: Sidebar preview [66]' },
+          rect: { left: 16, top: 140, right: 260, bottom: 180, width: 244, height: 40 },
+        });
+        const composer = new DomElement('flt-semantics', {
+          attrs: { role: 'button', 'aria-label': fixture.composerLabel },
+          text: fixture.composerLabel,
+          rect: { left: 320, top: 820, right: 360, bottom: 860, width: 40, height: 40 },
+        });
+        const nodes = [nav, sidebarItem, composer];
+        fixture.assistantMessages.forEach((label, index) => {
+          const top = 120 + index * 60;
+          nodes.push(new DomElement('flt-semantics', {
+            attrs: { 'aria-label': label },
+            text: label,
+            rect: { left: 320, top, right: 860 + index * 20, bottom: top + 36, width: 540 + index * 20, height: 36 },
+          }));
+        });
+        fixture.nonAssistantLabels.forEach((label, index) => {
+          const top = 300 + index * 50;
+          nodes.push(new DomElement('flt-semantics', {
+            attrs: { 'aria-label': label },
+            text: label,
+            rect: { left: 320, top, right: 1180, bottom: top + 36, width: 860, height: 36 },
+          }));
+        });
+        host.append(...nodes);
+        body.append(host);
+      },
+    });
+
+    try {
+      harness.sandbox.__testBilingualChatId.invalidateLayoutGeometryCache();
+      const plan = harness.sandbox.__testBilingualChatId.readChatIdButtonPlan({
+        viewport: { navRect: { right: 280 } },
+        title: 'Untitled chat',
+        radarOpen: false,
+        hasRenameMenu: false,
+      });
+      assert.equal(plan.remove, false, `expected active plan for ${fixture.locale}`);
+      assert.equal(plan.id, '42', `expected latest assistant [id] for ${fixture.locale}`);
+      assert.equal(plan.route, 'thread-bilingual');
+      assert.ok(plan.signature.length > 0, `expected non-empty signature for ${fixture.locale}`);
+      assert.equal(plan.right, 880, `expected message-column right edge (not viewport fallback 1256) for ${fixture.locale}`);
+    } finally {
+      harness.dispose();
+    }
+  }
+});
+
+test('applyChatIdButtonPlan triggers requestTitleSuggestion and renders aligned rename pill on English sessions for suggested titles and [id] fallbacks', async () => {
+  for (const scenario of [
+    {
+      name: 'suggested title',
+      assistantPayload: 'Suggested title for this conversation: **[42] Q3 Planning | Product**',
+      expectedKind: 'title',
+      expectedValue: '[42] Q3 Planning | Product',
+    },
+    {
+      name: 'id fallback without title suggestion',
+      assistantPayload: 'Updated the flow reference to [42] as requested.',
+      expectedKind: 'id',
+      expectedValue: '42',
+    },
+  ]) {
+    const fetchedUrls = [];
+    const harness = createUserscriptVmHarness({
+      vmMode: 'runInNewContext',
+      url: 'https://app.zapia.com/chat?pulsusNumber=thread-en-1',
+      innerWidth: 1280,
+      innerHeight: 900,
+      queryRoot: 'body',
+      activeElementIsBody: true,
+      fetch: async (url) => {
+        fetchedUrls.push(String(url));
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            messages: [
+              {
+                role: 'assistant',
+                message_type: 'TEXT',
+                sequence: 5,
+                content: scenario.assistantPayload,
+              },
+            ],
+          }),
+        };
+      },
+      transformSource: (rawSource) => rawSource.replace(
+        'window.__zapiaManager = Object.freeze({',
+        `window.__testEnglishPill = {
+          setApiSession: (session) => { apiSession = session; },
+          readChatIdButtonPlan,
+          applyChatIdButtonPlan,
+          getChatIdButton: () => chatIdButton,
+          invalidateLayoutGeometryCache,
+        };
+        window.__zapiaManager = Object.freeze({`,
+      ),
+      setupDom: ({ body, MockElement: DomElement }) => {
+        const host = new DomElement('flt-semantics-host');
+        const nav = new DomElement('flt-semantics', {
+          attrs: { role: 'navigation', 'aria-label': 'Navigation menu' },
+          rect: { left: 0, top: 0, right: 280, bottom: 900, width: 280, height: 900 },
+        });
+        const composer = new DomElement('flt-semantics', {
+          attrs: { role: 'button', 'aria-label': 'Add attachment' },
+          text: 'Add attachment',
+          rect: { left: 320, top: 820, right: 360, bottom: 860, width: 40, height: 40 },
+        });
+        const assistantMsg = new DomElement('flt-semantics', {
+          attrs: { 'aria-label': 'Message from Zapia: Updated reference to [42]' },
+          text: 'Message from Zapia: Updated reference to [42]',
+          rect: { left: 320, top: 180, right: 920, bottom: 240, width: 600, height: 60 },
+        });
+        host.append(nav, assistantMsg, composer);
+        body.append(host);
+      },
+    });
+
+    try {
+      const api = harness.sandbox.__testEnglishPill;
+      api.setApiSession({ origin: 'https://api.zapia.com', params: {} });
+      api.invalidateLayoutGeometryCache();
+
+      const plan = api.readChatIdButtonPlan({
+        viewport: { navRect: { right: 280 } },
+        title: 'Untitled chat',
+        radarOpen: false,
+        hasRenameMenu: false,
+      });
+      assert.equal(plan.remove, false, scenario.name);
+      assert.equal(plan.id, '42', scenario.name);
+      assert.ok(plan.signature.length > 0, scenario.name);
+      assert.equal(plan.right, 920, scenario.name);
+
+      // First apply triggers requestTitleSuggestion for the non-empty signature.
+      api.applyChatIdButtonPlan(plan);
+      assert.equal(fetchedUrls.length, 1, `expected title suggestion fetch for ${scenario.name}`);
+      assert.match(fetchedUrls[0], /\/api\/v1\/threads\/thread-en-1\/messages/);
+
+      // Wait for the fetch promise microtasks to settle, then re-apply the plan.
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      api.applyChatIdButtonPlan(plan);
+
+      const pill = api.getChatIdButton();
+      assert.ok(pill, `expected floating rename pill to render for ${scenario.name}`);
+      assert.equal(pill.dataset.kind, scenario.expectedKind, scenario.name);
+      assert.equal(pill.dataset.value, scenario.expectedValue, scenario.name);
+      // 1280 - 920 = 360px (aligned to assistant message right edge, not 24px viewport fallback)
+      assert.equal(pill.style.right, '360px', scenario.name);
+      // Re-applying with unchanged signature must not trigger a duplicate fetch.
+      assert.equal(fetchedUrls.length, 1, `expected no duplicate fetch for ${scenario.name}`);
+    } finally {
+      harness.dispose();
     }
   }
 });
