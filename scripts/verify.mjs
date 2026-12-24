@@ -96,6 +96,9 @@ export function runVerify({ rootDir = DEFAULT_ROOT_DIR, stdio = 'inherit' } = {}
   if (existsSync(join(cwd, 'scripts/check-hygiene.mjs'))) {
     runCommand(process.execPath, ['scripts/check-hygiene.mjs'], { cwd, stdio });
   }
+  if (existsSync(join(cwd, 'scripts/check-readme-parity.mjs'))) {
+    runCommand(process.execPath, ['scripts/check-readme-parity.mjs'], { cwd, stdio });
+  }
   runCommand(process.execPath, ['--test', ...discovered.testFiles], { cwd, stdio });
 
   return discovered;
