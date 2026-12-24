@@ -1279,6 +1279,35 @@ test('resolveLocale honors explicit preferences and defaults to en when host and
   assert.equal(manager.resolveLocale('invalid', 'pt-BR', 'en-US'), 'pt-BR');
 });
 
+test('normalizeLocalePreference normalizes auto and supported language tags and rejects unsupported values', () => {
+  assert.equal(manager.normalizeLocalePreference('auto'), 'auto');
+  assert.equal(manager.normalizeLocalePreference('AUTO'), 'auto');
+  assert.equal(manager.normalizeLocalePreference(' Auto '), 'auto');
+  assert.equal(manager.normalizeLocalePreference('pt'), 'pt-BR');
+  assert.equal(manager.normalizeLocalePreference('pt-br'), 'pt-BR');
+  assert.equal(manager.normalizeLocalePreference('pt_BR'), 'pt-BR');
+  assert.equal(manager.normalizeLocalePreference('pt-PT'), 'pt-BR');
+  assert.equal(manager.normalizeLocalePreference('en'), 'en');
+  assert.equal(manager.normalizeLocalePreference('en-US'), 'en');
+  assert.equal(manager.normalizeLocalePreference('en_GB'), 'en');
+  assert.equal(manager.normalizeLocalePreference('es'), null);
+  assert.equal(manager.normalizeLocalePreference('invalid'), null);
+  assert.equal(manager.normalizeLocalePreference(''), null);
+  assert.equal(manager.normalizeLocalePreference(null), null);
+  assert.equal(manager.normalizeLocalePreference(undefined), null);
+});
+
+test('resolveLocale normalizes variant explicit locale tags before falling back to host or browser language', () => {
+  assert.equal(manager.resolveLocale('pt', 'en-US', 'en-US'), 'pt-BR');
+  assert.equal(manager.resolveLocale('pt-br', 'en-US', 'en-US'), 'pt-BR');
+  assert.equal(manager.resolveLocale('pt_BR', 'en-US', 'en-US'), 'pt-BR');
+  assert.equal(manager.resolveLocale('en-US', 'pt-BR', 'pt-BR'), 'en');
+  assert.equal(manager.resolveLocale('AUTO', 'pt-BR', 'en-US'), 'pt-BR');
+  assert.equal(manager.resolveLocale('es', 'pt-BR', 'en-US'), 'pt-BR');
+  assert.equal(manager.resolveLocale('es', '', 'pt-PT'), 'pt-BR');
+  assert.equal(manager.resolveLocale('invalid', 'es-ES', 'fr-FR'), 'en');
+});
+
 test('t formats variables, respects locale, and falls back to en then key', () => {
   assert.equal(manager.t('panel.title', {}, 'pt-BR'), 'Conversas');
   assert.equal(manager.t('panel.title', {}, 'en'), 'Chats');
@@ -3514,6 +3543,46 @@ test('loadPreferences defaults missing or invalid locale to en and preserves val
   assert.equal(manager.loadPreferences({ getItem: () => JSON.stringify({ ...base, locale: 'en' }) }).locale, 'en');
   assert.equal(manager.loadPreferences({ getItem: () => JSON.stringify({ ...base, locale: 'auto' }) }).locale, 'auto');
   assert.equal(manager.loadPreferences({ getItem: () => JSON.stringify({ ...base, locale: 'es' }) }).locale, 'en');
+});
+
+test('loadPreferences and savePreferences normalize variant locale tags without resetting to en', () => {
+  const base = {
+    prefixes: ['✔', '🟡'],
+    shortcuts: {
+      'prefix-check': { altKey: true, shiftKey: false, ctrlKey: false, metaKey: false, code: 'KeyC' },
+      'prefix-yellow': { altKey: true, shiftKey: false, ctrlKey: false, metaKey: false, code: 'KeyY' },
+      delete: { altKey: true, shiftKey: false, ctrlKey: false, metaKey: false, code: 'KeyX' },
+    },
+  };
+
+  for (const tag of ['pt', 'pt-br', 'pt_BR']) {
+    assert.equal(manager.loadPreferences({ getItem: () => JSON.stringify({ ...base, locale: tag }) }).locale, 'pt-BR');
+    let savedRaw = null;
+    const result = manager.savePreferences(
+      { ...base, locale: tag },
+      { setItem(_key, value) { savedRaw = value; } },
+    );
+    assert.equal(result.ok, true);
+    assert.equal(JSON.parse(savedRaw).locale, 'pt-BR');
+  }
+
+  assert.equal(manager.loadPreferences({ getItem: () => JSON.stringify({ ...base, locale: 'en-US' }) }).locale, 'en');
+  assert.equal(manager.loadPreferences({ getItem: () => JSON.stringify({ ...base, locale: 'AUTO' }) }).locale, 'auto');
+  assert.equal(manager.loadPreferences({ getItem: () => JSON.stringify({ ...base, locale: 'invalid' }) }).locale, 'en');
+
+  let savedAuto = null;
+  manager.savePreferences(
+    { ...base, locale: 'AUTO' },
+    { setItem(_key, value) { savedAuto = value; } },
+  );
+  assert.equal(JSON.parse(savedAuto).locale, 'auto');
+
+  let savedUnsupported = null;
+  manager.savePreferences(
+    { ...base, locale: 'es' },
+    { setItem(_key, value) { savedUnsupported = value; } },
+  );
+  assert.equal(JSON.parse(savedUnsupported).locale, 'en');
 });
 
 test('isUnavailableChatError checks error.code first and keeps legacy English fallback', () => {
@@ -8519,6 +8588,79 @@ test('buildStalePurgeDescription warns before overwriting an existing valid or c
   const withCorrupted = manager.buildStalePurgeDescription(1, corruptedBackup);
   assert.match(withCorrupted, /Warning: an unreadable backup/);
   assert.match(withCorrupted, /Continuing will replace it/);
+});
+
+test('formatBackupSize formats B, KB, and MB with Intl.NumberFormat for pt-BR and en and keeps safe fallbacks', () => {
+  assert.equal(manager.formatBackupSize(512, 'pt-BR'), '512 B');
+  assert.equal(manager.formatBackupSize(512, 'en'), '512 B');
+  assert.equal(manager.formatBackupSize(1536, 'pt-BR'), '1,5 KB');
+  assert.equal(manager.formatBackupSize(1536, 'pt_BR'), '1,5 KB');
+  assert.equal(manager.formatBackupSize(1536, 'en'), '1.5 KB');
+  assert.equal(manager.formatBackupSize(1536, 'en-US'), '1.5 KB');
+  assert.equal(manager.formatBackupSize(2.5 * 1024 * 1024, 'pt-BR'), '2,50 MB');
+  assert.equal(manager.formatBackupSize(2.5 * 1024 * 1024, 'en'), '2.50 MB');
+  assert.equal(manager.formatBackupSize(-10, 'pt-BR'), '0 B');
+  assert.equal(manager.formatBackupSize(Number.NaN, 'en'), '0 B');
+  assert.equal(manager.formatBackupSize(1536, 'invalid'), '1.5 KB');
+
+  const originalNumberFormat = Intl.NumberFormat;
+  try {
+    Intl.NumberFormat = function throwingNumberFormat() {
+      throw new RangeError('Intl unavailable');
+    };
+    assert.equal(manager.formatBackupSize(512, 'pt-BR'), '512 B');
+    assert.equal(manager.formatBackupSize(1536, 'pt-BR'), '1.5 KB');
+    assert.equal(manager.formatBackupSize(2.5 * 1024 * 1024, 'pt-BR'), '2.50 MB');
+  } finally {
+    Intl.NumberFormat = originalNumberFormat;
+  }
+});
+
+test('formatBackupTimestamp formats valid timestamps with Intl.DateTimeFormat for pt-BR and en and keeps safe fallbacks', () => {
+  const iso = '2026-04-01T15:30:00Z';
+  const expectedPt = new Intl.DateTimeFormat('pt-BR', { dateStyle: 'short', timeStyle: 'short' }).format(new Date(iso));
+  const expectedEn = new Intl.DateTimeFormat('en', { dateStyle: 'short', timeStyle: 'short' }).format(new Date(iso));
+
+  assert.equal(manager.formatBackupTimestamp(iso, 'pt-BR'), expectedPt);
+  assert.equal(manager.formatBackupTimestamp(iso, 'pt_BR'), expectedPt);
+  assert.equal(manager.formatBackupTimestamp(iso, 'en'), expectedEn);
+  assert.equal(manager.formatBackupTimestamp(iso, 'en-US'), expectedEn);
+  assert.equal(manager.formatBackupTimestamp(iso, 'invalid'), expectedEn);
+  assert.equal(manager.formatBackupTimestamp('not-a-date', 'pt-BR'), 'not-a-date');
+  assert.equal(manager.formatBackupTimestamp('', 'pt-BR'), '');
+  assert.equal(manager.formatBackupTimestamp(null, 'en'), '');
+
+  const originalDateTimeFormat = Intl.DateTimeFormat;
+  try {
+    Intl.DateTimeFormat = function throwingDateTimeFormat() {
+      throw new RangeError('Intl unavailable');
+    };
+    assert.equal(manager.formatBackupTimestamp(iso, 'pt-BR'), iso);
+  } finally {
+    Intl.DateTimeFormat = originalDateTimeFormat;
+  }
+});
+
+test('buildStalePurgeDescription forwards explicit locale to formatBackupTimestamp', () => {
+  const validBackup = {
+    exists: true,
+    valid: true,
+    savedAt: '2026-04-01T15:30:00Z',
+    entryCount: 2,
+    byteSize: 1536,
+    entries: [],
+    error: null,
+  };
+  const expectedPtTimestamp = manager.formatBackupTimestamp(validBackup.savedAt, 'pt-BR');
+  const expectedEnTimestamp = manager.formatBackupTimestamp(validBackup.savedAt, 'en');
+  const ptT = (key, vars) => manager.t(key, vars, 'pt-BR');
+  const enT = (key, vars) => manager.t(key, vars, 'en');
+
+  const ptDesc = manager.buildStalePurgeDescription(2, validBackup, ptT, 'pt-BR');
+  const enDesc = manager.buildStalePurgeDescription(2, validBackup, enT, 'en');
+
+  assert.ok(ptDesc.includes(expectedPtTimestamp), `Expected pt-BR description to include "${expectedPtTimestamp}", got: ${ptDesc}`);
+  assert.ok(enDesc.includes(expectedEnTimestamp), `Expected en description to include "${expectedEnTimestamp}", got: ${enDesc}`);
 });
 
 test('savePreferences handles QuotaExceededError cleanly without throwing or mutating saved state', () => {

@@ -640,8 +640,16 @@
     return null;
   }
 
+  function normalizeLocalePreference(value) {
+    const raw = String(value ?? '').trim().toLowerCase();
+    if (!raw) return null;
+    if (raw === 'auto') return 'auto';
+    return normalizeLocaleTag(raw);
+  }
+
   function resolveLocale(preference, hostLang, browserLang) {
-    if (preference === 'pt-BR' || preference === 'en') return preference;
+    const normalizedPreference = normalizeLocalePreference(preference);
+    if (normalizedPreference === 'pt-BR' || normalizedPreference === 'en') return normalizedPreference;
     return normalizeLocaleTag(hostLang) ?? normalizeLocaleTag(browserLang) ?? 'en';
   }
 
@@ -2116,7 +2124,7 @@
         return structuredClone(DEFAULT_PREFERENCES);
       }
 
-      const locale = LOCALE_PREFERENCES.includes(stored.locale) ? stored.locale : DEFAULT_PREFERENCES.locale;
+      const locale = normalizeLocalePreference(stored.locale) ?? DEFAULT_PREFERENCES.locale;
       const view = Object.fromEntries(Object.keys(DEFAULT_PREFERENCES.view)
         .map((key) => [key, stored.view?.[key] === true]));
       const panel = { minimized: stored.panel?.minimized === true };
@@ -5090,6 +5098,7 @@
     loadPreferences,
     MESSAGES,
     t,
+    normalizeLocalePreference,
     resolveLocale,
     detectHostLang,
     activeLocale,
@@ -12066,18 +12075,46 @@
     return bytes;
   }
 
-  function formatBackupSize(bytes) {
-    const size = Math.max(0, Number(bytes) || 0);
-    if (size < 1024) return `${Math.round(size)} B`;
-    if (size < 1024 * 1024) return `${(size / 1024).toFixed(1)} KB`;
-    return `${(size / (1024 * 1024)).toFixed(2)} MB`;
+  function formatBackupSize(bytes, locale = activeLocale()) {
+    const numericBytes = Number(bytes);
+    const size = Number.isFinite(numericBytes) ? Math.max(0, numericBytes) : 0;
+    const resolvedLocale = normalizeLocaleTag(locale) ?? 'en';
+    let value;
+    let unit;
+    let fractionDigits;
+    if (size < 1024) {
+      value = Math.round(size);
+      unit = 'B';
+      fractionDigits = 0;
+    } else if (size < 1024 * 1024) {
+      value = size / 1024;
+      unit = 'KB';
+      fractionDigits = 1;
+    } else {
+      value = size / (1024 * 1024);
+      unit = 'MB';
+      fractionDigits = 2;
+    }
+    try {
+      const formatted = new Intl.NumberFormat(resolvedLocale, {
+        minimumFractionDigits: fractionDigits,
+        maximumFractionDigits: fractionDigits,
+      }).format(value);
+      return `${formatted} ${unit}`;
+    } catch {
+      return `${fractionDigits === 0 ? value : value.toFixed(fractionDigits)} ${unit}`;
+    }
   }
 
-  function formatBackupTimestamp(isoString) {
+  function formatBackupTimestamp(isoString, locale = activeLocale()) {
     const parsed = Date.parse(isoString);
     if (!isoString || Number.isNaN(parsed)) return String(isoString ?? '');
+    const resolvedLocale = normalizeLocaleTag(locale) ?? 'en';
     try {
-      return new Date(parsed).toLocaleString();
+      return new Intl.DateTimeFormat(resolvedLocale, {
+        dateStyle: 'short',
+        timeStyle: 'short',
+      }).format(new Date(parsed));
     } catch {
       return String(isoString);
     }
@@ -12216,13 +12253,13 @@
     return withThreadCache(THREAD_CACHE_DB, (db) => restoreStaleThreadsToCacheWithDb(db));
   }
 
-  function buildStalePurgeDescription(count, existingBackup, translate = t) {
+  function buildStalePurgeDescription(count, existingBackup, translate = t, locale = activeLocale()) {
     const base = count === 1
       ? translate('stale.purgeDescOne')
       : translate('stale.purgeDescMany', { count });
     if (!existingBackup) return base;
     if (existingBackup.valid) {
-      const timestamp = formatBackupTimestamp(existingBackup.savedAt);
+      const timestamp = formatBackupTimestamp(existingBackup.savedAt, locale);
       return existingBackup.entryCount === 1
         ? translate('stale.purgeOverwriteValidOne', { base, timestamp })
         : translate('stale.purgeOverwriteValidMany', { base, timestamp, count: existingBackup.entryCount });
