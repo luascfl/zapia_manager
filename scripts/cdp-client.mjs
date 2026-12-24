@@ -1,4 +1,8 @@
+import { existsSync, readFileSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
+
 export const DEFAULT_ENDPOINT = 'http://127.0.0.1:9222';
+export const DEFAULT_ENV_FILE = fileURLToPath(new URL('../.env', import.meta.url));
 const DEFAULT_ORIGIN = 'https://app.zapia.com';
 const DEFAULT_DISCOVERY_TIMEOUT_MS = 5000;
 const DEFAULT_COMMAND_TIMEOUT_MS = 15000;
@@ -20,12 +24,37 @@ export function normalizeCdpEndpoint(value) {
   return parsed.toString().replace(/\/+$/, '');
 }
 
-export function resolveCdpEndpoint({ endpoint = null, env = process.env } = {}) {
+export function readEnvEndpoint(envFilePath = DEFAULT_ENV_FILE) {
+  if (!envFilePath || !existsSync(envFilePath)) return null;
+  const content = readFileSync(envFilePath, 'utf8');
+  for (const line of content.split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (!trimmed || trimmed.startsWith('#')) continue;
+    const match = trimmed.match(/^(?:export\s+)?ZAPIA_CDP_ENDPOINT\s*=\s*(.*)$/);
+    if (match) {
+      const rawValue = match[1].trim().replace(/^(['"])(.*)\1$/, '$2').trim();
+      if (!rawValue) return null;
+      try {
+        return normalizeCdpEndpoint(rawValue);
+      } catch {
+        return rawValue;
+      }
+    }
+  }
+  return null;
+}
+
+export function resolveCdpEndpoint({
+  endpoint = null,
+  env = process.env,
+  envFilePath = DEFAULT_ENV_FILE,
+} = {}) {
   const candidate = (typeof endpoint === 'string' && endpoint.trim())
     ? endpoint
     : (typeof env?.ZAPIA_CDP_ENDPOINT === 'string' && env.ZAPIA_CDP_ENDPOINT.trim())
       ? env.ZAPIA_CDP_ENDPOINT
-      : DEFAULT_ENDPOINT;
+      : (envFilePath ? readEnvEndpoint(envFilePath) : null)
+        ?? DEFAULT_ENDPOINT;
   return normalizeCdpEndpoint(candidate);
 }
 
@@ -35,13 +64,14 @@ export async function connectZapiaTab({
   targetLabel = 'Zapia tab',
   endpoint = null,
   env = process.env,
+  envFilePath = DEFAULT_ENV_FILE,
   origin = DEFAULT_ORIGIN,
   discoveryTimeoutMs = DEFAULT_DISCOVERY_TIMEOUT_MS,
   commandTimeoutMs = DEFAULT_COMMAND_TIMEOUT_MS,
   fetchImpl = globalThis.fetch,
   WebSocketImpl = globalThis.WebSocket,
 } = {}) {
-  const resolvedEndpoint = resolveCdpEndpoint({ endpoint, env });
+  const resolvedEndpoint = resolveCdpEndpoint({ endpoint, env, envFilePath });
   const response = await fetchImpl(`${resolvedEndpoint}/json/list`, {
     signal: AbortSignal.timeout(discoveryTimeoutMs),
   });
