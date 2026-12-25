@@ -9,7 +9,11 @@ import {
   resolveCdpEndpoint,
 } from '../scripts/cdp-client.mjs';
 import { parseReloadArgs } from '../scripts/reload-userscript.mjs';
-import { parseSmokeArgs } from '../scripts/smoke-zapia.mjs';
+import {
+  UNREAD_SUFFIX_PATTERN,
+  normalizeHeadingTitle,
+  parseSmokeArgs,
+} from '../scripts/smoke-zapia.mjs';
 
 function createFakeWebSocketClass(onCreate = () => {}) {
   return class FakeWebSocket extends EventTarget {
@@ -276,6 +280,38 @@ test('parseReloadArgs and parseSmokeArgs parse --endpoint alongside existing fla
   );
   assert.throws(() => parseSmokeArgs(['--endpoint']), /Usage:/);
   assert.throws(() => parseSmokeArgs(['--unknown']), /Usage:/);
+});
+
+test('normalizeHeadingTitle strips Portuguese and English unread suffixes and trailing action labels', () => {
+  // Portuguese unread suffixes (singular, plural, case-insensitive)
+  assert.equal(normalizeHeadingTitle('Projeto Alpha 1 não lida'), 'Projeto Alpha');
+  assert.equal(normalizeHeadingTitle('Projeto Alpha 5 não lidas'), 'Projeto Alpha');
+  assert.equal(normalizeHeadingTitle('Projeto Alpha 2 NÃO LIDAS'), 'Projeto Alpha');
+
+  // English unread suffixes (singular, plural, case-insensitive)
+  assert.equal(normalizeHeadingTitle('Project Alpha 1 unread'), 'Project Alpha');
+  assert.equal(normalizeHeadingTitle('Project Alpha 1 unread message'), 'Project Alpha');
+  assert.equal(normalizeHeadingTitle('Project Alpha 3 unread messages'), 'Project Alpha');
+  assert.equal(normalizeHeadingTitle('Project Alpha 4 UNREAD MESSAGES'), 'Project Alpha');
+
+  // Trailing action labels (English, Portuguese, and combined with unread suffixes)
+  assert.equal(normalizeHeadingTitle('Project Alpha Options'), 'Project Alpha');
+  assert.equal(normalizeHeadingTitle('Projeto Beta Mais ações'), 'Projeto Beta');
+  assert.equal(normalizeHeadingTitle('Design Review 2 unread messages Share'), 'Design Review');
+  assert.equal(normalizeHeadingTitle('Revisão Geral 3 não lidas Fixar'), 'Revisão Geral');
+
+  // Plain chat titles and numeric titles without unread keywords stay intact
+  assert.equal(normalizeHeadingTitle('Sprint 12'), 'Sprint 12');
+  assert.equal(normalizeHeadingTitle('Q4 2026 Plan'), 'Q4 2026 Plan');
+  assert.equal(normalizeHeadingTitle('  Weekly   Sync  '), 'Weekly Sync');
+  assert.equal(normalizeHeadingTitle(''), '');
+  assert.equal(normalizeHeadingTitle(null), '');
+
+  // Pattern preserves case-insensitive Unicode matching and does not match bare numbers
+  assert.equal(UNREAD_SUFFIX_PATTERN.flags, 'iu');
+  assert.equal(UNREAD_SUFFIX_PATTERN.test('Sprint 12'), false);
+  assert.equal(UNREAD_SUFFIX_PATTERN.test('Sprint 12 3 unread messages'), true);
+  assert.equal(UNREAD_SUFFIX_PATTERN.test('Sprint 12 1 não lida'), true);
 });
 
 test('parseCdpScriptArgs parses shared and caller-defined flags and rejects invalid input with usage', () => {

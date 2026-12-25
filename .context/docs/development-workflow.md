@@ -4,10 +4,12 @@
 
 The production artifact is `zapia-manager.user.js`, a self-contained userscript. There is no build step or package install.
 
-Enable the repository pre-commit hook once per clone so local checks run automatically before every commit:
+Configure the repository pre-commit hook once per clone (idempotent) so local checks run automatically before every commit:
 
 ```sh
-git config core.hooksPath .githooks
+node scripts/setup-dev.mjs
+# or non-interactive:
+node scripts/setup-dev.mjs --non-interactive
 ```
 
 Full local verification (also executed by `.githooks/pre-commit`):
@@ -50,7 +52,7 @@ This command applies source to the current page only. It does not persist update
 - Observe the command's `documentReloaded: false`, catalogue count, and single panel/style instance.
 - Open the panel before browser text search. All loaded titles are real DOM text, including rows below the list viewport. Active filters restrict the searchable list.
 - Filters `[nº]`, emoji 1 and emoji 2 use OR. Switching filters drops hidden selections.
-- `Atualizar lista` explicitly repeats native sidebar traversal. A source reload reuses the completed catalogue instead.
+- The panel refresh button (`↻`, "Refresh the complete chat list") explicitly repeats native sidebar traversal. A source reload reuses the completed catalogue instead.
 - For offscreen action checks, block the native save/delete confirmation and cancel the native dialog. Do not mutate user data merely to prove discovery.
 - Compare retained state and ensure the old runtime reports zero owned resources after replacement.
 
