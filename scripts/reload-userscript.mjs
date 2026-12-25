@@ -2,51 +2,15 @@ import { readFile } from 'node:fs/promises';
 import { spawnSync } from 'node:child_process';
 import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { connectZapiaTab } from './cdp-client.mjs';
+import { connectZapiaTab, parseCdpScriptArgs, pollUntil } from './cdp-client.mjs';
 
 const USAGE = 'Usage: node scripts/reload-userscript.mjs [--endpoint URL] [--target CDP_TARGET_ID] [--migrate]';
 
 export function parseReloadArgs(argv = []) {
-  let migrate = false;
-  let targetId = null;
-  let endpoint = null;
-
-  for (let i = 0; i < argv.length; i += 1) {
-    const arg = argv[i];
-    if (arg === '--migrate') {
-      migrate = true;
-      continue;
-    }
-    if (arg === '--target') {
-      const value = argv[i + 1];
-      if (!value || value.startsWith('--')) throw new Error(USAGE);
-      targetId = value;
-      i += 1;
-      continue;
-    }
-    if (arg.startsWith('--target=')) {
-      const value = arg.slice('--target='.length);
-      if (!value) throw new Error(USAGE);
-      targetId = value;
-      continue;
-    }
-    if (arg === '--endpoint') {
-      const value = argv[i + 1];
-      if (!value || value.startsWith('--')) throw new Error(USAGE);
-      endpoint = value;
-      i += 1;
-      continue;
-    }
-    if (arg.startsWith('--endpoint=')) {
-      const value = arg.slice('--endpoint='.length);
-      if (!value) throw new Error(USAGE);
-      endpoint = value;
-      continue;
-    }
-    throw new Error(USAGE);
-  }
-
-  return { migrate, targetId, endpoint };
+  return parseCdpScriptArgs(argv, {
+    usage: USAGE,
+    booleanFlags: { '--migrate': 'migrate' },
+  });
 }
 
 // Development-only: replace the userscript in one existing, authenticated tab.
@@ -56,33 +20,17 @@ async function main() {
   const check = spawnSync(process.execPath, ['--check', sourcePath], { encoding: 'utf8' });
   if (check.status !== 0) throw new Error(check.stderr || 'Userscript syntax check failed.');
   const source = await readFile(sourcePath, 'utf8');
-  const { target, send, close } = await connectZapiaTab({
+  const { target, send, evaluate, close } = await connectZapiaTab({
     targetId,
     endpoint,
     matchPathname: (pathname) => pathname.startsWith('/chat'),
     targetLabel: 'Zapia tab',
   });
   const isChatInfo = new URL(target.url).pathname === '/chat-info';
-  async function evaluate(expression) {
-    const result = await send('Runtime.evaluate', { expression, returnByValue: true, awaitPromise: true });
-    if (result.exceptionDetails) {
-      throw new Error(result.exceptionDetails.exception?.description || result.exceptionDetails.text);
-    }
-    return result.result?.value;
-  }
-  async function waitForState(expression, timeout = 30000) {
-    const deadline = Date.now() + timeout;
-    while (Date.now() < deadline) {
-      try {
-        const result = await evaluate(expression);
-        if (result) return result;
-      } catch (error) {
-        if (!/context|navigation|document is not defined/i.test(error.message)) throw error;
-      }
-      await new Promise((resolveDelay) => setTimeout(resolveDelay, 100));
-    }
-    throw new Error('Zapia did not reach the expected page state.');
-  }
+  const waitOptions = {
+    shouldRetryError: (error) => /context|navigation|document is not defined/i.test(error?.message ?? ''),
+    timeoutMessage: 'Zapia did not reach the expected page state.',
+  };
   const started = performance.now();
   try {
     const before = await evaluate(`({
@@ -114,12 +62,18 @@ async function main() {
         }));
       })()`);
       await send('Page.reload');
-      await waitForState(`document.querySelector('flutter-view') && document.readyState !== 'loading'`);
+      await pollUntil(
+        () => evaluate(`document.querySelector('flutter-view') && document.readyState !== 'loading'`),
+        waitOptions,
+      );
     }
     await evaluate(source);
-    await waitForState(isChatInfo
-      ? `document.querySelectorAll('flt-semantics').length > 10`
-      : `document.querySelector('[data-zapia-manager-panel]')`);
+    await pollUntil(
+      () => evaluate(isChatInfo
+        ? `document.querySelectorAll('flt-semantics').length > 10`
+        : `document.querySelector('[data-zapia-manager-panel]')`),
+      waitOptions,
+    );
     const after = await evaluate(`({
       origin: performance.timeOrigin,
       version: window.__zapiaManager.version,
