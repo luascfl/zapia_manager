@@ -14,6 +14,7 @@ function createFixtureRepo(options = {}) {
     includeUserscript = true,
     preCommitContent = '#!/usr/bin/env bash\nset -euo pipefail\necho ok\n',
     checkVersionContent = 'console.log("Version verified: 1.0.0");\n',
+    checkHygieneContent = 'console.log("Hygiene check passed (0 files scanned).");\n',
     extraScripts = {},
     testFiles = {
       'test/alpha.test.mjs': "import test from 'node:test';\nimport assert from 'node:assert/strict';\ntest('alpha', () => assert.equal(1 + 1, 2));\n",
@@ -34,6 +35,9 @@ function createFixtureRepo(options = {}) {
   }
   if (checkVersionContent !== null) {
     writeFileSync(join(rootDir, 'scripts/check-version.mjs'), checkVersionContent, 'utf8');
+  }
+  if (checkHygieneContent !== null) {
+    writeFileSync(join(rootDir, 'scripts/check-hygiene.mjs'), checkHygieneContent, 'utf8');
   }
 
   for (const [relPath, content] of Object.entries(extraScripts)) {
@@ -71,6 +75,7 @@ test('discoverFiles recursively discovers .mjs and *.test.mjs in deterministic s
   try {
     const discovered = discoverFiles(rootDir);
     assert.deepEqual(discovered.scriptFiles, [
+      'scripts/check-hygiene.mjs',
       'scripts/check-version.mjs',
       'scripts/nested/a-sub.mjs',
       'scripts/nested/b-sub.mjs',
@@ -84,6 +89,7 @@ test('discoverFiles recursively discovers .mjs and *.test.mjs in deterministic s
     ]);
     assert.deepEqual(discovered.syntaxCheckFiles, [
       'zapia-manager.user.js',
+      'scripts/check-hygiene.mjs',
       'scripts/check-version.mjs',
       'scripts/nested/a-sub.mjs',
       'scripts/nested/b-sub.mjs',
@@ -134,6 +140,35 @@ test('CLI succeeds on valid fixture even when invoked from another working direc
     const result = runVerifyCli(rootDir);
     assert.equal(result.status, 0, result.stderr || result.stdout);
     assert.match(result.stdout, /Version verified: 1\.0\.0/);
+    assert.match(result.stdout, /Hygiene check passed/);
+  } finally {
+    rmSync(rootDir, { recursive: true, force: true });
+  }
+});
+
+test('CLI exits non-zero when scripts/check-hygiene.mjs is missing', () => {
+  const rootDir = createFixtureRepo({
+    checkHygieneContent: null,
+  });
+
+  try {
+    const result = runVerifyCli(rootDir);
+    assert.notEqual(result.status, 0);
+    assert.match(result.stderr, /check-hygiene\.mjs/);
+  } finally {
+    rmSync(rootDir, { recursive: true, force: true });
+  }
+});
+
+test('CLI exits non-zero when scripts/check-hygiene.mjs exits non-zero', () => {
+  const rootDir = createFixtureRepo({
+    checkHygieneContent: 'console.error("Hygiene check failed");\nprocess.exit(1);\n',
+  });
+
+  try {
+    const result = runVerifyCli(rootDir);
+    assert.notEqual(result.status, 0);
+    assert.match(result.stderr, /Hygiene check failed/);
   } finally {
     rmSync(rootDir, { recursive: true, force: true });
   }
@@ -202,7 +237,7 @@ test('CLI exits non-zero when no *.test.mjs files match under test/', () => {
 
 test('discoverFiles throws when required userscript or scripts are missing', () => {
   const missingUserscriptDir = createFixtureRepo({ includeUserscript: false });
-  const emptyScriptsDir = createFixtureRepo({ checkVersionContent: null });
+  const emptyScriptsDir = createFixtureRepo({ checkVersionContent: null, checkHygieneContent: null });
 
   try {
     assert.throws(() => discoverFiles(missingUserscriptDir), /Required userscript not found/);

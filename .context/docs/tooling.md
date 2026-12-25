@@ -26,7 +26,7 @@ node scripts/setup-dev.mjs
 node scripts/setup-dev.mjs --non-interactive
 ```
 
-When enabled, `.githooks/pre-commit` automatically runs `node scripts/check-hygiene.mjs` and `node scripts/verify.mjs` before every commit.
+When enabled, `.githooks/pre-commit` automatically runs `node scripts/verify.mjs` (which includes `scripts/check-hygiene.mjs`) before every commit.
 
 ## Repository Scripts
 
