@@ -14280,6 +14280,142 @@ test('openCatalogueChat displays localized progress banner text for named and un
   }
 });
 
+test('interactive panel controls apply preferences in memory on QuotaExceededError and deduplicate storage warning toasts', () => {
+  const chats = [
+    { id: 'c1', threadId: 't1', title: '✔ Completed Chat', pinned: false },
+    { id: 'c2', threadId: 't2', title: 'Plain Chat', pinned: false },
+    { id: 'c3', threadId: 't3', title: '🟡 Active Chat', pinned: false },
+  ];
+  const env = bootUserscriptHarness(chats, {
+    setupDom: (doc) => { doc.documentElement.lang = 'en'; },
+  });
+
+  const clickEl = (el) => el.dispatchEvent({
+    type: 'click',
+    bubbles: true,
+    preventDefault() {},
+    stopPropagation() {},
+  });
+
+  const getStorageWarningToasts = () => [...env.doc.querySelectorAll('.zapia-manager-toast-warning')]
+    .filter((el) => /Browser storage is full|Could not save to browser storage/.test(el.textContent));
+
+  try {
+    const origSetItem = env.sandbox.localStorage.setItem;
+    let quotaFull = true;
+    env.sandbox.localStorage.setItem = (key, value) => {
+      if (quotaFull && key === 'zapia_manager_preferences_v1') {
+        const err = new Error('Storage quota exceeded');
+        err.name = 'QuotaExceededError';
+        throw err;
+      }
+      return origSetItem.call(env.sandbox.localStorage, key, value);
+    };
+
+    const panel = env.doc.querySelector('[data-zapia-manager-panel]');
+    assert.ok(panel, 'panel must mount');
+
+    // 1. togglePanelMinimized: minimizes and expands cleanly in memory; rapid clicks deduplicate warning toast
+    const minimizeBtn = panel.querySelector('.zapia-manager-minimize-trigger');
+    assert.ok(minimizeBtn, 'minimize button must exist');
+    clickEl(minimizeBtn);
+    assert.equal(panel.classList.contains('is-minimized'), true, 'panel must minimize in memory despite quota error');
+
+    let warnings = getStorageWarningToasts();
+    assert.equal(warnings.length, 1, 'exactly one storage warning toast must appear');
+    assert.match(warnings[0].textContent, /Browser storage is full\. This change applies to this session only\./);
+    assert.equal(
+      warnings[0].querySelector('.zapia-manager-toast-action')?.textContent,
+      'Open settings',
+      'without backup, recovery button must offer Open settings',
+    );
+
+    // Rapid repeated minimize/expand clicks must NOT flood the toast stack
+    clickEl(minimizeBtn);
+    assert.equal(panel.classList.contains('is-minimized'), false, 'panel must expand in memory despite quota error');
+    clickEl(minimizeBtn);
+    clickEl(minimizeBtn);
+    assert.equal(panel.classList.contains('is-minimized'), false);
+    assert.equal(getStorageWarningToasts().length, 1, 'repeated quota failures must deduplicate warning toast');
+
+    // 2. setViewOption (onlyUnprefixed) + restoreViewSelectionSnapshot (Undo after selection drop)
+    const c1Row = [...panel.querySelectorAll('.zapia-manager-chat-option')]
+      .find((el) => el.dataset.chatId === 'c1');
+    const firstCheckbox = c1Row?.querySelector('input[type="checkbox"]');
+    assert.ok(firstCheckbox, 'chat selection checkbox must exist');
+    firstCheckbox.checked = true;
+    clickEl(firstCheckbox);
+
+    const plainChip = panel.querySelector('[data-focus-key="filter:unprefixed"]');
+    assert.ok(plainChip, 'Plain filter chip must exist');
+    clickEl(plainChip);
+    assert.equal(plainChip.getAttribute('aria-pressed'), 'true', 'onlyUnprefixed must stay active in memory');
+    assert.equal(panel.querySelectorAll('.zapia-manager-chat-option').length, 1, 'only plain chat must remain visible');
+
+    // Undo selection drop -> calls restoreViewSelectionSnapshot while quota is still full
+    const undoBtn = [...env.doc.querySelectorAll('.zapia-manager-toast-action')]
+      .find((btn) => btn.textContent === 'Undo');
+    assert.ok(undoBtn, 'Undo toast action must appear after selection drop');
+    clickEl(undoBtn);
+    assert.equal(plainChip.getAttribute('aria-pressed'), 'false', 'restoreViewSelectionSnapshot must restore onlyUnprefixed in memory');
+    assert.equal(panel.querySelectorAll('.zapia-manager-chat-option').length, 3, 'all 3 chats must be visible after Undo');
+    assert.equal(getStorageWarningToasts().length, 1, 'storage warning toast must still be deduplicated');
+
+    // 3. resetCatalogueFilters: activate onlyUnprefixed + unread filter so list is empty, then reset
+    clickEl(plainChip);
+    const unreadChip = panel.querySelector('.zapia-manager-unread-filter');
+    clickEl(unreadChip);
+    assert.equal(panel.querySelectorAll('.zapia-manager-chat-option').length, 0, 'filtered list should be empty');
+    const resetBtn = panel.querySelector('[data-focus-key="empty:reset-filters"]');
+    assert.ok(resetBtn, 'Reset filters button must render in empty state');
+    clickEl(resetBtn);
+    assert.equal(plainChip.getAttribute('aria-pressed'), 'false', 'resetCatalogueFilters must clear onlyUnprefixed in memory');
+    assert.equal(panel.querySelectorAll('.zapia-manager-chat-option').length, 3, 'all chats must be restored after filter reset');
+
+    // 4. onAutoHideInfoChange: toggle auto-hide switch inside notification drawer
+    const notifBtn = panel.querySelector('.zapia-manager-view-options-notifications');
+    assert.ok(notifBtn, 'notifications button must exist in view options drawer');
+    clickEl(notifBtn);
+
+    const drawer = env.doc.querySelector('#zapia-manager-notification-drawer');
+    assert.ok(drawer, 'notification drawer must open');
+    const autoHideSwitch = drawer.querySelector('[role="switch"]');
+    assert.ok(autoHideSwitch, 'auto-hide info switch must exist');
+    assert.equal(autoHideSwitch.getAttribute('aria-checked'), 'true');
+    clickEl(autoHideSwitch);
+    assert.equal(
+      drawer.querySelector('[role="switch"]')?.getAttribute('aria-checked'),
+      'false',
+      'auto-hide switch must update in memory despite quota error',
+    );
+
+    // 5. Clicking "Open settings" on the warning toast opens Settings dialog, and saving once storage recovers persists in-memory changes
+    const openSettingsBtn = [...env.doc.querySelectorAll('.zapia-manager-toast-action')]
+      .find((btn) => btn.textContent === 'Open settings');
+    assert.ok(openSettingsBtn, 'Open settings recovery button must be present');
+    clickEl(openSettingsBtn);
+
+    const dialog = env.doc.querySelector('dialog[open].zapia-manager-settings');
+    assert.ok(dialog, 'Open settings action must open Settings dialog');
+
+    // Verify in-memory autoHideInfo=false is reflected in Settings checkbox
+    const autoHideCheckbox = [...dialog.querySelectorAll('input[type="checkbox"]')].at(-1);
+    assert.equal(autoHideCheckbox.checked, false, 'Settings dialog must reflect in-memory autoHideInfo=false');
+
+    // Free storage and click Save -> persists everything and clears warning
+    quotaFull = false;
+    const saveBtn = dialog.querySelector('.zapia-manager-settings-actions').querySelectorAll('button')
+      .find((btn) => btn.textContent === 'Save');
+    clickEl(saveBtn);
+    assert.equal(dialog.open, false, 'Settings dialog must close on successful save');
+    const persisted = JSON.parse(env.sandbox.localStorage.getItem('zapia_manager_preferences_v1'));
+    assert.equal(persisted.notifications.autoHideInfo, false);
+    assert.equal(getStorageWarningToasts().length, 0, 'storage warning toast must be dismissed once preferences persist');
+  } finally {
+    env.sandbox.__zapiaManager.dispose();
+  }
+});
+
 test('deleteSelectedChats Resume after selection change targets only original remaining and failed chats with confirmChatDeletion', async () => {
   const chats = [
     { id: 'c1', threadId: 't1', title: 'Alpha', pinned: false },
@@ -14377,6 +14513,102 @@ test('deleteSelectedChats Resume after selection change targets only original re
     assert.deepEqual(deletedCalls, ['c1', 'c2', 'c2', 'c3', 'c4']);
     // Unrelated selected chat c5 must never be deleted or deselected.
     assert.deepEqual([...hooks.selectedChatIds], ['c5']);
+  } finally {
+    env.sandbox.__zapiaManager.dispose();
+  }
+});
+
+test('hideChat via openRowMenu, promptUnavailableChatRecovery, and recordUnavailableChatFailure avoids false success toasts on QuotaExceededError', async () => {
+  const chats = [
+    { id: 'c1', threadId: 't1', title: 'Alpha Chat', pinned: false },
+    { id: 'c2', threadId: 't2', title: 'Beta Chat', pinned: false },
+    { id: 'c3', threadId: 't3', title: 'Gamma Chat', pinned: false },
+  ];
+  const env = bootUserscriptHarness(chats, {
+    setupDom: (doc) => { doc.documentElement.lang = 'en'; },
+    transformSource: (src) => src.replace(
+      'reportDiagnostics,\n  });',
+      'reportDiagnostics,\n    __recoveryTestApi: () => ({ hideChat, promptUnavailableChatRecovery, recordUnavailableChatFailure }),\n  });',
+    ),
+  });
+
+  const clickEl = (el) => el.dispatchEvent({
+    type: 'click',
+    bubbles: true,
+    preventDefault() {},
+    stopPropagation() {},
+  });
+
+  try {
+    const origSetItem = env.sandbox.localStorage.setItem;
+    env.sandbox.localStorage.setItem = (key, value) => {
+      if (key === 'zapia_manager_preferences_v1') {
+        const err = new Error('Storage quota exceeded');
+        err.name = 'QuotaExceededError';
+        throw err;
+      }
+      return origSetItem.call(env.sandbox.localStorage, key, value);
+    };
+
+    const panel = env.doc.querySelector('[data-zapia-manager-panel]');
+    const api = env.sandbox.__zapiaManager.__recoveryTestApi();
+
+    // 1. openRowMenu -> Hide chat under QuotaExceededError
+    const firstRow = panel.querySelector('.zapia-manager-chat-option');
+    const firstCheckbox = firstRow.querySelector('input[type="checkbox"]');
+    firstCheckbox.checked = true;
+    firstCheckbox.dispatchEvent({ type: 'change', bubbles: true, target: firstCheckbox });
+
+    clickEl(firstRow.querySelector('.zapia-manager-chat-menu'));
+    const hideMenuItem = [...env.doc.querySelectorAll('.zapia-manager-row-menu button')]
+      .find((btn) => btn.textContent === 'Hide chat');
+    assert.ok(hideMenuItem, 'Hide chat menu item must exist');
+    clickEl(hideMenuItem);
+
+    assert.equal(panel.querySelectorAll('.zapia-manager-chat-option').length, 2, 'Alpha Chat must hide in memory');
+    const infoToastsAfterMenu = [...env.doc.querySelectorAll('.zapia-manager-toast-info')];
+    assert.equal(infoToastsAfterMenu.length, 0, 'menu.hiddenChatToast must NOT appear on storage failure');
+    const warnToastsAfterMenu = [...env.doc.querySelectorAll('.zapia-manager-toast-warning')];
+    assert.equal(warnToastsAfterMenu.length, 1);
+    assert.match(warnToastsAfterMenu[0].textContent, /Hid "Alpha Chat" for this session only because browser storage is full\./);
+
+    // 2. promptUnavailableChatRecovery -> Hide under QuotaExceededError
+    const recoveryPromise = api.promptUnavailableChatRecovery('c2');
+    await new Promise((r) => setTimeout(r, 0));
+    const confirmDialog = env.doc.querySelector('dialog[open].zapia-manager-confirm-dialog');
+    assert.ok(confirmDialog, 'recovery confirm dialog must open');
+    const hideRecoveryBtn = [...confirmDialog.querySelectorAll('button')]
+      .find((btn) => btn.textContent === 'Hide');
+    assert.ok(hideRecoveryBtn, 'Hide button must exist in recovery dialog');
+    clickEl(hideRecoveryBtn);
+    await recoveryPromise;
+
+    assert.equal(panel.querySelectorAll('.zapia-manager-chat-option').length, 1, 'Beta Chat must hide in memory');
+    assert.equal(
+      env.doc.querySelectorAll('.zapia-manager-toast-info').length,
+      0,
+      'recovery.hiddenToast must NOT appear on storage failure',
+    );
+    const warnToastsAfterRecovery = [...env.doc.querySelectorAll('.zapia-manager-toast-warning')];
+    assert.equal(warnToastsAfterRecovery.length, 1, 'storage warning toast must replace previous warning rather than stacking');
+    assert.match(warnToastsAfterRecovery[0].textContent, /Hid "Beta Chat" for this session only/);
+
+    // 3. recordUnavailableChatFailure -> uses session-only wording and preserves Retry + Copy diagnostic
+    api.recordUnavailableChatFailure(new Error('Delete failed'), { id: 'c3', title: 'Gamma Chat' });
+    assert.equal(panel.querySelectorAll('.zapia-manager-chat-option').length, 0, 'Gamma Chat must hide in memory');
+    const failureToast = [...env.doc.querySelectorAll('.zapia-manager-toast-warning')]
+      .find((el) => el.textContent.includes('Zapia could not delete "Gamma Chat"'));
+    assert.ok(failureToast, 'failure warning toast must appear');
+    assert.match(failureToast.textContent, /hidden for this session only/i);
+    assert.doesNotMatch(failureToast.textContent, /It has been hidden in Zapia Manager/);
+    const actionLabels = [...failureToast.querySelectorAll('.zapia-manager-toast-action')].map((b) => b.textContent);
+    assert.deepEqual(actionLabels, ['Retry', 'Copy diagnostic']);
+
+    // 4. Direct hideChat return structure check (alreadyHidden + persisted)
+    const alreadyRes = api.hideChat('c3', 'Gamma Chat');
+    assert.equal(alreadyRes.ok, true);
+    assert.equal(alreadyRes.alreadyHidden, true);
+    assert.equal(alreadyRes.persisted, false);
   } finally {
     env.sandbox.__zapiaManager.dispose();
   }
@@ -14559,6 +14791,161 @@ test('prefix batch Retry after clearing selection retries only failed chats and 
 
     assert.deepEqual(attempts, ['c1', 'c2', 'c3', 'c2', 'c3']);
     assert.deepEqual([...hooks.selectedChatIds], ['c4']);
+  } finally {
+    env.sandbox.__zapiaManager.dispose();
+  }
+});
+
+test('storage warning toast offers Clear backup & retry when backup exists, persists in-memory changes, and falls back to Open settings if quota still fails', () => {
+  const chats = [
+    { id: 'c1', threadId: 't1', title: '✔ Done Chat', pinned: false },
+    { id: 'c2', threadId: 't2', title: 'Plain Chat', pinned: false },
+  ];
+  const backupPayload = JSON.stringify({
+    savedAt: '2026-12-20T15:30:00.000Z',
+    entries: [{ id: 'stale-1', base64: manager.bytesToBase64(new TextEncoder().encode('stale-bytes')) }],
+  });
+
+  const env = bootUserscriptHarness(chats, {
+    setupDom: (doc) => { doc.documentElement.lang = 'en'; },
+    initialLocalStorage: {
+      [manager.STALE_BACKUP_KEY]: backupPayload,
+    },
+  });
+
+  const clickEl = (el) => el.dispatchEvent({
+    type: 'click',
+    bubbles: true,
+    preventDefault() {},
+    stopPropagation() {},
+  });
+
+  try {
+    const origSetItem = env.sandbox.localStorage.setItem;
+    let alwaysFailQuota = false;
+    env.sandbox.localStorage.setItem = (key, value) => {
+      // Simulate storage full whenever the stale-cache backup key is still present (or alwaysFailQuota is forced)
+      if (key === 'zapia_manager_preferences_v1' && (alwaysFailQuota || env.sandbox.localStorage.getItem(manager.STALE_BACKUP_KEY) !== null)) {
+        const err = new Error('Storage quota exceeded');
+        err.name = 'QuotaExceededError';
+        throw err;
+      }
+      return origSetItem.call(env.sandbox.localStorage, key, value);
+    };
+
+    const panel = env.doc.querySelector('[data-zapia-manager-panel]');
+
+    // Trigger in-memory changes: toggle Plain view option and minimize panel
+    clickEl(panel.querySelector('[data-focus-key="filter:unprefixed"]'));
+    clickEl(panel.querySelector('.zapia-manager-minimize-trigger'));
+
+    const warnings = [...env.doc.querySelectorAll('.zapia-manager-toast-warning')];
+    assert.equal(warnings.length, 1);
+    const clearAndRetryBtn = warnings[0].querySelector('.zapia-manager-toast-action');
+    assert.equal(clearAndRetryBtn?.textContent, 'Clear backup & retry');
+
+    // Click "Clear backup & retry" -> clears backup, retries savePreferences, persists both in-memory changes, confirms via info toast
+    clickEl(clearAndRetryBtn);
+    assert.equal(env.sandbox.localStorage.getItem(manager.STALE_BACKUP_KEY), null, 'stale backup must be cleared');
+
+    const persisted = JSON.parse(env.sandbox.localStorage.getItem('zapia_manager_preferences_v1'));
+    assert.equal(persisted.view.onlyUnprefixed, true, 'in-memory view option must now be persisted');
+    assert.equal(persisted.panel.minimized, true, 'in-memory minimized state must now be persisted');
+
+    const confirmToast = [...env.doc.querySelectorAll('.zapia-manager-toast-info')]
+      .find((el) => el.textContent.includes('Cleared stale-cache backup. Your settings are now saved.'));
+    assert.ok(confirmToast, 'confirmation toast must appear after backup clear & retry succeeds');
+    assert.equal(env.doc.querySelectorAll('.zapia-manager-toast-warning').length, 0);
+
+    // Sub-case: backup exists, but clearing it still does not free enough quota -> falls back to "Open settings"
+    env.sandbox.localStorage.setItem(manager.STALE_BACKUP_KEY, backupPayload);
+    alwaysFailQuota = true;
+    clickEl(panel.querySelector('.zapia-manager-minimize-trigger'));
+
+    const secondWarning = env.doc.querySelector('.zapia-manager-toast-warning');
+    assert.equal(secondWarning?.querySelector('.zapia-manager-toast-action')?.textContent, 'Clear backup & retry');
+    clickEl(secondWarning.querySelector('.zapia-manager-toast-action'));
+
+    assert.equal(env.sandbox.localStorage.getItem(manager.STALE_BACKUP_KEY), null, 'backup must still be cleared');
+    const fallbackWarning = env.doc.querySelector('.zapia-manager-toast-warning');
+    assert.ok(fallbackWarning, 'warning toast must remain when retry still hits quota');
+    assert.equal(
+      fallbackWarning.querySelector('.zapia-manager-toast-action')?.textContent,
+      'Open settings',
+      'after backup is gone, recovery action must fall back to Open settings',
+    );
+  } finally {
+    env.sandbox.__zapiaManager.dispose();
+  }
+});
+
+test('Settings dialog Clear backup persists pending in-memory preferences and localizes storage recovery copy in pt-BR', () => {
+  const chats = [
+    { id: 'c1', threadId: 't1', title: 'Conversa 1', pinned: false },
+  ];
+  const backupPayload = JSON.stringify({
+    savedAt: '2026-12-20T15:30:00.000Z',
+    entries: [{ id: 'stale-pt', base64: manager.bytesToBase64(new TextEncoder().encode('stale-pt')) }],
+  });
+
+  const env = bootUserscriptHarness(chats, {
+    initialLocalStorage: {
+      zapia_manager_preferences_v1: JSON.stringify({
+        locale: 'pt-BR',
+        prefixes: ['✔', '🟡'],
+        shortcuts: {
+          'prefix-check': { altKey: true, shiftKey: false, ctrlKey: false, metaKey: false, code: 'KeyC' },
+          'prefix-yellow': { altKey: true, shiftKey: false, ctrlKey: false, metaKey: false, code: 'KeyY' },
+          delete: { altKey: true, shiftKey: false, ctrlKey: false, metaKey: false, code: 'KeyX' },
+        },
+      }),
+      [manager.STALE_BACKUP_KEY]: backupPayload,
+    },
+  });
+
+  const clickEl = (el) => el.dispatchEvent({
+    type: 'click',
+    bubbles: true,
+    preventDefault() {},
+    stopPropagation() {},
+  });
+
+  try {
+    const origSetItem = env.sandbox.localStorage.setItem;
+    env.sandbox.localStorage.setItem = (key, value) => {
+      if (key === 'zapia_manager_preferences_v1' && env.sandbox.localStorage.getItem(manager.STALE_BACKUP_KEY) !== null) {
+        const err = new Error('Storage quota exceeded');
+        err.name = 'QuotaExceededError';
+        throw err;
+      }
+      return origSetItem.call(env.sandbox.localStorage, key, value);
+    };
+
+    const panel = env.doc.querySelector('[data-zapia-manager-panel]');
+    clickEl(panel.querySelector('[data-focus-key="filter:unprefixed"]'));
+
+    const ptWarning = env.doc.querySelector('.zapia-manager-toast-warning');
+    assert.ok(ptWarning, 'pt-BR warning toast must appear');
+    assert.match(ptWarning.textContent, /armazenamento do navegador está cheio/i);
+    assert.equal(
+      ptWarning.querySelector('.zapia-manager-toast-action')?.textContent,
+      'Limpar backup e tentar novamente',
+    );
+
+    // Open Settings and clear backup from inside Settings -> persists pending in-memory onlyUnprefixed
+    clickEl(panel.querySelector('.zapia-manager-settings-trigger'));
+    const dialog = env.doc.querySelector('dialog[open].zapia-manager-settings');
+    assert.ok(dialog);
+    const clearBtn = [...dialog.querySelectorAll('.zapia-manager-settings-backup-actions button')]
+      .find((btn) => btn.textContent === 'Limpar cópia');
+    assert.ok(clearBtn, 'pt-BR Clear backup button must exist in Settings');
+    clickEl(clearBtn);
+
+    assert.equal(env.sandbox.localStorage.getItem(manager.STALE_BACKUP_KEY), null);
+    const persisted = JSON.parse(env.sandbox.localStorage.getItem('zapia_manager_preferences_v1'));
+    assert.equal(persisted.view.onlyUnprefixed, true, 'Clearing backup in Settings must persist pending in-memory preferences');
+    assert.equal(env.doc.querySelectorAll('.zapia-manager-toast-warning').length, 0, 'warning toast must be dismissed');
+    assert.match(dialog.querySelector('.zapia-manager-dialog-status').textContent, /configurações pendentes salvas/i);
   } finally {
     env.sandbox.__zapiaManager.dispose();
   }

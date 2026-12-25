@@ -227,6 +227,7 @@
       'settings.clearBackup': 'Limpar cópia',
       'settings.clearBackupTooltip': 'Excluir a cópia de segurança do cache obsoleto do armazenamento do navegador',
       'settings.clearBackupAnnounce': 'Cópia de segurança do cache obsoleto removida do armazenamento do navegador.',
+      'settings.clearBackupAndSavedAnnounce': 'Cópia de segurança do cache obsoleto removida e configurações pendentes salvas.',
       'shortcut.invalidKey': 'Use uma letra, número ou tecla F1–F12 com Ctrl, Alt, Shift ou Meta.',
       'shortcut.reserved': '{label} é reservado pelo navegador ou sistema operacional.',
       'chatId.dismiss': 'Dispensar esta sugestão de nome',
@@ -302,6 +303,7 @@
       'recovery.slowLoad': '"{title}" está demorando para carregar no Zapia. Aguarde um instante e tente novamente.',
       'recovery.defaultChatName': 'Esta conversa',
       'recovery.hiddenAfterFailure': 'Não foi possível excluir "{title}" no Zapia. Ela foi ocultada no Zapia Manager e os detalhes foram salvos no console.',
+      'recovery.hiddenAfterFailureSessionOnly': 'Não foi possível excluir "{title}" no Zapia. Ela foi ocultada apenas nesta sessão (armazenamento do navegador indisponível) e os detalhes foram salvos no console.',
       'recovery.retryDeleteTooltip': 'Tentar excluir "{title}" novamente',
       'recovery.copyDiagnosticTooltip': 'Copiar relatório de diagnóstico para a área de transferência',
       'recovery.dialogTitle': 'Não foi possível abrir a conversa',
@@ -333,6 +335,15 @@
       'error.storageQuotaExceeded': 'O armazenamento do navegador está cheio. Limpe o backup do cache desatualizado nas configurações do Zapia Manager e tente salvar novamente.',
       'error.storageGeneric': 'Não foi possível salvar as configurações: {reason}.',
       'error.storageFallbackReason': 'erro de armazenamento',
+      'storage.sessionOnlyQuota': 'O armazenamento do navegador está cheio. Esta alteração vale apenas nesta sessão.',
+      'storage.sessionOnlyGeneric': 'Não foi possível salvar no armazenamento do navegador. Esta alteração vale apenas nesta sessão.',
+      'storage.hiddenChatSessionOnlyQuota': '"{title}" ocultada apenas nesta sessão porque o armazenamento do navegador está cheio.',
+      'storage.hiddenChatSessionOnlyGeneric': '"{title}" ocultada apenas nesta sessão porque não foi possível salvar no armazenamento do navegador.',
+      'storage.clearBackupAndRetry': 'Limpar backup e tentar novamente',
+      'storage.clearBackupAndRetryTooltip': 'Limpar o backup do cache desatualizado e tentar salvar as configurações novamente',
+      'storage.openSettings': 'Abrir configurações',
+      'storage.openSettingsTooltip': 'Abrir as configurações do Zapia Manager para liberar espaço de armazenamento',
+      'storage.backupClearedAndSaved': 'Backup do cache desatualizado limpo. Suas configurações agora estão salvas.',
       'error.unknown': 'erro desconhecido',
       'error.generic': 'Não foi possível concluir a ação agora. Aguarde um instante e tente novamente.',
     }),
@@ -521,6 +532,7 @@
       'settings.clearBackup': 'Clear backup',
       'settings.clearBackupTooltip': 'Delete the stored stale-cache backup from browser storage',
       'settings.clearBackupAnnounce': 'Cleared stale-cache backup from browser storage.',
+      'settings.clearBackupAndSavedAnnounce': 'Cleared stale-cache backup from browser storage and saved pending settings.',
       'shortcut.invalidKey': 'Use a letter, number, or F1–F12 key together with Ctrl, Alt, Shift, or Meta.',
       'shortcut.reserved': '{label} is reserved by the browser or operating system.',
       'chatId.dismiss': 'Dismiss this rename suggestion',
@@ -596,6 +608,7 @@
       'recovery.slowLoad': '"{title}" is taking long to load in Zapia. Wait a moment and try again.',
       'recovery.defaultChatName': 'This chat',
       'recovery.hiddenAfterFailure': 'Zapia could not delete "{title}". It has been hidden in Zapia Manager and diagnostic details were logged to the console.',
+      'recovery.hiddenAfterFailureSessionOnly': 'Zapia could not delete "{title}". It is hidden for this session only (browser storage could not be saved) and diagnostic details were logged to the console.',
       'recovery.retryDeleteTooltip': 'Retry deleting "{title}"',
       'recovery.copyDiagnosticTooltip': 'Copy diagnostic report to clipboard',
       'recovery.dialogTitle': 'Chat could not be opened',
@@ -627,6 +640,15 @@
       'error.storageQuotaExceeded': 'Browser storage is full. Clear the stale-cache backup in Zapia Manager settings and try saving again.',
       'error.storageGeneric': 'Could not save settings: {reason}.',
       'error.storageFallbackReason': 'storage error',
+      'storage.sessionOnlyQuota': 'Browser storage is full. This change applies to this session only.',
+      'storage.sessionOnlyGeneric': 'Could not save to browser storage. This change applies to this session only.',
+      'storage.hiddenChatSessionOnlyQuota': 'Hid "{title}" for this session only because browser storage is full.',
+      'storage.hiddenChatSessionOnlyGeneric': 'Hid "{title}" for this session only because browser storage could not be saved.',
+      'storage.clearBackupAndRetry': 'Clear backup & retry',
+      'storage.clearBackupAndRetryTooltip': 'Clear the stale-cache backup and retry saving settings',
+      'storage.openSettings': 'Open settings',
+      'storage.openSettingsTooltip': 'Open Zapia Manager settings to free storage space',
+      'storage.backupClearedAndSaved': 'Cleared stale-cache backup. Your settings are now saved.',
       'error.unknown': 'unknown error',
       'error.generic': 'Could not complete this action right now. Wait a moment and try again.',
     }),
@@ -4507,6 +4529,7 @@
       mount,
       notify,
       dismissNotice,
+      hasActiveNotice: (id) => activeNotices.has(id),
       refreshLocale,
       dismissAll,
       setAutoHideInfo,
@@ -5026,6 +5049,8 @@
     clearStaleThreadBackup,
     restoreStaleThreadsToCacheWithDb,
     buildStalePurgeDescription,
+    formatBackupSize,
+    formatBackupTimestamp,
     isQuotaExceededError,
     savePreferences,
     STALE_BACKUP_KEY,
@@ -6602,17 +6627,14 @@
     ),
     initialAutoHideInfo: preferences.notifications?.autoHideInfo !== false,
     onAutoHideInfoChange: (enabled) => {
-      savePreferences(
-        {
-          ...preferences,
-          notifications: {
-            ...preferences.notifications,
-            autoHideInfo: Boolean(enabled),
-            autoHide: Boolean(enabled),
-          },
+      applyPreferenceUpdate({
+        ...preferences,
+        notifications: {
+          ...preferences.notifications,
+          autoHideInfo: Boolean(enabled),
+          autoHide: Boolean(enabled),
         },
-        window.localStorage,
-      );
+      });
     },
     onStateChange: () => {
       syncViewOptionsNotificationButton();
@@ -6637,6 +6659,120 @@
       }
     }
     return notificationCenter.notify(message, kind, options);
+  }
+
+  let hasUnsavedPreferences = false;
+  let activeStorageWarningNotice = null;
+
+  function markPreferencesPersisted() {
+    hasUnsavedPreferences = false;
+    if (activeStorageWarningNotice !== null) {
+      notificationCenter.dismissNotice(activeStorageWarningNotice.id);
+      activeStorageWarningNotice = null;
+    }
+  }
+
+  function persistInMemoryPreferences() {
+    const result = savePreferences(preferences, window.localStorage);
+    if (result.ok) {
+      markPreferencesPersisted();
+    }
+    return result;
+  }
+
+  function retrySaveAfterClearingBackup() {
+    try {
+      clearStaleThreadBackup(window.localStorage);
+    } catch {
+      // Proceed to retry persistence even if clearing the backup key throws.
+    }
+    const retryResult = persistInMemoryPreferences();
+    if (retryResult.ok) {
+      toast(t('storage.backupClearedAndSaved'), 'info');
+      return retryResult;
+    }
+    showStorageFallbackWarning(retryResult);
+    return retryResult;
+  }
+
+  function showStorageFallbackWarning(saveResult, customMessage = null) {
+    const hasBackup = Boolean(inspectStaleThreadBackup(window.localStorage));
+    const actionKind = hasBackup ? 'clear-backup' : 'open-settings';
+    const message = customMessage || (
+      saveResult?.code === 'QUOTA_EXCEEDED'
+        ? t('storage.sessionOnlyQuota')
+        : t('storage.sessionOnlyGeneric')
+    );
+    const dedupeKey = `${actionKind}|${message}`;
+
+    if (activeStorageWarningNotice !== null) {
+      if (notificationCenter.hasActiveNotice(activeStorageWarningNotice.id)) {
+        if (activeStorageWarningNotice.key === dedupeKey) {
+          return activeStorageWarningNotice.id;
+        }
+        notificationCenter.dismissNotice(activeStorageWarningNotice.id);
+      }
+      activeStorageWarningNotice = null;
+    }
+
+    const action = hasBackup
+      ? {
+          label: t('storage.clearBackupAndRetry'),
+          title: t('storage.clearBackupAndRetryTooltip'),
+          onClick: () => {
+            activeStorageWarningNotice = null;
+            retrySaveAfterClearingBackup();
+          },
+        }
+      : {
+          label: t('storage.openSettings'),
+          title: t('storage.openSettingsTooltip'),
+          onClick: () => {
+            activeStorageWarningNotice = null;
+            configurePreferences();
+          },
+        };
+
+    const noticeId = toast(message, 'warning', { action });
+    if (noticeId !== null) {
+      activeStorageWarningNotice = { id: noticeId, key: dedupeKey };
+    }
+    return noticeId;
+  }
+
+  function applyPreferenceUpdate(next, { warningMessage = null } = {}) {
+    const saveResult = savePreferences(next, window.localStorage);
+    if (saveResult.ok) {
+      markPreferencesPersisted();
+      return {
+        ok: true,
+        persisted: true,
+        appliedInMemory: false,
+        preferences: saveResult.preferences,
+      };
+    }
+
+    const normalized = loadPreferences({
+      getItem: () => JSON.stringify(next),
+    });
+    preferences = normalized;
+    preferencesVersion += 1;
+    hasUnsavedPreferences = true;
+
+    const resolvedMessage = typeof warningMessage === 'function'
+      ? warningMessage(saveResult)
+      : warningMessage;
+    showStorageFallbackWarning(saveResult, resolvedMessage);
+
+    return {
+      ok: true,
+      persisted: false,
+      appliedInMemory: true,
+      code: saveResult.code,
+      error: saveResult.error,
+      message: saveResult.message,
+      preferences,
+    };
   }
 
   function chatInfoSemanticTitleEntry(navRight = getNavRight()) {
@@ -8024,6 +8160,7 @@
           managed.announce(saveResult.message, 'error');
           return;
         }
+        markPreferencesPersisted();
         notificationCenter.setAutoHideInfo(autoHideInfo.checked);
         syncManagedSurfaceLanguages(activeLocale(), document);
 
@@ -8109,6 +8246,13 @@
           clearStaleThreadBackup(window.localStorage);
           backupSection.remove();
           save.focus();
+          if (hasUnsavedPreferences) {
+            const retryResult = persistInMemoryPreferences();
+            if (retryResult.ok) {
+              managed.announce(t('settings.clearBackupAndSavedAnnounce'), 'info');
+              return;
+            }
+          }
           managed.announce(t('settings.clearBackupAnnounce'), 'info');
         },
       );
@@ -9149,9 +9293,8 @@
       (key) => preferences.view[key] !== snapshot.view[key],
     );
     if (viewChanged) {
-      savePreferences(
+      applyPreferenceUpdate(
         { ...preferences, view: { ...preferences.view, ...snapshot.view } },
-        window.localStorage,
       );
     }
 
@@ -9226,14 +9369,36 @@
 
   function hideChat(chatId, chatTitle = '') {
     const current = preferences.hiddenChats ?? [];
-    if (current.some((c) => c.id === chatId)) return;
-    savePreferences(
-      { ...preferences, hiddenChats: [...current, { id: chatId, title: chatTitle || chatId }] },
-      window.localStorage,
+    if (current.some((c) => c.id === chatId)) {
+      return {
+        ok: true,
+        alreadyHidden: true,
+        persisted: !hasUnsavedPreferences,
+        appliedInMemory: false,
+      };
+    }
+    const displayTitle = chatTitle || chatId;
+    const result = applyPreferenceUpdate(
+      { ...preferences, hiddenChats: [...current, { id: chatId, title: displayTitle }] },
+      {
+        warningMessage: (saveResult) => (
+          saveResult.code === 'QUOTA_EXCEEDED'
+            ? t('storage.hiddenChatSessionOnlyQuota', { title: displayTitle })
+            : t('storage.hiddenChatSessionOnlyGeneric', { title: displayTitle })
+        ),
+      },
     );
     selectedChatIds.delete(chatId);
     const chats = pruneHiddenSelection();
     renderManagerPanel(chats);
+    return {
+      ok: true,
+      alreadyHidden: false,
+      persisted: result.persisted,
+      appliedInMemory: result.appliedInMemory,
+      code: result.code ?? null,
+      message: result.message ?? null,
+    };
   }
 
   function unhideChat(chatId) {
@@ -9242,7 +9407,10 @@
       { ...preferences, hiddenChats: current.filter((c) => c.id !== chatId) },
       window.localStorage,
     );
-    if (result.ok) renderManagerPanel();
+    if (result.ok) {
+      markPreferencesPersisted();
+      renderManagerPanel();
+    }
     return result;
   }
 
@@ -9265,9 +9433,11 @@
       url: location.href,
     });
     console.error('[Zapia Manager] Unrecoverable chat diagnostic report for Zapia support:', payload);
-    hideChat(chat.id, chat.title);
+    const hideResult = hideChat(chat.id, chat.title);
     toast(
-      t('recovery.hiddenAfterFailure', { title: chat.title }),
+      hideResult.persisted
+        ? t('recovery.hiddenAfterFailure', { title: chat.title })
+        : t('recovery.hiddenAfterFailureSessionOnly', { title: chat.title }),
       'warning',
       {
         actions: [
@@ -9312,8 +9482,10 @@
     });
     if (!choice) return;
     if (choice === 'hide') {
-      hideChat(chat.id, chat.title);
-      toast(t('recovery.hiddenToast', { title: chat.title }), 'info');
+      const hideResult = hideChat(chat.id, chat.title);
+      if (hideResult.persisted) {
+        toast(t('recovery.hiddenToast', { title: chat.title }), 'info');
+      }
       return;
     }
     if (choice !== 'delete') return;
@@ -9323,7 +9495,9 @@
 
   function setViewOption(key, value) {
     const undoSnapshot = captureViewSelectionSnapshot();
-    savePreferences({ ...preferences, view: { ...preferences.view, [key]: value } }, window.localStorage);
+    applyPreferenceUpdate(
+      { ...preferences, view: { ...preferences.view, [key]: value } },
+    );
     const chats = pruneHiddenSelection(filteredChats(), {
       undoSnapshot,
       reasonKey: 'selection.reasonViewOptionChange',
@@ -9334,9 +9508,8 @@
   function togglePanelMinimized() {
     const nextMinimized = !preferences.panel.minimized;
     if (nextMinimized) closeRowMenu();
-    savePreferences(
+    applyPreferenceUpdate(
       { ...preferences, panel: { ...preferences.panel, minimized: nextMinimized } },
-      window.localStorage,
     );
     renderManagerPanel();
   }
@@ -9399,17 +9572,14 @@
       filtersVersion += 1;
     }
     if (hasViewFilters) {
-      savePreferences(
-        {
-          ...preferences,
-          view: {
-            ...preferences.view,
-            onlyUnprefixed: false,
-            hideCompleted: false,
-          },
+      applyPreferenceUpdate({
+        ...preferences,
+        view: {
+          ...preferences.view,
+          onlyUnprefixed: false,
+          hideCompleted: false,
         },
-        window.localStorage,
-      );
+      });
     }
     const chats = pruneHiddenSelection(filteredChats(), {
       undoSnapshot,
@@ -9513,8 +9683,10 @@
 
     const hideItem = textButton(t('menu.hideChat'), t('menu.hideChatTooltip'), () => {
       closeRowMenu({ restoreFocus: true });
-      hideChat(chat.id, chat.title);
-      toast(t('menu.hiddenChatToast', { title: chat.title }), 'info');
+      const hideResult = hideChat(chat.id, chat.title);
+      if (hideResult.persisted) {
+        toast(t('menu.hiddenChatToast', { title: chat.title }), 'info');
+      }
     }, { role: 'menuitem', tabIndex: -1 });
 
     const deleteItem = textButton(t('menu.delete'), t('menu.deleteTooltip'), async () => {
