@@ -1,4 +1,7 @@
 import assert from 'node:assert/strict';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import test from 'node:test';
 import {
   DEFAULT_ENDPOINT,
@@ -6,6 +9,7 @@ import {
   normalizeCdpEndpoint,
   parseCdpScriptArgs,
   pollUntil,
+  readEnvEndpoint,
   resolveCdpEndpoint,
 } from '../scripts/cdp-client.mjs';
 import { parseReloadArgs } from '../scripts/reload-userscript.mjs';
@@ -80,6 +84,8 @@ test('connectZapiaTab filters by origin, target type, and pathname predicate', a
   const client = await connectZapiaTab({
     matchPathname: (pathname) => pathname.startsWith('/chat'),
     targetLabel: 'Zapia tab',
+    env: {},
+    envFilePath: null,
     fetchImpl: createMockFetch(targets, (url, options) => {
       requestedUrl = url;
       requestedSignal = options?.signal;
@@ -101,6 +107,8 @@ test('connectZapiaTab filters by origin, target type, and pathname predicate', a
     connectZapiaTab({
       matchPathname: (pathname) => pathname === '/chat',
       targetLabel: 'Zapia /chat tab',
+      env: {},
+      envFilePath: null,
       fetchImpl: createMockFetch(targets),
       WebSocketImpl: createFakeWebSocketClass(),
     }),
@@ -118,6 +126,8 @@ test('connectZapiaTab rejects multiple matching tabs unless targetId disambiguat
     connectZapiaTab({
       matchPathname: (pathname) => pathname.startsWith('/chat'),
       targetLabel: 'Zapia tab',
+      env: {},
+      envFilePath: null,
       fetchImpl: createMockFetch(targets),
       WebSocketImpl: createFakeWebSocketClass(),
     }),
@@ -128,6 +138,8 @@ test('connectZapiaTab rejects multiple matching tabs unless targetId disambiguat
     targetId: 'tab-2',
     matchPathname: (pathname) => pathname.startsWith('/chat'),
     targetLabel: 'Zapia tab',
+    env: {},
+    envFilePath: null,
     fetchImpl: createMockFetch(targets),
     WebSocketImpl: createFakeWebSocketClass(),
   });
@@ -141,6 +153,8 @@ test('connectZapiaTab correlates out-of-order responses, ignores events, and sur
   ];
   let socket;
   const client = await connectZapiaTab({
+    env: {},
+    envFilePath: null,
     fetchImpl: createMockFetch(targets),
     WebSocketImpl: createFakeWebSocketClass((instance) => {
       socket = instance;
@@ -174,6 +188,8 @@ test('connectZapiaTab rejects timed-out RPC commands', async () => {
   ];
   const client = await connectZapiaTab({
     commandTimeoutMs: 30,
+    env: {},
+    envFilePath: null,
     fetchImpl: createMockFetch(targets),
     WebSocketImpl: createFakeWebSocketClass(),
   });
@@ -193,6 +209,8 @@ test('connectZapiaTab rejects pending commands immediately on WebSocket close', 
   let socket;
   const client = await connectZapiaTab({
     commandTimeoutMs: 15000,
+    env: {},
+    envFilePath: null,
     fetchImpl: createMockFetch(targets),
     WebSocketImpl: createFakeWebSocketClass((instance) => {
       socket = instance;
@@ -216,15 +234,16 @@ test('connectZapiaTab rejects pending commands immediately on WebSocket close', 
 });
 
 test('resolveCdpEndpoint and connectZapiaTab respect explicit endpoint, ZAPIA_CDP_ENDPOINT, and default 9222', async () => {
-  assert.equal(resolveCdpEndpoint({ env: {} }), DEFAULT_ENDPOINT);
+  assert.equal(resolveCdpEndpoint({ env: {}, envFilePath: null }), DEFAULT_ENDPOINT);
   assert.equal(
-    resolveCdpEndpoint({ env: { ZAPIA_CDP_ENDPOINT: 'http://127.0.0.1:9333/' } }),
+    resolveCdpEndpoint({ env: { ZAPIA_CDP_ENDPOINT: 'http://127.0.0.1:9333/' }, envFilePath: null }),
     'http://127.0.0.1:9333',
   );
   assert.equal(
     resolveCdpEndpoint({
       endpoint: 'http://localhost:9444///',
       env: { ZAPIA_CDP_ENDPOINT: 'http://127.0.0.1:9333' },
+      envFilePath: null,
     }),
     'http://localhost:9444',
   );
@@ -238,6 +257,7 @@ test('resolveCdpEndpoint and connectZapiaTab respect explicit endpoint, ZAPIA_CD
   let requestedUrl = null;
   const envClient = await connectZapiaTab({
     env: { ZAPIA_CDP_ENDPOINT: 'http://127.0.0.1:9333/' },
+    envFilePath: null,
     fetchImpl: createMockFetch(targets, (url) => {
       requestedUrl = url;
     }),
@@ -249,6 +269,7 @@ test('resolveCdpEndpoint and connectZapiaTab respect explicit endpoint, ZAPIA_CD
   const flagClient = await connectZapiaTab({
     endpoint: 'http://127.0.0.1:9555/',
     env: { ZAPIA_CDP_ENDPOINT: 'http://127.0.0.1:9333' },
+    envFilePath: null,
     fetchImpl: createMockFetch(targets, (url) => {
       requestedUrl = url;
     }),
@@ -256,6 +277,74 @@ test('resolveCdpEndpoint and connectZapiaTab respect explicit endpoint, ZAPIA_CD
   });
   assert.equal(requestedUrl, 'http://127.0.0.1:9555/json/list');
   flagClient.close();
+});
+
+test('readEnvEndpoint, resolveCdpEndpoint, and connectZapiaTab auto-load .env with proper override precedence', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'zm-cdp-env-'));
+  try {
+    const missingEnvPath = join(dir, 'missing.env');
+    assert.equal(readEnvEndpoint(missingEnvPath), null);
+    assert.equal(resolveCdpEndpoint({ env: {}, envFilePath: missingEnvPath }), DEFAULT_ENDPOINT);
+
+    const envPath = join(dir, '.env');
+    writeFileSync(
+      envPath,
+      [
+        '# Local CDP configuration',
+        '',
+        'UNRELATED_KEY=value',
+        'ZAPIA_CDP_ENDPOINT="http://127.0.0.1:9666/"',
+        '',
+      ].join('\n'),
+      'utf8',
+    );
+
+    assert.equal(readEnvEndpoint(envPath), 'http://127.0.0.1:9666');
+    assert.equal(resolveCdpEndpoint({ env: {}, envFilePath: envPath }), 'http://127.0.0.1:9666');
+    // Process env overrides .env file.
+    assert.equal(
+      resolveCdpEndpoint({ env: { ZAPIA_CDP_ENDPOINT: 'http://127.0.0.1:9777/' }, envFilePath: envPath }),
+      'http://127.0.0.1:9777',
+    );
+    // Explicit endpoint overrides both process env and .env file.
+    assert.equal(
+      resolveCdpEndpoint({
+        endpoint: 'http://localhost:9888/',
+        env: { ZAPIA_CDP_ENDPOINT: 'http://127.0.0.1:9777' },
+        envFilePath: envPath,
+      }),
+      'http://localhost:9888',
+    );
+
+    const targets = [
+      { id: 'tab-1', type: 'page', url: 'https://app.zapia.com/chat', webSocketDebuggerUrl: 'ws://127.0.0.1:9666/devtools/tab-1' },
+    ];
+    let requestedUrl = null;
+    const dotEnvClient = await connectZapiaTab({
+      env: {},
+      envFilePath: envPath,
+      fetchImpl: createMockFetch(targets, (url) => {
+        requestedUrl = url;
+      }),
+      WebSocketImpl: createFakeWebSocketClass(),
+    });
+    assert.equal(requestedUrl, 'http://127.0.0.1:9666/json/list');
+    dotEnvClient.close();
+
+    // Single-quoted and empty values, plus invalid URL validation error.
+    const singleQuotedPath = join(dir, 'single.env');
+    writeFileSync(singleQuotedPath, "ZAPIA_CDP_ENDPOINT='http://127.0.0.1:9555'\n", 'utf8');
+    assert.equal(readEnvEndpoint(singleQuotedPath), 'http://127.0.0.1:9555');
+
+    const invalidEnvPath = join(dir, 'invalid.env');
+    writeFileSync(invalidEnvPath, 'ZAPIA_CDP_ENDPOINT=not-a-valid-url\n', 'utf8');
+    assert.throws(
+      () => resolveCdpEndpoint({ env: {}, envFilePath: invalidEnvPath }),
+      /Invalid CDP endpoint URL: not-a-valid-url/,
+    );
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 test('parseReloadArgs and parseSmokeArgs parse --endpoint alongside existing flags', () => {
@@ -364,6 +453,8 @@ test('connectZapiaTab evaluate wraps Runtime.evaluate options and exceptionDetai
   ];
   let socket;
   const client = await connectZapiaTab({
+    env: {},
+    envFilePath: null,
     fetchImpl: createMockFetch(targets),
     WebSocketImpl: createFakeWebSocketClass((instance) => {
       socket = instance;
