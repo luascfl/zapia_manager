@@ -1,65 +1,20 @@
 import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { connectZapiaTab } from './cdp-client.mjs';
+import { connectZapiaTab, parseCdpScriptArgs, pollUntil } from './cdp-client.mjs';
 
 const USAGE = 'Usage: node scripts/smoke-zapia.mjs [--endpoint URL] [--target CDP_TARGET_ID] [--version X.Y.Z]';
 
 export function parseSmokeArgs(argv = []) {
-  let targetId = null;
-  let expectedVersion = null;
-  let endpoint = null;
-
-  for (let i = 0; i < argv.length; i += 1) {
-    const arg = argv[i];
-    if (arg === '--target') {
-      const value = argv[i + 1];
-      if (!value || value.startsWith('--')) throw new Error(USAGE);
-      targetId = value;
-      i += 1;
-      continue;
-    }
-    if (arg.startsWith('--target=')) {
-      const value = arg.slice('--target='.length);
-      if (!value) throw new Error(USAGE);
-      targetId = value;
-      continue;
-    }
-    if (arg === '--version') {
-      const value = argv[i + 1];
-      if (!value || value.startsWith('--')) throw new Error(USAGE);
-      expectedVersion = value;
-      i += 1;
-      continue;
-    }
-    if (arg.startsWith('--version=')) {
-      const value = arg.slice('--version='.length);
-      if (!value) throw new Error(USAGE);
-      expectedVersion = value;
-      continue;
-    }
-    if (arg === '--endpoint') {
-      const value = argv[i + 1];
-      if (!value || value.startsWith('--')) throw new Error(USAGE);
-      endpoint = value;
-      i += 1;
-      continue;
-    }
-    if (arg.startsWith('--endpoint=')) {
-      const value = arg.slice('--endpoint='.length);
-      if (!value) throw new Error(USAGE);
-      endpoint = value;
-      continue;
-    }
-    throw new Error(USAGE);
-  }
-
-  return { targetId, expectedVersion, endpoint };
+  return parseCdpScriptArgs(argv, {
+    usage: USAGE,
+    valueFlags: { '--version': 'expectedVersion' },
+  });
 }
 
 async function main() {
   const { targetId, expectedVersion, endpoint } = parseSmokeArgs(process.argv.slice(2));
 
-  const { target, send, close } = await connectZapiaTab({
+  const { target, evaluate, close } = await connectZapiaTab({
     targetId,
     endpoint,
     matchPathname: (pathname) => pathname === '/chat',
@@ -67,52 +22,42 @@ async function main() {
   });
 
   async function inspect() {
-    const result = await send('Runtime.evaluate', {
-      expression: `JSON.stringify((() => {
-        const manager = window.__zapiaManager;
-        if (!manager) return { ready: false, reason: 'runtime-missing' };
-        const diagnostics = manager.diagnostics();
-        const hasHoverAction = [...document.querySelectorAll('.zapia-manager-chat-title')]
-          .some((node) => /^(?:Mais ações(?:\\s+para\\b.*)?|More actions(?:\\s+for\\b.*)?)$/iu.test(node.textContent));
-        const heading = [...document.querySelectorAll('h1, h2, h3')].find((node) => {
-          const rect = node.getBoundingClientRect();
-          return rect.left > 280 && rect.top >= 0 && rect.bottom <= 70
-            && rect.width > 0 && rect.height > 0;
-        });
-        const headingTitle = heading?.textContent?.replace(/\\s+/g, ' ').trim()
-          .replace(/\\s*(?:Renomear|Excluir|Fixar|Desafixar|Reportar|Mais ações|Compartilhar|Ouvir|Boa Resposta|Resposta ruim|Editar|Opções|Menu|Share|Delete|Rename|Pin|Unpin|Options|\\.\\.\\.)+$/giu, '')
-          .replace(/\\s+\\d+\\s+não\\s+lidas?$/iu, '')
-          .trim()
-          .slice(0, 120);
-        return {
-          ready: true,
-          version: manager.version,
-          diagnostics,
-          hasHoverAction,
-          titleSynced: Boolean(headingTitle) && document.title === headingTitle + ' | Zapia',
-        };
-      })())`,
-      returnByValue: true,
-    });
-    if (result.exceptionDetails) throw new Error(result.exceptionDetails.text);
-    return JSON.parse(result.result.value);
+    const serialized = await evaluate(`JSON.stringify((() => {
+      const manager = window.__zapiaManager;
+      if (!manager) return { ready: false, reason: 'runtime-missing' };
+      const diagnostics = manager.diagnostics();
+      const hasHoverAction = [...document.querySelectorAll('.zapia-manager-chat-title')]
+        .some((node) => /^(?:Mais ações(?:\\s+para\\b.*)?|More actions(?:\\s+for\\b.*)?)$/iu.test(node.textContent));
+      const heading = [...document.querySelectorAll('h1, h2, h3')].find((node) => {
+        const rect = node.getBoundingClientRect();
+        return rect.left > 280 && rect.top >= 0 && rect.bottom <= 70
+          && rect.width > 0 && rect.height > 0;
+      });
+      const headingTitle = heading?.textContent?.replace(/\\s+/g, ' ').trim()
+        .replace(/\\s*(?:Renomear|Excluir|Fixar|Desafixar|Reportar|Mais ações|Compartilhar|Ouvir|Boa Resposta|Resposta ruim|Editar|Opções|Menu|Share|Delete|Rename|Pin|Unpin|Options|\\.\\.\\.)+$/giu, '')
+        .replace(/\\s+\\d+\\s+não\\s+lidas?$/iu, '')
+        .trim()
+        .slice(0, 120);
+      return {
+        ready: true,
+        version: manager.version,
+        diagnostics,
+        hasHoverAction,
+        titleSynced: Boolean(headingTitle) && document.title === headingTitle + ' | Zapia',
+      };
+    })())`, { awaitPromise: false });
+    return JSON.parse(serialized);
   }
 
   try {
-    const deadline = Date.now() + 30000;
-    let snapshot;
-    while (Date.now() < deadline) {
-      snapshot = await inspect();
-      if (
-        snapshot.ready
-        && snapshot.diagnostics.status.chats > 0
-        && snapshot.diagnostics.catalogue.complete
-        && !snapshot.diagnostics.status.scanning
-      ) {
-        break;
-      }
-      await new Promise((resolveDelay) => setTimeout(resolveDelay, 100));
-    }
+    const snapshot = await pollUntil(inspect, {
+      isReady: (candidate) => Boolean(
+        candidate?.ready
+        && candidate.diagnostics.status.chats > 0
+        && candidate.diagnostics.catalogue.complete
+        && !candidate.diagnostics.status.scanning,
+      ),
+    });
 
     if (!snapshot?.ready) throw new Error('Zapia Manager did not start.');
     if (expectedVersion && snapshot.version !== expectedVersion) {
