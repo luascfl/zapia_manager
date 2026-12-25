@@ -2198,6 +2198,8 @@ function createGeometryRuntimeHarness({
   totalNodes = 500,
   sidebarButtons = 150,
   minimized = false,
+  hooks = null,
+  virtualTimers = null,
 } = {}) {
   const counters = {
     getBoundingClientRect: 0,
@@ -2237,6 +2239,8 @@ function createGeometryRuntimeHarness({
     innerHeight: 900,
     localStorageEntries,
     sharedStorage: true,
+    hooks,
+    virtualTimers,
     geometryCounters: counters,
     trackConnectedFlag: true,
     copyRect: true,
@@ -2340,6 +2344,7 @@ function createGeometryRuntimeHarness({
     setSelection: (sel) => { currentSelection = sel; },
     makeEvent,
     nonPassiveWheelListeners,
+    timers: harness.timers,
     dispose: harness.dispose,
   };
 }
@@ -2465,6 +2470,128 @@ test('getChatViewport detects non-email footer profile button and scroll host bo
     assert.equal(wheelOnProfile.defaultPrevented, false);
   } finally {
     env.dispose();
+  }
+});
+
+test('pointermove uses cached panelShell reference and defers viewport refresh on sidebar childList mutations', () => {
+  let sidebarSelectorQueries = 0;
+  const env = createGeometryRuntimeHarness({
+    pathname: '/chat',
+    totalNodes: 1000,
+    sidebarButtons: 60,
+    virtualTimers: { manualRaf: true },
+    hooks: {
+      onQuerySelector(sel) {
+        if (String(sel).includes('.zapia-manager-sidebar')) {
+          sidebarSelectorQueries += 1;
+        }
+      },
+    },
+  });
+  try {
+    const geometryObserver = env.observers.find((obs) => obs.connected);
+    assert.ok(geometryObserver);
+
+    // Prime the cached sidebar viewport
+    env.docTarget.dispatch('pointermove', env.makeEvent({ clientX: 220, clientY: 320 }));
+    assert.equal(env.nonPassiveWheelListeners().length, 1);
+
+    env.resetCounters();
+    sidebarSelectorQueries = 0;
+    const framesBefore = env.timers.frames.size;
+
+    // Interleave sidebar childList mutations with pointermove events
+    for (let i = 0; i < 20; i += 1) {
+      if (i % 4 === 0) {
+        const added = new env.MockElement('flt-semantics', {
+          attrs: { role: 'button', 'aria-label': `Live chat ${i}` },
+          textContent: `Live chat ${i}`,
+          rect: { left: 10, top: 300, right: 260, bottom: 332, width: 250, height: 32 },
+        });
+        geometryObserver.cb([{
+          type: 'childList',
+          target: env.nav,
+          addedNodes: [added],
+          removedNodes: [],
+        }]);
+      }
+      env.docTarget.dispatch('pointermove', env.makeEvent({ clientX: 220, clientY: 320 }));
+    }
+
+    assert.equal(sidebarSelectorQueries, 0, 'pointermove must not querySelector .zapia-manager-sidebar');
+    assert.equal(env.counters.getBoundingClientRect, 0, 'pointermove must not synchronously read layout during sidebar childList mutations');
+    assert.equal(env.timers.frames.size - framesBefore, 1, 'should coalesce stale refreshes into a single rAF');
+    assert.equal(env.nonPassiveWheelListeners().length, 1);
+
+    // Wheel during stale cache also performs 0 layout reads
+    const wheelEvt = env.makeEvent({ clientX: 220, clientY: 320, target: env.body });
+    env.docTarget.dispatch('wheel', wheelEvt);
+    assert.equal(wheelEvt.defaultPrevented, true);
+    assert.equal(env.counters.getBoundingClientRect, 0);
+
+    // Shrink sidebar so lastPointerX (220) is now outside sidebar bounds, then flush scheduled rAF
+    env.nav._rect.right = 180;
+    env.nav._rect.width = 180;
+    env.timers.flushFrames();
+
+    assert.ok(env.counters.getBoundingClientRect > 0, 'scheduled rAF must refresh sidebar geometry');
+    assert.equal(
+      env.nonPassiveWheelListeners().length,
+      0,
+      'refreshed viewport must recompute pointerInSidebar and detach wheel guard when pointer falls outside',
+    );
+
+    // Subsequent pointermove inside new bounds uses fresh cache with 0 layout reads
+    env.resetCounters();
+    sidebarSelectorQueries = 0;
+    env.docTarget.dispatch('pointermove', env.makeEvent({ clientX: 100, clientY: 320 }));
+    assert.equal(sidebarSelectorQueries, 0);
+    assert.equal(env.counters.getBoundingClientRect, 0);
+    assert.equal(env.nonPassiveWheelListeners().length, 1);
+
+    // Disconnecting nav is a hard invalidation on next pointermove
+    env.nav.remove();
+    env.resetCounters();
+    env.docTarget.dispatch('pointermove', env.makeEvent({ clientX: 100, clientY: 320 }));
+    assert.equal(env.nonPassiveWheelListeners().length, 0);
+  } finally {
+    env.dispose();
+  }
+});
+
+test('disposeRuntime cancels queued sidebar viewport refresh frame so no stale geometry read runs after teardown', () => {
+  const env = createGeometryRuntimeHarness({
+    pathname: '/chat',
+    totalNodes: 200,
+    sidebarButtons: 20,
+    virtualTimers: { manualRaf: true },
+  });
+  let disposed = false;
+  try {
+    const geometryObserver = env.observers.find((obs) => obs.connected);
+    assert.ok(geometryObserver);
+
+    // Prime viewport cache and mark stale via sidebar childList mutation
+    env.docTarget.dispatch('pointermove', env.makeEvent({ clientX: 100, clientY: 300 }));
+    const framesBefore = env.timers.frames.size;
+    geometryObserver.cb([{
+      type: 'childList',
+      target: env.nav,
+      addedNodes: [new env.MockElement('flt-semantics', { attrs: { role: 'button' }, textContent: 'New chat' })],
+      removedNodes: [],
+    }]);
+    env.docTarget.dispatch('pointermove', env.makeEvent({ clientX: 100, clientY: 300 }));
+    assert.equal(env.timers.frames.size - framesBefore, 1, 'refresh rAF should be queued');
+
+    env.resetCounters();
+    env.dispose();
+    disposed = true;
+
+    assert.equal(env.timers.frames.size, 0, 'disposeRuntime must cancel queued refresh rAF');
+    env.timers.flushFrames();
+    assert.equal(env.counters.getBoundingClientRect, 0, 'no geometry read should run after disposeRuntime');
+  } finally {
+    if (!disposed) env.dispose();
   }
 });
 

@@ -5077,6 +5077,7 @@
   const DEFAULT_NAV_RIGHT = 280;
   const layoutGeometryCache = {
     viewport: undefined,
+    viewportStale: false,
     navRect: undefined,
     navRight: undefined,
     composerTop: undefined,
@@ -5088,6 +5089,7 @@
   let lastPointerY = null;
   let pointerInSidebar = false;
   let sidebarWheelGuardAttached = false;
+  let sidebarViewportRefreshFrameId = null;
   let pendingChatInfoTitleHit = null;
   let layoutGeometryObserver = null;
   let syncLoopTimer = null;
@@ -5097,15 +5099,36 @@
   let lastSyncActiveTabTitle = '';
   let lastPanelRenderKey = null;
 
+  function cancelSidebarViewportRefreshFrame() {
+    if (sidebarViewportRefreshFrameId === null) return;
+    window.cancelAnimationFrame(sidebarViewportRefreshFrameId);
+    ownedFrames.delete(sidebarViewportRefreshFrameId);
+    sidebarViewportRefreshFrameId = null;
+  }
+
+  function clearSidebarGeometryCache() {
+    cancelSidebarViewportRefreshFrame();
+    layoutGeometryCache.viewport = undefined;
+    layoutGeometryCache.viewportStale = false;
+    layoutGeometryCache.navRect = undefined;
+    layoutGeometryCache.navRight = undefined;
+  }
+
+  function markSidebarGeometryStale() {
+    if (layoutGeometryCache.viewport?.nav?.isConnected) {
+      layoutGeometryCache.viewportStale = true;
+      return;
+    }
+    clearSidebarGeometryCache();
+  }
+
   function invalidateLayoutGeometryCache(scope = 'all') {
     semanticsRevision += 1;
     if (scope === 'all') {
       chatIdButtonPlanCache = null;
     }
     if (scope === 'all' || scope === 'sidebar') {
-      layoutGeometryCache.viewport = undefined;
-      layoutGeometryCache.navRect = undefined;
-      layoutGeometryCache.navRight = undefined;
+      clearSidebarGeometryCache();
     }
     if (scope === 'all' || scope === 'composer') {
       layoutGeometryCache.composerTop = undefined;
@@ -5126,19 +5149,50 @@
   }
 
   function updateSidebarGeometryCache(viewport) {
+    cancelSidebarViewportRefreshFrame();
     layoutGeometryCache.route = location.href;
     layoutGeometryCache.viewport = viewport ?? null;
+    layoutGeometryCache.viewportStale = false;
     layoutGeometryCache.navRect = viewport?.nav ? viewport.navRect : null;
     layoutGeometryCache.navRight = viewport?.nav ? viewport.navRect.right : DEFAULT_NAV_RIGHT;
   }
 
-  function getCachedSidebarViewport() {
+  function scheduleSidebarViewportRefresh() {
+    if (sidebarViewportRefreshFrameId !== null || lifetime.signal.aborted) return;
+    sidebarViewportRefreshFrameId = frame(() => {
+      sidebarViewportRefreshFrameId = null;
+      if (lifetime.signal.aborted) return;
+      syncGeometryRoute();
+      if (layoutGeometryCache.viewport !== undefined && !layoutGeometryCache.viewportStale) {
+        return;
+      }
+      const viewport = getChatViewport();
+      updateSidebarGeometryCache(viewport);
+      if (lastPointerX !== null && lastPointerY !== null) {
+        const panelActive = Boolean(activeSidebarPanel());
+        const nextPointerInSidebar = panelActive
+          ? pointInChatViewport(viewport, lastPointerX, lastPointerY)
+          : false;
+        if (nextPointerInSidebar !== pointerInSidebar) {
+          pointerInSidebar = nextPointerInSidebar;
+          syncSidebarWheelGuard(panelActive);
+        }
+      }
+    });
+  }
+
+  function getCachedSidebarViewport({ allowStale = false } = {}) {
     syncGeometryRoute();
-    if (
-      layoutGeometryCache.viewport !== undefined
-      && (!layoutGeometryCache.viewport?.nav || layoutGeometryCache.viewport.nav.isConnected)
-    ) {
-      return layoutGeometryCache.viewport;
+    const cached = layoutGeometryCache.viewport;
+    if (cached !== undefined) {
+      if (cached?.nav && !cached.nav.isConnected) {
+        clearSidebarGeometryCache();
+      } else if (!layoutGeometryCache.viewportStale) {
+        return cached;
+      } else if (allowStale && cached?.nav?.isConnected) {
+        scheduleSidebarViewportRefresh();
+        return cached;
+      }
     }
     const viewport = getChatViewport();
     updateSidebarGeometryCache(viewport);
@@ -5386,6 +5440,7 @@
   function classifyMutationBatch(mutations) {
     const result = {
       invalidateSidebar: false,
+      invalidateSidebarHard: false,
       invalidateComposer: false,
       invalidateChatInfoTitle: false,
       bumpSemantics: false,
@@ -5428,12 +5483,16 @@
       if (relevantGeometry) {
         result.bumpSemantics = true;
 
-        if (hasSidebarCache && !result.invalidateSidebar) {
-          if (
-            !navNode
-            || !navNode.isConnected
-            || targetEl === navNode
-            || (navNode.contains?.(targetEl) && mutation.type === 'childList')
+        if (hasSidebarCache && !result.invalidateSidebarHard) {
+          if (!navNode || !navNode.isConnected) {
+            result.invalidateSidebar = true;
+            result.invalidateSidebarHard = true;
+          } else if (targetEl === navNode && mutation.type !== 'childList') {
+            result.invalidateSidebar = true;
+            result.invalidateSidebarHard = true;
+          } else if (
+            mutation.type === 'childList'
+            && (targetEl === navNode || navNode.contains?.(targetEl))
           ) {
             result.invalidateSidebar = true;
           }
@@ -5522,10 +5581,10 @@
       const scope = classifyMutationBatch(mutations);
       if (scope.bumpSemantics || scope.invalidateSidebar || scope.invalidateComposer || scope.invalidateChatInfoTitle) {
         semanticsRevision += 1;
-        if (scope.invalidateSidebar) {
-          layoutGeometryCache.viewport = undefined;
-          layoutGeometryCache.navRect = undefined;
-          layoutGeometryCache.navRight = undefined;
+        if (scope.invalidateSidebarHard) {
+          clearSidebarGeometryCache();
+        } else if (scope.invalidateSidebar) {
+          markSidebarGeometryStale();
         }
         if (scope.invalidateComposer) {
           layoutGeometryCache.composerTop = undefined;
@@ -5582,6 +5641,7 @@
     browserTabTitleSyncActive = false;
     browserTabTitleTimer = null;
     browserTabTitleScheduled = false;
+    cancelSidebarViewportRefreshFrame();
     cancelChatInfoTitleCopyFrame();
     lastChatInfoCopyLeft = null;
     lastChatInfoCopyTop = null;
@@ -10809,31 +10869,37 @@
   }
 
   function activeSidebarPanel() {
-    return document.querySelector('.zapia-manager-sidebar:not(.is-sidebar-hidden):not(.is-minimized)');
+    const panel = panelShell?.panel;
+    if (!panel || panel.isConnected === false || !panel.parentNode) return null;
+    if (panel.classList.contains('is-sidebar-hidden') || panel.classList.contains('is-minimized')) {
+      return null;
+    }
+    return panel;
   }
 
   function handleSidebarWheel(event) {
     if (!event.isTrusted || event.target?.closest?.('[data-zapia-manager-control]')) return;
-    if (!activeSidebarPanel()) {
+    const panelActive = Boolean(activeSidebarPanel());
+    if (!panelActive) {
       pointerInSidebar = false;
-      syncSidebarWheelGuard();
+      syncSidebarWheelGuard(false);
       return;
     }
-    const viewport = getCachedSidebarViewport();
+    const viewport = getCachedSidebarViewport({ allowStale: true });
     if (pointInChatViewport(viewport, event.clientX, event.clientY)) {
       event.preventDefault();
       event.stopImmediatePropagation();
     } else {
       pointerInSidebar = false;
-      syncSidebarWheelGuard();
+      syncSidebarWheelGuard(panelActive);
     }
   }
 
-  function syncSidebarWheelGuard() {
+  function syncSidebarWheelGuard(panelActive = undefined) {
     const shouldAttach = Boolean(
       !lifetime.signal.aborted
       && pointerInSidebar
-      && activeSidebarPanel(),
+      && (panelActive ?? activeSidebarPanel()),
     );
     if (shouldAttach && !sidebarWheelGuardAttached) {
       document.addEventListener('wheel', handleSidebarWheel, {
@@ -10852,21 +10918,22 @@
     document.addEventListener('pointermove', (event) => {
       lastPointerX = event.clientX;
       lastPointerY = event.clientY;
-      if (!activeSidebarPanel()) {
+      const panelActive = Boolean(activeSidebarPanel());
+      if (!panelActive) {
         pointerInSidebar = false;
-        syncSidebarWheelGuard();
+        syncSidebarWheelGuard(false);
         return;
       }
-      const viewport = getCachedSidebarViewport();
+      const viewport = getCachedSidebarViewport({ allowStale: true });
       pointerInSidebar = pointInChatViewport(viewport, event.clientX, event.clientY);
-      syncSidebarWheelGuard();
+      syncSidebarWheelGuard(panelActive);
     }, { capture: true, passive: true, signal: lifetime.signal });
 
     document.addEventListener('pointerleave', () => {
       lastPointerX = null;
       lastPointerY = null;
       pointerInSidebar = false;
-      syncSidebarWheelGuard();
+      syncSidebarWheelGuard(false);
     }, { passive: true, signal: lifetime.signal });
   }
 
