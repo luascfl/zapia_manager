@@ -2,6 +2,8 @@ export const DEFAULT_ENDPOINT = 'http://127.0.0.1:9222';
 const DEFAULT_ORIGIN = 'https://app.zapia.com';
 const DEFAULT_DISCOVERY_TIMEOUT_MS = 5000;
 const DEFAULT_COMMAND_TIMEOUT_MS = 15000;
+const DEFAULT_POLL_TIMEOUT_MS = 30000;
+const DEFAULT_POLL_INTERVAL_MS = 100;
 
 export function normalizeCdpEndpoint(value) {
   const raw = String(value ?? '').trim();
@@ -27,6 +29,89 @@ export function resolveCdpEndpoint({ endpoint = null, env = process.env } = {}) 
       ? env.ZAPIA_CDP_ENDPOINT
       : DEFAULT_ENDPOINT;
   return normalizeCdpEndpoint(candidate);
+}
+
+export function parseCdpScriptArgs(argv = [], {
+  usage = 'Invalid arguments.',
+  booleanFlags = {},
+  valueFlags = {},
+} = {}) {
+  const result = {
+    targetId: null,
+    endpoint: null,
+  };
+  for (const key of Object.values(booleanFlags)) {
+    result[key] = false;
+  }
+  for (const key of Object.values(valueFlags)) {
+    result[key] = null;
+  }
+
+  const allValueFlags = {
+    '--target': 'targetId',
+    '--endpoint': 'endpoint',
+    ...valueFlags,
+  };
+  const valueEntries = Object.entries(allValueFlags);
+
+  for (let i = 0; i < argv.length; i += 1) {
+    const arg = argv[i];
+    if (typeof arg !== 'string') throw new Error(usage);
+    if (Object.hasOwn(booleanFlags, arg)) {
+      result[booleanFlags[arg]] = true;
+      continue;
+    }
+    if (Object.hasOwn(allValueFlags, arg)) {
+      const value = argv[i + 1];
+      if (!value || value.startsWith('--')) throw new Error(usage);
+      result[allValueFlags[arg]] = value;
+      i += 1;
+      continue;
+    }
+    let matched = false;
+    for (const [flag, key] of valueEntries) {
+      const prefix = `${flag}=`;
+      if (arg.startsWith(prefix)) {
+        const value = arg.slice(prefix.length);
+        if (!value || value.startsWith('--')) throw new Error(usage);
+        result[key] = value;
+        matched = true;
+        break;
+      }
+    }
+    if (matched) continue;
+    throw new Error(usage);
+  }
+
+  return result;
+}
+
+export async function pollUntil(probe, {
+  timeoutMs = DEFAULT_POLL_TIMEOUT_MS,
+  intervalMs = DEFAULT_POLL_INTERVAL_MS,
+  isReady = Boolean,
+  shouldRetryError = () => false,
+  timeoutMessage = null,
+} = {}) {
+  const deadline = Date.now() + timeoutMs;
+  let lastValue;
+
+  while (Date.now() < deadline) {
+    try {
+      lastValue = await probe();
+      if (isReady(lastValue)) return lastValue;
+    } catch (error) {
+      if (!shouldRetryError(error)) throw error;
+    }
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) break;
+    await new Promise((resolveDelay) => setTimeout(resolveDelay, Math.min(intervalMs, remaining)));
+  }
+
+  if (timeoutMessage) {
+    throw new Error(timeoutMessage);
+  }
+  return lastValue;
 }
 
 export async function connectZapiaTab({
@@ -127,11 +212,27 @@ export async function connectZapiaTab({
     });
   }
 
+  async function evaluate(expression, { awaitPromise = true, returnByValue = true } = {}) {
+    const result = await send('Runtime.evaluate', {
+      expression,
+      returnByValue,
+      awaitPromise,
+    });
+    if (result?.exceptionDetails) {
+      throw new Error(
+        result.exceptionDetails.exception?.description
+          || result.exceptionDetails.text
+          || 'Runtime.evaluate failed.',
+      );
+    }
+    return result?.result?.value;
+  }
+
   function close() {
     closed = true;
     rejectPending(new Error('CDP tab disconnected.'));
     socket.close();
   }
 
-  return { target, send, close };
+  return { target, send, evaluate, close };
 }

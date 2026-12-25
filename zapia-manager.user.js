@@ -78,8 +78,6 @@
       'panel.selectAllVisible': 'Selecionar todas visíveis',
       'panel.removePrefix': 'Remover prefixo',
       'panel.removePrefixTooltip': 'Remover o prefixo de emoji gerenciado das conversas selecionadas',
-      'drawer.prioritizeAgents': 'Priorizar conversas {emoji}',
-      'drawer.prioritizeIds': 'Priorizar conversas [id]',
       'drawer.hideCompleted': 'Ocultar conversas {emoji}',
       'panel.loadingChats': 'Carregando conversas…',
       'panel.noChats': 'Nenhuma conversa encontrada.',
@@ -111,6 +109,8 @@
       'rowAction.renaming': 'Renomeando "{title}"…',
       'rowAction.prefixing': 'Prefixando "{title}"…',
       'rowAction.deleting': 'Excluindo "{title}"…',
+      'rowAction.opening': 'Abrindo "{title}"…',
+      'rowAction.openingGeneric': 'Abrindo conversa…',
       'rowAction.working': 'Processando…',
       'list.pair': '{a} e {b}',
       'list.many': '{head} e {last}',
@@ -134,7 +134,6 @@
       'progress.scanningOne': 'Verificando conversas: 1 encontrada',
       'progress.scanningMany': 'Verificando conversas: {count} encontradas',
       'progress.copying': 'Copiando {index}/{total}, página {page}',
-      'progress.copyPage': '{index}/{total}, página {page}',
       'notifications.regionLabel': 'Notificações',
       'notifications.drawerLabel': 'Histórico de notificações',
       'notifications.heading': 'Notificações',
@@ -372,8 +371,6 @@
       'panel.selectAllVisible': 'Select all visible',
       'panel.removePrefix': 'Remove prefix',
       'panel.removePrefixTooltip': 'Remove managed emoji prefix from selected chats',
-      'drawer.prioritizeAgents': 'Prioritize {emoji} chats',
-      'drawer.prioritizeIds': 'Prioritize [id] chats',
       'drawer.hideCompleted': 'Hide {emoji} chats',
       'panel.loadingChats': 'Loading chats…',
       'panel.noChats': 'No chats found.',
@@ -405,6 +402,8 @@
       'rowAction.renaming': 'Renaming "{title}"…',
       'rowAction.prefixing': 'Prefixing "{title}"…',
       'rowAction.deleting': 'Deleting "{title}"…',
+      'rowAction.opening': 'Opening "{title}"…',
+      'rowAction.openingGeneric': 'Opening chat…',
       'rowAction.working': 'Working…',
       'list.pair': '{a} and {b}',
       'list.many': '{head}, and {last}',
@@ -428,7 +427,6 @@
       'progress.scanningOne': 'Scanning chats: 1 found',
       'progress.scanningMany': 'Scanning chats: {count} found',
       'progress.copying': 'Copying {index}/{total}, page {page}',
-      'progress.copyPage': '{index}/{total}, page {page}',
       'notifications.regionLabel': 'Notifications',
       'notifications.drawerLabel': 'Notification History',
       'notifications.heading': 'Notifications',
@@ -640,8 +638,16 @@
     return null;
   }
 
+  function normalizeLocalePreference(value) {
+    const raw = String(value ?? '').trim().toLowerCase();
+    if (!raw) return null;
+    if (raw === 'auto') return 'auto';
+    return normalizeLocaleTag(raw);
+  }
+
   function resolveLocale(preference, hostLang, browserLang) {
-    if (preference === 'pt-BR' || preference === 'en') return preference;
+    const normalizedPreference = normalizeLocalePreference(preference);
+    if (normalizedPreference === 'pt-BR' || normalizedPreference === 'en') return normalizedPreference;
     return normalizeLocaleTag(hostLang) ?? normalizeLocaleTag(browserLang) ?? 'en';
   }
 
@@ -834,6 +840,11 @@
         en: /\b(?:suggest\w*|recommend\w*|propos\w*)\b/iu,
         combined: /(?:sugeri|sugest|sugiro|recomend|\b(?:suggest\w*|recommend\w*|propos\w*)\b)/iu,
       }),
+    }),
+    assistantMessage: Object.freeze({
+      'pt-BR': Object.freeze(['Mensagem de Zapia', 'Mensagem da Zapia']),
+      en: Object.freeze(['Message from Zapia', 'Zapia message']),
+      prefixPattern: /^(?:mensagem d[ea] zapia|message from zapia|zapia message)\b/iu,
     }),
   });
 
@@ -1319,35 +1330,6 @@
         group: 'unread',
       },
     ];
-  }
-
-  function drawerOptionLabels(prefixes = DEFAULT_PREFERENCES.prefixes, locale = activeLocale()) {
-    return [
-      ['prioritizeAgents', t('drawer.prioritizeAgents', { emoji: prefixes[1] }, locale)],
-      ['prioritizeIds', t('drawer.prioritizeIds', {}, locale)],
-      ['hideCompleted', t('drawer.hideCompleted', { emoji: prefixes[0] }, locale)],
-    ];
-  }
-
-  function validatePreferencesInput(prefixes, shortcuts) {
-    const normalizedPrefixes = prefixes.map((emoji) => String(emoji ?? '').trim());
-    if (
-      normalizedPrefixes.some((emoji) => !emoji || emoji.length > 16)
-      || new Set(normalizedPrefixes).size !== 2
-    ) {
-      return 'Use two different emojis.';
-    }
-
-    const shortcutValues = Object.values(shortcuts);
-    const labels = shortcutValues.map(shortcutLabel);
-    if (
-      shortcutValues.some(shortcutValidationError)
-      || new Set(labels).size !== labels.length
-    ) {
-      return 'Use valid shortcuts that differ from one another.';
-    }
-
-    return null;
   }
 
   function excludeHiddenChats(chats, hiddenChats = preferences.hiddenChats) {
@@ -2002,29 +1984,6 @@
     return null;
   }
 
-  function toastDurationForKind(kind = 'info') {
-    return kind === 'warning' || kind === 'error' ? 10000 : 4500;
-  }
-
-  function deleteConfirmationSpec(titles) {
-    const items = (Array.isArray(titles) ? titles : [titles])
-      .map((title) => String(title ?? '').trim())
-      .filter(Boolean);
-    const count = items.length;
-    if (count <= 1) {
-      return {
-        title: 'Delete chat?',
-        message: 'This permanently removes this chat from Zapia and cannot be undone.',
-        items,
-      };
-    }
-    return {
-      title: `Delete ${count} selected chats?`,
-      message: 'This permanently removes these chats from Zapia and cannot be undone.',
-      items,
-    };
-  }
-
   function selectRootChatRows(candidates) {
     if (candidates.length <= 1) return [...candidates];
 
@@ -2116,7 +2075,7 @@
         return structuredClone(DEFAULT_PREFERENCES);
       }
 
-      const locale = LOCALE_PREFERENCES.includes(stored.locale) ? stored.locale : DEFAULT_PREFERENCES.locale;
+      const locale = normalizeLocalePreference(stored.locale) ?? DEFAULT_PREFERENCES.locale;
       const view = Object.fromEntries(Object.keys(DEFAULT_PREFERENCES.view)
         .map((key) => [key, stored.view?.[key] === true]));
       const panel = { minimized: stored.panel?.minimized === true };
@@ -2924,6 +2883,19 @@
     return element;
   }
 
+  function setButtonTooltip(button, tooltip) {
+    if (!button) return button;
+    const normalized = typeof tooltip === 'string' ? tooltip.trim() : '';
+    if (normalized) {
+      button.title = normalized;
+      button.setAttribute?.('aria-description', normalized);
+    } else {
+      button.title = '';
+      button.removeAttribute?.('aria-description');
+    }
+    return button;
+  }
+
   function createButtonHelpers(doc, onError = () => {}) {
     function createBaseButton(handler, options = {}) {
       const element = doc.createElement('button');
@@ -2954,10 +2926,7 @@
       }
       const element = createBaseButton(handler, options);
       element.textContent = visibleLabel;
-      if (typeof tooltip === 'string' && tooltip.trim()) {
-        element.title = tooltip;
-        element.setAttribute('aria-description', tooltip);
-      }
+      setButtonTooltip(element, tooltip);
       return element;
     }
 
@@ -2979,7 +2948,7 @@
       return element;
     }
 
-    return { textButton, iconButton };
+    return { textButton, iconButton, setButtonTooltip };
   }
 
   function safeDomId(prefix, value) {
@@ -3368,16 +3337,6 @@
     return error;
   }
 
-  function formatCopyProgress(copyState, translate = t) {
-    if (!copyState || !copyState.totalChats) return '';
-    const page = copyState.page > 0 ? copyState.page : 1;
-    return translate('progress.copyPage', {
-      index: copyState.chatIndex,
-      total: copyState.totalChats,
-      page,
-    });
-  }
-
   function formatProgressBanner({
     scanning = false,
     scanFound = 0,
@@ -3470,30 +3429,6 @@
       rowActionLocked: mutatingLocked,
       copyLocked: Boolean(copyRunning || actionRunning),
     };
-  }
-
-  function planRowReconciliation(previousIds, nextIds) {
-    const prevSet = new Set(previousIds);
-    const nextSet = new Set(nextIds);
-    const removed = previousIds.filter((id) => !nextSet.has(id));
-    const added = nextIds.filter((id) => !prevSet.has(id));
-    const kept = nextIds.filter((id) => prevSet.has(id));
-    return { removed, added, kept, order: [...nextIds] };
-  }
-
-  function runWithSidebarHomeLock(lockState, task, onFinally = null) {
-    if (lockState.sidebarHomePending) return null;
-    lockState.sidebarHomePending = true;
-    let pending;
-    try {
-      pending = Promise.resolve(task());
-    } catch (error) {
-      pending = Promise.reject(error);
-    }
-    return pending.finally(() => {
-      lockState.sidebarHomePending = false;
-      if (typeof onFinally === 'function') onFinally();
-    });
   }
 
   const NOTIFICATION_HISTORY_LIMIT = 50;
@@ -4455,8 +4390,7 @@
             const label = tr('notifications.dismiss', {}, resolvedLang);
             const tip = tr('notifications.dismissCopyTooltip', {}, resolvedLang);
             dismissBtn.textContent = label;
-            dismissBtn.title = tip;
-            dismissBtn.setAttribute?.('aria-description', tip);
+            setButtonTooltip(dismissBtn, tip);
           }
         } else {
           const dismissBtn = el.querySelector?.('.zapia-manager-toast-dismiss')
@@ -4465,8 +4399,7 @@
             const label = tr('notifications.dismiss', {}, resolvedLang);
             const tip = tr('notifications.dismissTooltip', {}, resolvedLang);
             dismissBtn.textContent = label;
-            dismissBtn.title = tip;
-            dismissBtn.setAttribute?.('aria-description', tip);
+            setButtonTooltip(dismissBtn, tip);
           }
         }
       }
@@ -4562,10 +4495,12 @@
       .zapia-manager-notification-drawer,
       .zapia-manager-toast-stack,
       .zapia-manager-chat-info-copy-feedback {
+        color-scheme: dark;
         --zm-surface: #181919;
         --zm-surface-elevated: #1e2020;
         --zm-surface-field: #242828;
         --zm-surface-hover: #2a2e2e;
+        --zm-text-muted: #a4abaa;
         --zm-border-control: #788582;
         --zm-border-danger: #ff7a6e;
         --zm-badge-bg: #146c5c;
@@ -4620,6 +4555,7 @@
       .zapia-manager-filter.is-active { background: #1e5b50; border-color: #5eead4; color: #f4fffe; font-weight: 700; box-shadow: inset 0 0 0 1px #5eead4, inset 0 -2px 0 0 #99f6e4; }
       .zapia-manager-filter.is-active:hover:not(:disabled) { background: #246d60; border-color: #71f8e4; }
       .zapia-manager-search-input { box-sizing: border-box; inline-size: 100%; min-inline-size: 0; min-block-size: 26px; border: 1px solid var(--zm-border-control); border-radius: 6px; background: var(--zm-surface-field); color: inherit; font: 12px/1.35 Inter, system-ui, sans-serif; padding: 4px 26px 4px 8px; }
+      .zapia-manager-search-input::placeholder { color: var(--zm-text-muted); opacity: 1; }
       .zapia-manager-search-clear { position: absolute; inset-inline-end: 2px; border: 0; background: transparent; color: #a4abaa; min-block-size: 24px; min-inline-size: 24px; padding: 0; font-size: 13px; line-height: 1; display: inline-flex; align-items: center; justify-content: center; }
       .zapia-manager-search-clear[hidden] { display: none; }
       .zapia-manager-search-clear:hover:not(:disabled) { color: #f2f3f3; background: #333838; }
@@ -4928,8 +4864,6 @@
       .zapia-manager-button-cancel:hover:not(:disabled) { background: #343537; }
     `;
 
-  const MANAGED_UI_LANG = 'en';
-
   function resolveUserContentLang(doc = typeof document !== 'undefined' ? document : null) {
     const raw = doc?.documentElement?.lang ?? doc?.documentElement?.getAttribute?.('lang') ?? '';
     const trimmed = typeof raw === 'string' ? raw.trim() : '';
@@ -4958,20 +4892,15 @@
     existingThreadUrl,
     isValidThreadId,
     threadMessagesUrl,
-    NOTIFICATION_HISTORY_LIMIT,
     MAX_VISIBLE_TOASTS,
     createPausableTimer,
-    notificationSeverityMeta,
-    formatNotificationTime,
     formatNotificationHistoryLabel,
     createNotificationCenter,
     safeDomId,
-    parseRowFocusKey,
     findControlByFocusKey,
     captureFocusSnapshot,
     resolveFocusTargetKey,
     restoreFocusSnapshot,
-    nextMenuItemIndex,
     createAriaMenuController,
     chatInfoCopyButtonPosition,
     normalizeSpace,
@@ -5006,15 +4935,12 @@
     pointInRect,
     selectedChatTextForCopy,
     chatMatchesFilter,
-    normalizeSearchText,
     dedupeSemanticLabel,
     filterChatsByQuery,
     createChatListMerger,
     mergeChatList,
     catalogueView,
     filterChipDefinitions,
-    drawerOptionLabels,
-    validatePreferencesInput,
     pinnedBetweenSections,
     excludeHiddenChats,
     formatCauseList,
@@ -5029,11 +4955,9 @@
     mergeUnreadCounts,
     parseReplyStatus,
     HOST_SELECTORS,
-    detectHostLang,
     RADAR_PROMPT_PATTERN,
     mergeMessagePages,
     formatChatContext,
-    matchKey,
     hasIntactTail,
     isRecentUntitledThread,
     untitledPageCursors,
@@ -5075,40 +4999,30 @@
     shouldOfferChatDeletion,
     selectedChats,
     assertChatTitle,
-    isManagedNode,
     hasExternalMutation,
     shouldShowChatManager,
     requestZapiaCacheRecovery,
     currentChatShortcut,
-    toastDurationForKind,
-    deleteConfirmationSpec,
     withoutChatId,
-    shortcutLabel,
     shouldPassThroughShortcutKey,
-    shortcutFromEvent,
     shortcutValidationError,
     loadPreferences,
     MESSAGES,
     t,
+    normalizeLocalePreference,
     resolveLocale,
     detectHostLang,
     activeLocale,
     formatUserError,
     createCodedError,
     createAbortError,
-    formatCopyProgress,
     formatProgressBanner,
     computeControlLocks,
-    planRowReconciliation,
-    runWithSidebarHomeLock,
-    MANAGED_UI_LANG,
     resolveUserContentLang,
     applyUserContentLang,
     createManagedSurface,
     syncManagedSurfaceLanguages,
     protectManagedSurface,
-    announceInLiveRegion,
-    clearLiveRegion,
     createManagedDialog,
     showConfirmDialog,
     writeClipboardText,
@@ -5186,6 +5100,7 @@
   const DEFAULT_NAV_RIGHT = 280;
   const layoutGeometryCache = {
     viewport: undefined,
+    viewportStale: false,
     navRect: undefined,
     navRight: undefined,
     composerTop: undefined,
@@ -5197,6 +5112,7 @@
   let lastPointerY = null;
   let pointerInSidebar = false;
   let sidebarWheelGuardAttached = false;
+  let sidebarViewportRefreshFrameId = null;
   let pendingChatInfoTitleHit = null;
   let layoutGeometryObserver = null;
   let syncLoopTimer = null;
@@ -5206,15 +5122,36 @@
   let lastSyncActiveTabTitle = '';
   let lastPanelRenderKey = null;
 
+  function cancelSidebarViewportRefreshFrame() {
+    if (sidebarViewportRefreshFrameId === null) return;
+    window.cancelAnimationFrame(sidebarViewportRefreshFrameId);
+    ownedFrames.delete(sidebarViewportRefreshFrameId);
+    sidebarViewportRefreshFrameId = null;
+  }
+
+  function clearSidebarGeometryCache() {
+    cancelSidebarViewportRefreshFrame();
+    layoutGeometryCache.viewport = undefined;
+    layoutGeometryCache.viewportStale = false;
+    layoutGeometryCache.navRect = undefined;
+    layoutGeometryCache.navRight = undefined;
+  }
+
+  function markSidebarGeometryStale() {
+    if (layoutGeometryCache.viewport?.nav?.isConnected) {
+      layoutGeometryCache.viewportStale = true;
+      return;
+    }
+    clearSidebarGeometryCache();
+  }
+
   function invalidateLayoutGeometryCache(scope = 'all') {
     semanticsRevision += 1;
     if (scope === 'all') {
       chatIdButtonPlanCache = null;
     }
     if (scope === 'all' || scope === 'sidebar') {
-      layoutGeometryCache.viewport = undefined;
-      layoutGeometryCache.navRect = undefined;
-      layoutGeometryCache.navRight = undefined;
+      clearSidebarGeometryCache();
     }
     if (scope === 'all' || scope === 'composer') {
       layoutGeometryCache.composerTop = undefined;
@@ -5235,19 +5172,50 @@
   }
 
   function updateSidebarGeometryCache(viewport) {
+    cancelSidebarViewportRefreshFrame();
     layoutGeometryCache.route = location.href;
     layoutGeometryCache.viewport = viewport ?? null;
+    layoutGeometryCache.viewportStale = false;
     layoutGeometryCache.navRect = viewport?.nav ? viewport.navRect : null;
     layoutGeometryCache.navRight = viewport?.nav ? viewport.navRect.right : DEFAULT_NAV_RIGHT;
   }
 
-  function getCachedSidebarViewport() {
+  function scheduleSidebarViewportRefresh() {
+    if (sidebarViewportRefreshFrameId !== null || lifetime.signal.aborted) return;
+    sidebarViewportRefreshFrameId = frame(() => {
+      sidebarViewportRefreshFrameId = null;
+      if (lifetime.signal.aborted) return;
+      syncGeometryRoute();
+      if (layoutGeometryCache.viewport !== undefined && !layoutGeometryCache.viewportStale) {
+        return;
+      }
+      const viewport = getChatViewport();
+      updateSidebarGeometryCache(viewport);
+      if (lastPointerX !== null && lastPointerY !== null) {
+        const panelActive = Boolean(activeSidebarPanel());
+        const nextPointerInSidebar = panelActive
+          ? pointInChatViewport(viewport, lastPointerX, lastPointerY)
+          : false;
+        if (nextPointerInSidebar !== pointerInSidebar) {
+          pointerInSidebar = nextPointerInSidebar;
+          syncSidebarWheelGuard(panelActive);
+        }
+      }
+    });
+  }
+
+  function getCachedSidebarViewport({ allowStale = false } = {}) {
     syncGeometryRoute();
-    if (
-      layoutGeometryCache.viewport !== undefined
-      && (!layoutGeometryCache.viewport?.nav || layoutGeometryCache.viewport.nav.isConnected)
-    ) {
-      return layoutGeometryCache.viewport;
+    const cached = layoutGeometryCache.viewport;
+    if (cached !== undefined) {
+      if (cached?.nav && !cached.nav.isConnected) {
+        clearSidebarGeometryCache();
+      } else if (!layoutGeometryCache.viewportStale) {
+        return cached;
+      } else if (allowStale && cached?.nav?.isConnected) {
+        scheduleSidebarViewportRefresh();
+        return cached;
+      }
     }
     const viewport = getChatViewport();
     updateSidebarGeometryCache(viewport);
@@ -5495,6 +5463,7 @@
   function classifyMutationBatch(mutations) {
     const result = {
       invalidateSidebar: false,
+      invalidateSidebarHard: false,
       invalidateComposer: false,
       invalidateChatInfoTitle: false,
       bumpSemantics: false,
@@ -5537,12 +5506,16 @@
       if (relevantGeometry) {
         result.bumpSemantics = true;
 
-        if (hasSidebarCache && !result.invalidateSidebar) {
-          if (
-            !navNode
-            || !navNode.isConnected
-            || targetEl === navNode
-            || (navNode.contains?.(targetEl) && mutation.type === 'childList')
+        if (hasSidebarCache && !result.invalidateSidebarHard) {
+          if (!navNode || !navNode.isConnected) {
+            result.invalidateSidebar = true;
+            result.invalidateSidebarHard = true;
+          } else if (targetEl === navNode && mutation.type !== 'childList') {
+            result.invalidateSidebar = true;
+            result.invalidateSidebarHard = true;
+          } else if (
+            mutation.type === 'childList'
+            && (targetEl === navNode || navNode.contains?.(targetEl))
           ) {
             result.invalidateSidebar = true;
           }
@@ -5631,10 +5604,10 @@
       const scope = classifyMutationBatch(mutations);
       if (scope.bumpSemantics || scope.invalidateSidebar || scope.invalidateComposer || scope.invalidateChatInfoTitle) {
         semanticsRevision += 1;
-        if (scope.invalidateSidebar) {
-          layoutGeometryCache.viewport = undefined;
-          layoutGeometryCache.navRect = undefined;
-          layoutGeometryCache.navRight = undefined;
+        if (scope.invalidateSidebarHard) {
+          clearSidebarGeometryCache();
+        } else if (scope.invalidateSidebar) {
+          markSidebarGeometryStale();
         }
         if (scope.invalidateComposer) {
           layoutGeometryCache.composerTop = undefined;
@@ -5691,6 +5664,7 @@
     browserTabTitleSyncActive = false;
     browserTabTitleTimer = null;
     browserTabTitleScheduled = false;
+    cancelSidebarViewportRefreshFrame();
     cancelChatInfoTitleCopyFrame();
     lastChatInfoCopyLeft = null;
     lastChatInfoCopyTop = null;
@@ -6549,7 +6523,7 @@
     const labelKey = `${locale}|${label}`;
     if (shell.lastNotificationHistoryLabel !== labelKey) {
       shell.viewOptionsNotificationsBtn.textContent = label;
-      shell.viewOptionsNotificationsBtn.title = t('notifications.openHistoryTooltip', {}, locale);
+      setButtonTooltip(shell.viewOptionsNotificationsBtn, t('notifications.openHistoryTooltip', {}, locale));
       shell.lastNotificationHistoryLabel = labelKey;
     }
     const expanded = String(Boolean(drawerOpen));
@@ -6801,9 +6775,8 @@
       if (chatInfoTitleCopyButton.textContent !== buttonText) {
         chatInfoTitleCopyButton.textContent = buttonText;
       }
-      if (chatInfoTitleCopyButton.title !== label) {
-        chatInfoTitleCopyButton.title = label;
-        chatInfoTitleCopyButton.setAttribute('aria-description', label);
+      if (chatInfoTitleCopyButton.title !== label || chatInfoTitleCopyButton.getAttribute?.('aria-description') !== label) {
+        setButtonTooltip(chatInfoTitleCopyButton, label);
       }
     }
 
@@ -7105,7 +7078,7 @@
     const messages = [];
     for (const node of nodes) {
       const label = readLeafOrAriaLabel(node);
-      if (!label || !label.trim().startsWith('Mensagem de Zapia')) continue;
+      if (!label || !HOST_SELECTORS.assistantMessage.prefixPattern.test(label.trim())) continue;
       const rect = node.getBoundingClientRect();
       if (rect.left >= navRight && rect.bottom > CHAT_HEADER_BOTTOM && rect.top < composerTop) {
         messages.push({ node, rect, label });
@@ -9396,7 +9369,13 @@
         } finally {
           await scrollSidebarToTop();
         }
-      }, { refresh: false, chatId: id, label: targetChat ? `Opening "${targetChat.title}"…` : 'Opening chat…' });
+      }, {
+        refresh: false,
+        chatId: id,
+        label: targetChat
+          ? t('rowAction.opening', { title: targetChat.title })
+          : t('rowAction.openingGeneric'),
+      });
     } catch (error) {
       if (!isUnavailableChatError(error)) throw error;
       const chat = knownChats.find((candidate) => candidate.id === id);
@@ -9828,8 +9807,8 @@
       if (shell.progressCancel.textContent !== cancelLabel) {
         shell.progressCancel.textContent = cancelLabel;
       }
-      if (shell.progressCancel.title !== cancelTitle) {
-        shell.progressCancel.title = cancelTitle;
+      if (shell.progressCancel.title !== cancelTitle || shell.progressCancel.getAttribute?.('aria-description') !== cancelTitle) {
+        setButtonTooltip(shell.progressCancel, cancelTitle);
       }
       shell.progressBar.classList.toggle('is-indeterminate', banner.indeterminate);
       shell.progressBar.style.width = banner.percent === null ? '' : `${banner.percent}%`;
@@ -9843,7 +9822,7 @@
     shell.settingsBtn.title = settingsTooltip;
     shell.settingsBtn.setAttribute('aria-label', settingsTooltip);
     shell.staleCleanBtn.textContent = tr('panel.cleanUp');
-    shell.staleCleanBtn.title = tr('panel.cleanUpTooltip');
+    setButtonTooltip(shell.staleCleanBtn, tr('panel.cleanUpTooltip'));
     shell.searchInput.placeholder = tr('panel.searchPlaceholder');
     shell.searchInput.setAttribute('aria-label', tr('panel.searchLabel'));
     const searchClearLabel = tr('panel.searchClear');
@@ -9854,8 +9833,7 @@
     const unprefixedDef = chipDefsByKey.get('onlyUnprefixed');
     if (unprefixedDef) {
       shell.unprefixedBtn.textContent = unprefixedDef.label;
-      shell.unprefixedBtn.title = unprefixedDef.hint;
-      shell.unprefixedBtn.setAttribute('aria-description', unprefixedDef.hint);
+      setButtonTooltip(shell.unprefixedBtn, unprefixedDef.hint);
     }
     for (const [key, chip] of shell.filterButtons) {
       const def = chipDefsByKey.get(key);
@@ -9864,27 +9842,27 @@
         chip.textContent = def.label;
         chip.removeAttribute?.('aria-label');
       }
-      chip.title = def.hint;
       if (key === 'prefix-0' || key === 'prefix-1') {
+        chip.title = def.hint;
         chip.setAttribute('aria-label', def.hint);
       } else {
-        chip.setAttribute('aria-description', def.hint);
+        setButtonTooltip(chip, def.hint);
       }
     }
     const refreshLabel = tr('panel.refresh');
     shell.refreshBtn.title = refreshLabel;
     shell.refreshBtn.setAttribute('aria-label', refreshLabel);
     shell.progressCancel.textContent = tr('panel.progressCancel');
-    shell.progressCancel.title = tr('panel.progressCancelTooltip');
+    setButtonTooltip(shell.progressCancel, tr('panel.progressCancelTooltip'));
     shell.viewOptionsNote.textContent = tr('panel.viewOptionsNote');
-    shell.viewOptionsNotificationsBtn.title = tr('notifications.openHistoryTooltip');
+    setButtonTooltip(shell.viewOptionsNotificationsBtn, tr('notifications.openHistoryTooltip'));
     shell.lastNotificationHistoryLabel = null;
     syncViewOptionsNotificationButton(shell);
     shell.selectAllText.textContent = tr('panel.selectAllVisible');
     shell.removePrefixBtn.textContent = tr('panel.removePrefix');
-    shell.removePrefixBtn.title = tr('panel.removePrefixTooltip');
+    setButtonTooltip(shell.removePrefixBtn, tr('panel.removePrefixTooltip'));
     shell.clearBtn.textContent = tr('panel.clearSelection');
-    shell.clearBtn.title = tr('panel.clearSelectionTooltip');
+    setButtonTooltip(shell.clearBtn, tr('panel.clearSelectionTooltip'));
     shell.lastLocale = locale;
   }
 
@@ -10718,14 +10696,14 @@
         const actionsPrefsKey = `${preferencesVersion}|${locale}`;
         if (shell.lastActionsPrefsKey !== actionsPrefsKey) {
           shell.prefixOk.textContent = t('menu.prefix', { emoji: preferences.prefixes[0] });
-          shell.prefixOk.title = t('panel.batchPrefixFirstTooltip');
+          setButtonTooltip(shell.prefixOk, t('panel.batchPrefixFirstTooltip'));
           shell.prefixYellow.textContent = t('menu.prefix', { emoji: preferences.prefixes[1] });
-          shell.prefixYellow.title = t('panel.batchPrefixSecondTooltip');
+          setButtonTooltip(shell.prefixYellow, t('panel.batchPrefixSecondTooltip'));
           shell.removeBtn.textContent = t('menu.delete');
-          shell.removeBtn.title = t('panel.batchDeleteTooltip');
+          setButtonTooltip(shell.removeBtn, t('panel.batchDeleteTooltip'));
           shell.clearBtn.textContent = t('panel.clearSelection');
-          shell.clearBtn.title = t('panel.clearSelectionTooltip');
-          shell.copyContextBtn.title = t('panel.copyContextTooltip');
+          setButtonTooltip(shell.clearBtn, t('panel.clearSelectionTooltip'));
+          setButtonTooltip(shell.copyContextBtn, t('panel.copyContextTooltip'));
           shell.lastActionsPrefsKey = actionsPrefsKey;
         }
         if (shell.lastLocksKey !== locksKey || !shell.lastActionsVisible) {
@@ -10982,31 +10960,37 @@
   }
 
   function activeSidebarPanel() {
-    return document.querySelector('.zapia-manager-sidebar:not(.is-sidebar-hidden):not(.is-minimized)');
+    const panel = panelShell?.panel;
+    if (!panel || panel.isConnected === false || !panel.parentNode) return null;
+    if (panel.classList.contains('is-sidebar-hidden') || panel.classList.contains('is-minimized')) {
+      return null;
+    }
+    return panel;
   }
 
   function handleSidebarWheel(event) {
     if (!event.isTrusted || event.target?.closest?.('[data-zapia-manager-control]')) return;
-    if (!activeSidebarPanel()) {
+    const panelActive = Boolean(activeSidebarPanel());
+    if (!panelActive) {
       pointerInSidebar = false;
-      syncSidebarWheelGuard();
+      syncSidebarWheelGuard(false);
       return;
     }
-    const viewport = getCachedSidebarViewport();
+    const viewport = getCachedSidebarViewport({ allowStale: true });
     if (pointInChatViewport(viewport, event.clientX, event.clientY)) {
       event.preventDefault();
       event.stopImmediatePropagation();
     } else {
       pointerInSidebar = false;
-      syncSidebarWheelGuard();
+      syncSidebarWheelGuard(panelActive);
     }
   }
 
-  function syncSidebarWheelGuard() {
+  function syncSidebarWheelGuard(panelActive = undefined) {
     const shouldAttach = Boolean(
       !lifetime.signal.aborted
       && pointerInSidebar
-      && activeSidebarPanel(),
+      && (panelActive ?? activeSidebarPanel()),
     );
     if (shouldAttach && !sidebarWheelGuardAttached) {
       document.addEventListener('wheel', handleSidebarWheel, {
@@ -11025,21 +11009,22 @@
     document.addEventListener('pointermove', (event) => {
       lastPointerX = event.clientX;
       lastPointerY = event.clientY;
-      if (!activeSidebarPanel()) {
+      const panelActive = Boolean(activeSidebarPanel());
+      if (!panelActive) {
         pointerInSidebar = false;
-        syncSidebarWheelGuard();
+        syncSidebarWheelGuard(false);
         return;
       }
-      const viewport = getCachedSidebarViewport();
+      const viewport = getCachedSidebarViewport({ allowStale: true });
       pointerInSidebar = pointInChatViewport(viewport, event.clientX, event.clientY);
-      syncSidebarWheelGuard();
+      syncSidebarWheelGuard(panelActive);
     }, { capture: true, passive: true, signal: lifetime.signal });
 
     document.addEventListener('pointerleave', () => {
       lastPointerX = null;
       lastPointerY = null;
       pointerInSidebar = false;
-      syncSidebarWheelGuard();
+      syncSidebarWheelGuard(false);
     }, { passive: true, signal: lifetime.signal });
   }
 
@@ -12130,18 +12115,46 @@
     return bytes;
   }
 
-  function formatBackupSize(bytes) {
-    const size = Math.max(0, Number(bytes) || 0);
-    if (size < 1024) return `${Math.round(size)} B`;
-    if (size < 1024 * 1024) return `${(size / 1024).toFixed(1)} KB`;
-    return `${(size / (1024 * 1024)).toFixed(2)} MB`;
+  function formatBackupSize(bytes, locale = activeLocale()) {
+    const numericBytes = Number(bytes);
+    const size = Number.isFinite(numericBytes) ? Math.max(0, numericBytes) : 0;
+    const resolvedLocale = normalizeLocaleTag(locale) ?? 'en';
+    let value;
+    let unit;
+    let fractionDigits;
+    if (size < 1024) {
+      value = Math.round(size);
+      unit = 'B';
+      fractionDigits = 0;
+    } else if (size < 1024 * 1024) {
+      value = size / 1024;
+      unit = 'KB';
+      fractionDigits = 1;
+    } else {
+      value = size / (1024 * 1024);
+      unit = 'MB';
+      fractionDigits = 2;
+    }
+    try {
+      const formatted = new Intl.NumberFormat(resolvedLocale, {
+        minimumFractionDigits: fractionDigits,
+        maximumFractionDigits: fractionDigits,
+      }).format(value);
+      return `${formatted} ${unit}`;
+    } catch {
+      return `${fractionDigits === 0 ? value : value.toFixed(fractionDigits)} ${unit}`;
+    }
   }
 
-  function formatBackupTimestamp(isoString) {
+  function formatBackupTimestamp(isoString, locale = activeLocale()) {
     const parsed = Date.parse(isoString);
     if (!isoString || Number.isNaN(parsed)) return String(isoString ?? '');
+    const resolvedLocale = normalizeLocaleTag(locale) ?? 'en';
     try {
-      return new Date(parsed).toLocaleString();
+      return new Intl.DateTimeFormat(resolvedLocale, {
+        dateStyle: 'short',
+        timeStyle: 'short',
+      }).format(new Date(parsed));
     } catch {
       return String(isoString);
     }
@@ -12280,13 +12293,13 @@
     return withThreadCache(THREAD_CACHE_DB, (db) => restoreStaleThreadsToCacheWithDb(db));
   }
 
-  function buildStalePurgeDescription(count, existingBackup, translate = t) {
+  function buildStalePurgeDescription(count, existingBackup, translate = t, locale = activeLocale()) {
     const base = count === 1
       ? translate('stale.purgeDescOne')
       : translate('stale.purgeDescMany', { count });
     if (!existingBackup) return base;
     if (existingBackup.valid) {
-      const timestamp = formatBackupTimestamp(existingBackup.savedAt);
+      const timestamp = formatBackupTimestamp(existingBackup.savedAt, locale);
       return existingBackup.entryCount === 1
         ? translate('stale.purgeOverwriteValidOne', { base, timestamp })
         : translate('stale.purgeOverwriteValidMany', { base, timestamp, count: existingBackup.entryCount });
@@ -12380,15 +12393,16 @@
     return withThreadCache(THREAD_CACHE_DB, (db) => readStaleThreadTitles(db, ids, known, { prepared: true }));
   }
 
+  const STALE_PURGE_PREVIEW_LIMIT = 12;
+
   async function purgeStaleThreads() {
     const server = threadListFromPages([...threadPages.values()]);
     if (!server || !staleThreadIds.length || chatActionDepth > 0) return;
     const ids = [...staleThreadIds];
-    const resolved = await staleThreadTitles(ids).catch(() => ids.map((id) => ({ id, title: null })));
-    const items = resolved
-      .slice(0, 12)
-      .map(({ id, title }) => title ?? t('stale.titleNotFound', { shortId: id.slice(-8) }));
-    const moreCount = Math.max(0, resolved.length - 12);
+    const previewIds = ids.slice(0, STALE_PURGE_PREVIEW_LIMIT);
+    const resolved = await staleThreadTitles(previewIds).catch(() => previewIds.map((id) => ({ id, title: null })));
+    const items = resolved.map(({ id, title }) => title ?? t('stale.titleNotFound', { shortId: id.slice(-8) }));
+    const moreCount = Math.max(0, ids.length - previewIds.length);
 
     const existingBackup = inspectStaleThreadBackup(window.localStorage);
     const choice = await showConfirmDialog({
