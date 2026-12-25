@@ -11,10 +11,12 @@ status: curated
 
 ## Automated contracts
 
-Enable the tracked pre-commit hook once per clone to run all offline syntax and contract checks automatically on `git commit`:
+Configure the tracked pre-commit hook once per clone (idempotent) to run all offline syntax and contract checks automatically on `git commit`:
 
 ```sh
-git config core.hooksPath .githooks
+node scripts/setup-dev.mjs
+# or non-interactive:
+node scripts/setup-dev.mjs --non-interactive
 ```
 
 Run offline verification (executed by `.githooks/pre-commit`):
@@ -31,36 +33,34 @@ node scripts/smoke-zapia.mjs --target CDP_TARGET_ID --version X.Y.Z
 
 The tests cover prefix replacement and idempotence, invalid label rejection, Flutter navigation-label exclusion, leaf chat-row selection, visible selection queueing, text normalization, guarded native deletion, observer self-mutation isolation, complete API catalogue reconciliation from an empty initial list, validated sidebar-divider geometry when native navigation semantics are unavailable, cache recovery that preserves unrelated local storage, catalogue ordering and precedence, pinned bounds, persisted view options and chat title confirmation for deletion.
 
-## Diagnóstico de regressão de interface
+## Interface regression diagnostics
 
-Quando o Zapia alterar a árvore Flutter, abra o console da aba e execute:
+When Zapia changes the Flutter tree, open the tab console and run:
 
 ```js
 window.__zapiaManager.reportDiagnostics()
 ```
 
-O método também retorna o relatório em `window.__zapiaManager.diagnostics()`. Ambos são somente leitura: não abrem conversas, não disparam cliques, não consultam a API e não gravam preferências. O relatório contém versão, rota sem query string, estado do runtime, contagens, presença de semântica Flutter, geometria inteira da sidebar e motivos simbólicos para o painel ficar oculto. Nunca inclui títulos, IDs, mensagens, URL completa, cookies, tokens ou dados de armazenamento.
+The method also returns the report via `window.__zapiaManager.diagnostics()`. Both are read-only: they do not open chats, trigger clicks, query the API, or write preferences. The report includes version, route without query string, runtime status, counts, Flutter semantics presence, integer sidebar geometry, and symbolic reasons why the panel is hidden. It never includes titles, IDs, messages, full URLs, cookies, tokens, or storage data.
 
-## Matriz de regressão autenticada
+## Authenticated regression matrix
 
-Em cada atualização relevante do Zapia, executar os contratos Node e uma sessão autenticada de leitura:
+On every relevant Zapia update, run the Node contracts and a read-only authenticated session:
 
-| Área | Prova não destrutiva |
+| Area | Non-destructive check |
 | --- | --- |
-| Inicialização | Nova aba em `/chat`, versão exposta, um estilo e um painel montados. |
-| Sidebar | Diagnóstico retorna `semantic-nav` ou fallback válido, limites finitos e painel visível fora de Radar, menus e campos nativos. |
-| Catálogo | Lista completa tem entradas, nenhuma linha de navegação ou “Mais ações para …”, filtros mudam e retornam ao estado inicial. |
-| Pesquisa e seleção | Abrir e limpar a pesquisa; marcar e desmarcar uma caixa sem abrir conversa. |
-| Preferências | Abrir e fechar configurações sem salvar mudanças. |
-| Menus e navegação | Abrir um menu nativo e fechá-lo sem ação; abrir uma conversa somente quando a rota puder ser restaurada. |
-| Radar | Abrir Radar, conferir ocultação do painel e os atalhos `←`, `→` e `Delete` com o clique nativo interceptado para impedir mudança do cartão. |
-| Título da guia | O smoke compara `document.title` ao heading ativo do chat e exige `Título | Zapia`. Em `/chat-info`, um clique físico no heading copia somente o título e mantém a rota. |
-| Texto selecionado | Selecionar texto no corpo de `/chat` e usar `Ctrl+C`; a cópia deve conter apenas a seleção, nunca título ou conteúdo da sidebar. |
+| Initialization | New tab on `/chat`, version exposed, one stylesheet and one panel mounted. |
+| Sidebar | Diagnostics return `semantic-nav` or a valid fallback, finite bounds, and a visible panel outside Radar, menus, and native inputs. |
+| Catalogue | Full list has entries, no navigation rows or "More actions for ..." / "Mais ações para ..." items, and filters toggle and return to the initial state. |
+| Search and selection | Open and clear search; check and uncheck a box without opening a chat. |
+| Preferences | Open and close settings without saving changes. |
+| Menus and navigation | Open a native menu and close it without taking action; open a chat only when the route can be restored. |
+| Radar | Open Radar, verify the panel hides, and test the `←`, `→`, and `Delete` shortcuts with the native click intercepted to prevent changing the card. |
+| Tab title | The smoke check compares `document.title` against the active chat heading and requires `Title \| Zapia`. On `/chat-info`, a physical click on the heading copies only the title and keeps the route. |
+| Selected text | Select text in the `/chat` body and press `Ctrl+C`; the clipboard must contain only the selection, never the title or sidebar content. |
+| Mutating actions | Rename and delete only a disposable chat created for testing. Never run against real conversations. |
 
-
-| Ações mutáveis | Renomear e excluir somente uma conversa descartável criada para o teste. Nunca executar em conversas reais. |
-
-Um smoke não substitui os contratos unitários. Os contratos fixam regras puras e o smoke verifica os seletores, semântica, layout e ciclo real do Tampermonkey.
+A smoke run does not replace unit contracts. Contracts pin pure rules, while the smoke run verifies selectors, semantics, layout, and the real Tampermonkey lifecycle.
 
 ## Manual browser validation
 
