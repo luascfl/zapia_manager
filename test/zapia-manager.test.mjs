@@ -3062,6 +3062,9 @@ function createFakeDocument() {
         hasAttribute(name) {
           return attributes.has(name);
         },
+        removeAttribute(name) {
+          attributes.delete(name);
+        },
         append(...nodes) {
           children.push(...nodes);
         },
@@ -12818,6 +12821,284 @@ test('createChatRow delegates dynamic state to patchChatRow with identical DOM a
         assert.ok(fresh.statusEl);
       }
     }
+  } finally {
+    env.sandbox.__zapiaManager.dispose();
+  }
+});
+
+test('setButtonTooltip normalizes tooltips, synchronizes title and aria-description, and clears blank values', () => {
+  const { textButton, setButtonTooltip } = manager.createButtonHelpers(createFakeDocument());
+
+  assert.equal(setButtonTooltip(null, 'Ignored'), null);
+
+  const btn = textButton('Clean up', '  Initial tooltip  ', () => {});
+  assert.equal(btn.title, 'Initial tooltip');
+  assert.equal(btn.getAttribute('aria-description'), 'Initial tooltip');
+  assert.equal(btn.hasAttribute('aria-label'), false);
+
+  setButtonTooltip(btn, '  Updated tooltip  ');
+  assert.equal(btn.title, 'Updated tooltip');
+  assert.equal(btn.getAttribute('aria-description'), 'Updated tooltip');
+  assert.equal(btn.hasAttribute('aria-label'), false);
+
+  for (const blank of ['', '   ', null, undefined]) {
+    setButtonTooltip(btn, 'Temporary');
+    assert.equal(btn.title, 'Temporary');
+    assert.equal(btn.getAttribute('aria-description'), 'Temporary');
+
+    setButtonTooltip(btn, blank);
+    assert.equal(btn.title, '');
+    assert.equal(btn.hasAttribute('aria-description'), false);
+    assert.equal(btn.hasAttribute('aria-label'), false);
+  }
+});
+
+test('all 9 persistent sidebar buttons synchronize title and aria-description across en and pt-BR locale switches and progressCancel transitions', async () => {
+  const chats = [
+    { id: 'c1', threadId: 't1', title: 'Alpha', pinned: false },
+    { id: 'c2', threadId: 't2', title: 'Beta', pinned: false },
+  ];
+  const env = bootUserscriptHarness(chats, {
+    setupDom(doc) {
+      doc.documentElement.setAttribute('lang', 'en-US');
+    },
+    initialLocalStorage: {
+      zapia_manager_preferences_v1: JSON.stringify({
+        locale: 'en',
+        prefixes: ['✔', '🟡'],
+        shortcuts: {
+          'prefix-check': { altKey: true, shiftKey: false, ctrlKey: false, metaKey: false, code: 'KeyC' },
+          'prefix-yellow': { altKey: true, shiftKey: false, ctrlKey: false, metaKey: false, code: 'KeyY' },
+          delete: { altKey: true, shiftKey: false, ctrlKey: false, metaKey: false, code: 'KeyX' },
+        },
+      }),
+    },
+    transformSource: (source) => source.replace(
+      'window.__zapiaManager = Object.freeze({',
+      `window.__tooltipSyncTest = {
+        getShell: () => panelShell,
+        setStaleThreadIds: (ids) => {
+          staleThreadIds = ids;
+          renderManagerPanel();
+        },
+        selectedChatIds,
+        renderManagerPanel,
+        runBatchAction,
+        cancelActiveOperation,
+      };
+      window.__zapiaManager = Object.freeze({`,
+    ),
+  });
+
+  const clickEl = (el) => el.dispatchEvent({
+    type: 'click',
+    bubbles: true,
+    preventDefault() {},
+    stopPropagation() {},
+  });
+
+  const switchLocale = (panel, nextLocale) => {
+    clickEl(panel.querySelector('.zapia-manager-settings-trigger'));
+    const dialog = env.doc.querySelector('dialog[open].zapia-manager-settings');
+    assert.ok(dialog);
+    const select = dialog.querySelector('select');
+    assert.ok(select);
+    select.value = nextLocale;
+    clickEl(dialog.querySelectorAll('.zapia-manager-settings-actions button')[1]);
+  };
+
+  try {
+    const hooks = env.sandbox.__tooltipSyncTest;
+    const panel = env.doc.querySelector('[data-zapia-manager-panel]');
+    assert.ok(panel);
+
+    // Mount stale notice and batch actions so all 9 persistent buttons are live in the panel.
+    hooks.selectedChatIds.add('c1');
+    hooks.setStaleThreadIds(['stale-1']);
+
+    const shell = hooks.getShell();
+    const persistentButtons = [
+      ['staleCleanBtn', shell.staleCleanBtn, 'panel.cleanUpTooltip'],
+      ['progressCancel', shell.progressCancel, 'panel.progressCancelTooltip'],
+      ['viewOptionsNotificationsBtn', shell.viewOptionsNotificationsBtn, 'notifications.openHistoryTooltip'],
+      ['copyContextBtn', shell.copyContextBtn, 'panel.copyContextTooltip'],
+      ['prefixOk', shell.prefixOk, 'panel.batchPrefixFirstTooltip'],
+      ['prefixYellow', shell.prefixYellow, 'panel.batchPrefixSecondTooltip'],
+      ['removePrefixBtn', shell.removePrefixBtn, 'panel.removePrefixTooltip'],
+      ['removeBtn', shell.removeBtn, 'panel.batchDeleteTooltip'],
+      ['clearBtn', shell.clearBtn, 'panel.clearSelectionTooltip'],
+    ];
+
+    const assertSyncedTooltips = (locale) => {
+      const dict = manager.MESSAGES[locale];
+      for (const [name, button, key] of persistentButtons) {
+        assert.ok(button, `${name} must exist`);
+        assert.equal(button.title, dict[key], `${name}.title should match ${locale} ${key}`);
+        assert.equal(button.getAttribute('aria-description'), dict[key], `${name}[aria-description] should match ${locale} ${key}`);
+        assert.equal(button.hasAttribute('aria-label'), false, `${name} must not set aria-label`);
+      }
+
+      // Icon-only controls must keep aria-label and avoid aria-description.
+      for (const iconBtn of [
+        shell.settingsBtn,
+        shell.searchClearBtn,
+        shell.refreshBtn,
+        shell.minimizeBtn,
+        shell.filterButtons.get('prefix-0'),
+        shell.filterButtons.get('prefix-1'),
+      ]) {
+        assert.ok(iconBtn.getAttribute('aria-label'), 'icon-only button must retain aria-label');
+        assert.equal(iconBtn.hasAttribute('aria-description'), false, 'icon-only button must not set aria-description');
+      }
+    };
+
+    const assertProgressCancelTransition = async (locale) => {
+      const dict = manager.MESSAGES[locale];
+      let releaseFirst = null;
+      let finishFirst = null;
+      const started = new Promise((resolve) => { releaseFirst = resolve; });
+      const batchPromise = hooks.runBatchAction('Prefixing', 'Prefixed', async (id) => {
+        if (id === 'c1') {
+          releaseFirst();
+          await new Promise((resolve) => { finishFirst = resolve; });
+        }
+      });
+      await started;
+
+      assert.equal(shell.progressCancel.title, dict['batch.cancelTooltip']);
+      assert.equal(shell.progressCancel.getAttribute('aria-description'), dict['batch.cancelTooltip']);
+
+      hooks.cancelActiveOperation();
+      assert.equal(shell.progressCancel.disabled, true);
+      assert.equal(shell.progressCancel.title, dict['batch.stoppingTooltip']);
+      assert.equal(shell.progressCancel.getAttribute('aria-description'), dict['batch.stoppingTooltip']);
+
+      finishFirst();
+      await batchPromise;
+    };
+
+    // Initial en boot
+    assertSyncedTooltips('en');
+
+    // Switch en -> pt-BR
+    switchLocale(panel, 'pt-BR');
+    assert.equal(panel.getAttribute('lang'), 'pt-BR');
+    assertSyncedTooltips('pt-BR');
+    hooks.selectedChatIds.add('c1');
+    hooks.selectedChatIds.add('c2');
+    await assertProgressCancelTransition('pt-BR');
+
+    // Keep batch actions mounted across pt-BR -> en switch so all 9 buttons are live.
+    hooks.selectedChatIds.add('c1');
+    hooks.renderManagerPanel();
+
+    // Switch pt-BR -> en
+    switchLocale(panel, 'en');
+    assert.equal(panel.getAttribute('lang'), 'en');
+    assertSyncedTooltips('en');
+    hooks.selectedChatIds.add('c1');
+    hooks.selectedChatIds.add('c2');
+    await assertProgressCancelTransition('en');
+  } finally {
+    env.sandbox.__zapiaManager.dispose();
+  }
+});
+
+test('openCatalogueChat displays localized progress banner text for named and unknown chats in pt-BR and en', async () => {
+  const chats = [
+    { id: 'c1', threadId: 't1', title: 'Conversa de Planejamento', pinned: false },
+  ];
+  const env = bootUserscriptHarness(chats, {
+    setupDom(doc) {
+      doc.documentElement.setAttribute('lang', 'pt-BR');
+    },
+    initialLocalStorage: {
+      zapia_manager_preferences_v1: JSON.stringify({
+        locale: 'pt-BR',
+        prefixes: ['✔', '🟡'],
+        shortcuts: {
+          'prefix-check': { altKey: true, shiftKey: false, ctrlKey: false, metaKey: false, code: 'KeyC' },
+          'prefix-yellow': { altKey: true, shiftKey: false, ctrlKey: false, metaKey: false, code: 'KeyY' },
+          delete: { altKey: true, shiftKey: false, ctrlKey: false, metaKey: false, code: 'KeyX' },
+        },
+      }),
+    },
+    transformSource: (source) => source
+      .replace(
+        'const row = await openChatForAction(id);',
+        'if (window.__openChatPauseHook) { await window.__openChatPauseHook(id); return; } const row = await openChatForAction(id);',
+      )
+      .replace(
+        'window.__zapiaManager = Object.freeze({',
+        `window.__openChatLocaleTest = {
+          openCatalogueChat,
+        };
+        window.__zapiaManager = Object.freeze({`,
+      ),
+  });
+
+  const clickEl = (el) => el.dispatchEvent({
+    type: 'click',
+    bubbles: true,
+    preventDefault() {},
+    stopPropagation() {},
+  });
+
+  const switchLocale = (panel, nextLocale) => {
+    clickEl(panel.querySelector('.zapia-manager-settings-trigger'));
+    const dialog = env.doc.querySelector('dialog[open].zapia-manager-settings');
+    assert.ok(dialog);
+    const select = dialog.querySelector('select');
+    assert.ok(select);
+    select.value = nextLocale;
+    clickEl(dialog.querySelectorAll('.zapia-manager-settings-actions button')[1]);
+  };
+
+  try {
+    const panel = env.doc.querySelector('[data-zapia-manager-panel]');
+    const progressBanner = panel.querySelector('.zapia-manager-progress-banner');
+    const progressText = panel.querySelector('.zapia-manager-progress-text');
+    const hooks = env.sandbox.__openChatLocaleTest;
+
+    const captureOpeningLabel = async (chatId) => {
+      let releaseOpen = null;
+      let startedResolve = null;
+      const started = new Promise((resolve) => { startedResolve = resolve; });
+      env.sandbox.__openChatPauseHook = async () => {
+        startedResolve();
+        await new Promise((resolve) => { releaseOpen = resolve; });
+      };
+      const promise = hooks.openCatalogueChat(chatId).catch(() => {});
+      await started;
+      const observed = {
+        hidden: progressBanner.hidden,
+        text: progressText.textContent,
+      };
+      releaseOpen();
+      await promise;
+      return observed;
+    };
+
+    assert.deepEqual(await captureOpeningLabel('c1'), {
+      hidden: false,
+      text: 'Abrindo "Conversa de Planejamento"…',
+    });
+    assert.deepEqual(await captureOpeningLabel('missing-chat'), {
+      hidden: false,
+      text: 'Abrindo conversa…',
+    });
+
+    switchLocale(panel, 'en');
+    assert.equal(panel.getAttribute('lang'), 'en');
+
+    assert.deepEqual(await captureOpeningLabel('c1'), {
+      hidden: false,
+      text: 'Opening "Conversa de Planejamento"…',
+    });
+    assert.deepEqual(await captureOpeningLabel('missing-chat'), {
+      hidden: false,
+      text: 'Opening chat…',
+    });
   } finally {
     env.sandbox.__zapiaManager.dispose();
   }
