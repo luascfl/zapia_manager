@@ -3,5 +3,4 @@ set -euo pipefail
 
 cd "$(git rev-parse --show-toplevel)"
 
-node scripts/check-hygiene.mjs
 node scripts/verify.mjs

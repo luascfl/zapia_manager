@@ -7,6 +7,8 @@ import {
   DEFAULT_ENDPOINT,
   connectZapiaTab,
   normalizeCdpEndpoint,
+  parseCdpScriptArgs,
+  pollUntil,
   readEnvEndpoint,
   resolveCdpEndpoint,
 } from '../scripts/cdp-client.mjs';
@@ -363,4 +365,182 @@ test('parseReloadArgs and parseSmokeArgs parse --endpoint alongside existing fla
   );
   assert.throws(() => parseSmokeArgs(['--endpoint']), /Usage:/);
   assert.throws(() => parseSmokeArgs(['--unknown']), /Usage:/);
+});
+
+test('parseCdpScriptArgs parses shared and caller-defined flags and rejects invalid input with usage', () => {
+  const usage = 'Usage: custom-script [--endpoint URL] [--target ID] [--mode MODE] [--dry-run]';
+  const options = {
+    usage,
+    booleanFlags: { '--dry-run': 'dryRun' },
+    valueFlags: { '--mode': 'mode' },
+  };
+
+  assert.deepEqual(
+    parseCdpScriptArgs([], options),
+    { targetId: null, endpoint: null, dryRun: false, mode: null },
+  );
+  assert.deepEqual(
+    parseCdpScriptArgs(['--endpoint', 'http://127.0.0.1:9333', '--target', 'tab-1', '--mode', 'fast', '--dry-run'], options),
+    { targetId: 'tab-1', endpoint: 'http://127.0.0.1:9333', dryRun: true, mode: 'fast' },
+  );
+  assert.deepEqual(
+    parseCdpScriptArgs(['--endpoint=http://localhost:9444', '--target=tab-2', '--mode=safe'], options),
+    { targetId: 'tab-2', endpoint: 'http://localhost:9444', dryRun: false, mode: 'safe' },
+  );
+
+  for (const badArgv of [
+    ['--target'],
+    ['--target', '--dry-run'],
+    ['--target='],
+    ['--target=--dry-run'],
+    ['--endpoint'],
+    ['--endpoint', '--mode'],
+    ['--endpoint='],
+    ['--mode'],
+    ['--mode', '--dry-run'],
+    ['--mode='],
+    ['--dry-run=true'],
+    ['--unknown'],
+  ]) {
+    assert.throws(() => parseCdpScriptArgs(badArgv, options), { message: usage });
+  }
+
+  assert.throws(() => parseReloadArgs(['--target', '--migrate']), { message: /^Usage: node scripts\/reload-userscript\.mjs / });
+  assert.throws(() => parseReloadArgs(['--target=']), { message: /^Usage: node scripts\/reload-userscript\.mjs / });
+  assert.throws(() => parseSmokeArgs(['--version', '--target']), { message: /^Usage: node scripts\/smoke-zapia\.mjs / });
+  assert.throws(() => parseSmokeArgs(['--version=']), { message: /^Usage: node scripts\/smoke-zapia\.mjs / });
+});
+
+test('connectZapiaTab evaluate wraps Runtime.evaluate options and exceptionDetails handling', async () => {
+  const targets = [
+    { id: 'tab-1', type: 'page', url: 'https://app.zapia.com/chat', webSocketDebuggerUrl: 'ws://127.0.0.1:9222/devtools/tab-1' },
+  ];
+  let socket;
+  const client = await connectZapiaTab({
+    env: {},
+    envFilePath: null,
+    fetchImpl: createMockFetch(targets),
+    WebSocketImpl: createFakeWebSocketClass((instance) => {
+      socket = instance;
+    }),
+  });
+
+  const defaultEval = client.evaluate('1 + 1');
+  const syncEval = client.evaluate('JSON.stringify({ ok: true })', { awaitPromise: false });
+  const descErrorEval = client.evaluate('throw new Error("boom")');
+  const textErrorEval = client.evaluate('syntax error');
+
+  assert.deepEqual(socket.sent[0], {
+    id: 1,
+    method: 'Runtime.evaluate',
+    params: { expression: '1 + 1', returnByValue: true, awaitPromise: true },
+  });
+  assert.deepEqual(socket.sent[1], {
+    id: 2,
+    method: 'Runtime.evaluate',
+    params: { expression: 'JSON.stringify({ ok: true })', returnByValue: true, awaitPromise: false },
+  });
+
+  socket.emitMessage({ id: 1, result: { result: { value: 2 } } });
+  socket.emitMessage({ id: 2, result: { result: { value: '{"ok":true}' } } });
+  socket.emitMessage({
+    id: 3,
+    result: {
+      exceptionDetails: {
+        text: 'Uncaught',
+        exception: { description: 'Error: boom' },
+      },
+    },
+  });
+  socket.emitMessage({
+    id: 4,
+    result: {
+      exceptionDetails: {
+        text: 'Uncaught SyntaxError',
+      },
+    },
+  });
+
+  assert.equal(await defaultEval, 2);
+  assert.deepEqual(JSON.parse(await syncEval), { ok: true });
+  await assert.rejects(descErrorEval, { message: 'Error: boom' });
+  await assert.rejects(textErrorEval, { message: 'Uncaught SyntaxError' });
+
+  client.close();
+});
+
+test('pollUntil retries until ready, handles retryable errors, and respects timeout behavior', async () => {
+  let attempts = 0;
+  const readyResult = await pollUntil(
+    async () => {
+      attempts += 1;
+      return { attempt: attempts, ready: attempts >= 3 };
+    },
+    {
+      timeoutMs: 500,
+      intervalMs: 5,
+      isReady: (value) => value.ready,
+    },
+  );
+  assert.deepEqual(readyResult, { attempt: 3, ready: true });
+
+  let errorAttempts = 0;
+  const recovered = await pollUntil(
+    async () => {
+      errorAttempts += 1;
+      if (errorAttempts < 3) {
+        throw new Error('Execution context was destroyed during navigation');
+      }
+      return 'mounted';
+    },
+    {
+      timeoutMs: 500,
+      intervalMs: 5,
+      shouldRetryError: (error) => /context|navigation/i.test(error.message),
+      timeoutMessage: 'Timed out waiting for mount.',
+    },
+  );
+  assert.equal(recovered, 'mounted');
+  assert.equal(errorAttempts, 3);
+
+  let fatalAttempts = 0;
+  await assert.rejects(
+    pollUntil(
+      async () => {
+        fatalAttempts += 1;
+        throw new Error('Fatal evaluation error');
+      },
+      {
+        timeoutMs: 500,
+        intervalMs: 5,
+        shouldRetryError: (error) => /context|navigation/i.test(error.message),
+      },
+    ),
+    { message: 'Fatal evaluation error' },
+  );
+  assert.equal(fatalAttempts, 1);
+
+  await assert.rejects(
+    pollUntil(() => false, {
+      timeoutMs: 25,
+      intervalMs: 5,
+      timeoutMessage: 'Zapia did not reach the expected page state.',
+    }),
+    { message: 'Zapia did not reach the expected page state.' },
+  );
+
+  let snapshotCount = 0;
+  const lastSnapshot = await pollUntil(
+    () => {
+      snapshotCount += 1;
+      return { ready: false, count: snapshotCount };
+    },
+    {
+      timeoutMs: 25,
+      intervalMs: 5,
+      isReady: (snapshot) => snapshot.ready,
+    },
+  );
+  assert.ok(snapshotCount >= 1);
+  assert.deepEqual(lastSnapshot, { ready: false, count: snapshotCount });
 });

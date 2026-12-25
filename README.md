@@ -15,6 +15,21 @@ A zero-dependency browser userscript for **Tampermonkey** and **Violentmonkey** 
 
 Updates are delivered automatically via `@updateURL` and `@downloadURL` pointing to `main` in this repository.
 
+### Verifying Releases
+
+Each published version (`vX.Y.Z`) also has an immutable [GitHub Release](https://github.com/luascfl/zapia_manager/releases) containing `zapia-manager.user.js`, a `SHA256SUMS` digest file, and signed SLSA build provenance attestations.
+
+After downloading `zapia-manager.user.js` and `SHA256SUMS` from a release, verify integrity and build origin:
+
+```sh
+# Verify the SHA-256 checksum
+sha256sum -c SHA256SUMS
+
+# Verify GitHub Actions build provenance attestations (requires GitHub CLI `gh`)
+gh attestation verify zapia-manager.user.js --repo luascfl/zapia_manager
+gh attestation verify SHA256SUMS --repo luascfl/zapia_manager
+```
+
 ## Features
 
 - **Integrated searchable chat catalogue**: Renders complete chat titles inside the native sidebar area while keeping Zapia's logo, primary navigation, and profile controls intact.
