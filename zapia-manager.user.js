@@ -7049,17 +7049,46 @@
   // A control over the open chat that applies the latest suggested title or id.
   // It appears just above the composer, on the right edge of the message column.
   // A dismissed suggestion stays hidden for this page session unless its target changes.
+  const TITLE_SUGGESTION_DEBOUNCE_MS = 1500;
   let chatIdButton = null;
   const dismissedChatIdSuggestions = new Set();
   let titleSuggestion = null;
+  let titleSuggestionVersion = 0;
   let suggestionRequestKey = '';
   let suggestionInFlight = false;
+  let suggestionDebounceTimer = null;
+  let suggestionDebounceKey = '';
+  let suggestionRoute = null;
+  let suggestionRequestSeq = 0;
+
+  function currentChatRoute(href = location.href) {
+    try {
+      const rawRoute = new URL(href).searchParams.get('pulsusNumber');
+      return isValidThreadId(rawRoute) ? rawRoute : null;
+    } catch {
+      return null;
+    }
+  }
+
+  function cancelTitleSuggestionDebounce() {
+    if (suggestionDebounceTimer !== null) {
+      window.clearTimeout(suggestionDebounceTimer);
+      ownedTimeouts.delete(suggestionDebounceTimer);
+      suggestionDebounceTimer = null;
+    }
+    suggestionDebounceKey = '';
+  }
+
+  lifetime.signal.addEventListener('abort', cancelTitleSuggestionDebounce, { once: true });
 
   // Reads the latest assistant messages through the API, because it keeps the markdown that
   // marks the suggested title and reaches messages that are scrolled out of view.
+  // Bypasses observedFetch via rawFetch so internal lookups do not trigger full IDB scans.
   async function fetchRecentAssistantTexts(threadId) {
+    const fetchFn = rawFetch ?? window.fetch;
+    if (typeof fetchFn !== 'function') throw new Error('Fetch unavailable.');
     const url = threadMessagesUrl(threadId, apiSession, { limit: '12' });
-    const response = await fetch(url, { signal: lifetime.signal });
+    const response = await fetchFn.call(window, url, { signal: lifetime.signal });
     if (!response.ok) throw new Error(`Zapia answered ${response.status}.`);
     const body = await response.json();
     return (body.messages ?? [])
@@ -7068,17 +7097,87 @@
       .map((message) => message.content);
   }
 
-  // One request per change of the visible messages; a failure waits for the next change.
-  function requestTitleSuggestion(route, signature) {
-    if (!isValidThreadId(route)) return;
-    const key = `${route}|${signature}`;
-    if (key === suggestionRequestKey || suggestionInFlight || !apiSession || !signature) return;
+  function dispatchTitleSuggestionFetch(route, key) {
+    const requestId = ++suggestionRequestSeq;
+    const startRoute = currentChatRoute();
     suggestionRequestKey = key;
     suggestionInFlight = true;
     fetchRecentAssistantTexts(route)
-      .then((texts) => { titleSuggestion = { route, title: latestTitleSuggestion(texts) }; })
+      .then((texts) => {
+        if (lifetime.signal.aborted || requestId !== suggestionRequestSeq) return;
+        const liveRoute = currentChatRoute();
+        if (
+          suggestionRoute !== route
+          || (liveRoute !== null && liveRoute !== route)
+          || (startRoute === route && liveRoute !== route)
+        ) {
+          return;
+        }
+        titleSuggestion = { route, title: latestTitleSuggestion(texts) };
+        titleSuggestionVersion += 1;
+      })
       .catch(() => {})
-      .finally(() => { suggestionInFlight = false; });
+      .finally(() => {
+        if (requestId === suggestionRequestSeq) suggestionInFlight = false;
+      });
+  }
+
+  // Immediate on first open of a non-streaming route; debounced on subsequent signature
+  // changes and gated while assistant streaming is pending for the route.
+  function requestTitleSuggestion(route, signature) {
+    if (!isValidThreadId(route)) return;
+    if (route !== suggestionRoute) {
+      cancelTitleSuggestionDebounce();
+      suggestionRoute = route;
+    }
+    if (!apiSession || !signature) {
+      cancelTitleSuggestionDebounce();
+      return;
+    }
+    if (pendingThreadIds.has(route)) {
+      cancelTitleSuggestionDebounce();
+      return;
+    }
+    const key = `${route}|${signature}`;
+    if (key === suggestionRequestKey) {
+      cancelTitleSuggestionDebounce();
+      return;
+    }
+
+    const isInitialLookup = titleSuggestion?.route !== route
+      && !suggestionRequestKey.startsWith(`${route}|`);
+    if (isInitialLookup) {
+      if (suggestionInFlight && suggestionRequestKey.startsWith(`${route}|`)) return;
+      cancelTitleSuggestionDebounce();
+      dispatchTitleSuggestionFetch(route, key);
+      return;
+    }
+
+    if (key === suggestionDebounceKey && suggestionDebounceTimer !== null) return;
+    cancelTitleSuggestionDebounce();
+    suggestionDebounceKey = key;
+    const scheduleDebouncedFetch = () => {
+      suggestionDebounceTimer = later(() => {
+        suggestionDebounceTimer = null;
+        if (
+          lifetime.signal.aborted
+          || suggestionRoute !== route
+          || pendingThreadIds.has(route)
+          || !apiSession
+          || key === suggestionRequestKey
+        ) {
+          suggestionDebounceKey = '';
+          return;
+        }
+        if (suggestionInFlight && suggestionRequestKey.startsWith(`${route}|`)) {
+          scheduleDebouncedFetch();
+          return;
+        }
+        suggestionDebounceKey = '';
+        dispatchTitleSuggestionFetch(route, key);
+      }, TITLE_SUGGESTION_DEBOUNCE_MS);
+    };
+    scheduleDebouncedFetch();
   }
 
   function removeChatIdButton() {
@@ -7182,6 +7281,8 @@
   function applyChatIdButtonPlan(plan) {
     if (!plan || lifetime.signal.aborted) return;
     if (plan.remove) {
+      cancelTitleSuggestionDebounce();
+      if (currentChatRoute() !== suggestionRoute) suggestionRoute = null;
       removeChatIdButton();
       return;
     }
@@ -7195,6 +7296,9 @@
     } = plan;
     if (route) {
       requestTitleSuggestion(route, signature);
+    } else {
+      cancelTitleSuggestionDebounce();
+      suggestionRoute = null;
     }
     const suggested = titleSuggestion?.route === route && titleSuggestion.title
       && !sameChatTitle(title, titleSuggestion.title) ? titleSuggestion.title : null;
@@ -12642,6 +12746,14 @@
     const seen = new Set();
     let before = null;
     const activeSignal = signal ?? lifetime.signal;
+    const fetchFn = rawFetch ?? window.fetch;
+    if (typeof fetchFn !== 'function') {
+      throw createCodedError(
+        'MESSAGES_NETWORK_ERROR',
+        'Fetch is unavailable for a selected chat.',
+        { threadId },
+      );
+    }
 
     for (;;) {
       if (activeSignal.aborted) {
@@ -12650,7 +12762,7 @@
       onPage?.(pages.length + 1);
       const url = threadMessagesUrl(threadId, apiSession, { limit: '100', before });
 
-      const response = await fetch(url, { signal: activeSignal });
+      const response = await fetchFn.call(window, url, { signal: activeSignal });
       if (response.status === 401 || response.status === 403) {
         apiSession = null;
         throw createCodedError(
@@ -13108,6 +13220,7 @@
       copyProgress,
       copyState ? '1' : '0',
       activeRowAction?.chatId ?? '',
+      titleSuggestionVersion,
     ].join('\x1f');
   }
 
