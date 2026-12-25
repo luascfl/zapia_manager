@@ -13245,3 +13245,485 @@ test('openCatalogueChat displays localized progress banner text for named and un
     env.sandbox.__zapiaManager.dispose();
   }
 });
+
+test('deleteSelectedChats Resume after selection change targets only original remaining and failed chats with confirmChatDeletion', async () => {
+  const chats = [
+    { id: 'c1', threadId: 't1', title: 'Alpha', pinned: false },
+    { id: 'c2', threadId: 't2', title: 'Beta', pinned: false },
+    { id: 'c3', threadId: 't3', title: 'Gamma', pinned: false },
+    { id: 'c4', threadId: 't4', title: 'Delta', pinned: false },
+    { id: 'c5', threadId: 't5', title: 'Epsilon', pinned: false },
+  ];
+  const env = bootUserscriptHarness(chats, {
+    setupDom: (doc) => { doc.documentElement.lang = 'en-US'; },
+    transformSource: (source) => source
+      .replace(
+        'async function confirmChatDeletion(titles, options = {}) {',
+        `async function confirmChatDeletion(titles, options = {}) {
+          if (typeof window.__batchRecoveryTest?.onConfirm === 'function') {
+            return window.__batchRecoveryTest.onConfirm([...titles]);
+          }`,
+      )
+      .replace(
+        'async function rediscoverAndDelete(id) {',
+        `async function rediscoverAndDelete(id) {
+          if (typeof window.__batchRecoveryTest?.onDelete === 'function') {
+            return window.__batchRecoveryTest.onDelete(id);
+          }`,
+      )
+      .replace(
+        'window.__zapiaManager = Object.freeze({',
+        `window.__batchRecoveryTest = {
+          deleteSelectedChats,
+          cancelActiveOperation,
+          selectedChatIds,
+          onConfirm: null,
+          onDelete: null,
+          getActiveToasts: () => [...document.querySelectorAll('.zapia-manager-toast')],
+        };
+        window.__zapiaManager = Object.freeze({`,
+      ),
+  });
+
+  try {
+    const hooks = env.sandbox.__batchRecoveryTest;
+    const confirmCalls = [];
+    const deletedCalls = [];
+    let failBetaOnce = true;
+
+    hooks.onConfirm = async (titles) => {
+      confirmCalls.push([...titles]);
+      return true;
+    };
+
+    let betaStartedResolve = null;
+    const betaStarted = new Promise((resolve) => { betaStartedResolve = resolve; });
+    let releaseBeta = null;
+
+    hooks.onDelete = async (id) => {
+      deletedCalls.push(id);
+      if (id === 'c2' && failBetaOnce) {
+        failBetaOnce = false;
+        betaStartedResolve();
+        await new Promise((resolve) => { releaseBeta = resolve; });
+        throw new Error('Temporary failure on Beta');
+      }
+    };
+
+    for (const id of ['c1', 'c2', 'c3', 'c4']) hooks.selectedChatIds.add(id);
+
+    const deletePromise = hooks.deleteSelectedChats();
+    await betaStarted;
+    hooks.cancelActiveOperation();
+    releaseBeta();
+    await deletePromise;
+
+    assert.deepEqual(confirmCalls, [['Alpha', 'Beta', 'Gamma', 'Delta']]);
+    assert.deepEqual(deletedCalls, ['c1', 'c2']);
+
+    // User changes selection to an unrelated chat before clicking Resume on the lingering toast.
+    hooks.selectedChatIds.clear();
+    hooks.selectedChatIds.add('c5');
+
+    const toasts = hooks.getActiveToasts();
+    const cancelToast = toasts[toasts.length - 1];
+    const resumeBtn = [...cancelToast.querySelectorAll('button')].find(
+      (btn) => btn.textContent === 'Resume',
+    );
+    assert.ok(resumeBtn, 'Expected Resume button on canceled delete toast');
+
+    resumeBtn.click();
+    await new Promise((resolve) => setTimeout(resolve, 20));
+
+    // Resume must prompt confirmChatDeletion with only the failed + unprocessed original chats.
+    assert.deepEqual(confirmCalls, [
+      ['Alpha', 'Beta', 'Gamma', 'Delta'],
+      ['Beta', 'Gamma', 'Delta'],
+    ]);
+    assert.deepEqual(deletedCalls, ['c1', 'c2', 'c2', 'c3', 'c4']);
+    // Unrelated selected chat c5 must never be deleted or deselected.
+    assert.deepEqual([...hooks.selectedChatIds], ['c5']);
+  } finally {
+    env.sandbox.__zapiaManager.dispose();
+  }
+});
+
+test('deleteSelectedChats Retry after clearing selection prompts confirmChatDeletion, respects decline, and blocks on NATIVE_DIALOG_OPEN', async () => {
+  const chats = [
+    { id: 'c1', threadId: 't1', title: 'Alpha', pinned: false },
+    { id: 'c2', threadId: 't2', title: 'Beta', pinned: false },
+    { id: 'c3', threadId: 't3', title: 'Gamma', pinned: false },
+  ];
+  const env = bootUserscriptHarness(chats, {
+    setupDom: (doc) => { doc.documentElement.lang = 'en-US'; },
+    transformSource: (source) => source
+      .replace(
+        'function nativeDeleteDialogOpen() {',
+        `function nativeDeleteDialogOpen() {
+          if (typeof window.__deleteRetryTest?.isNativeDialogOpen === 'function') {
+            return window.__deleteRetryTest.isNativeDialogOpen();
+          }`,
+      )
+      .replace(
+        'async function confirmChatDeletion(titles, options = {}) {',
+        `async function confirmChatDeletion(titles, options = {}) {
+          if (typeof window.__deleteRetryTest?.onConfirm === 'function') {
+            return window.__deleteRetryTest.onConfirm([...titles]);
+          }`,
+      )
+      .replace(
+        'async function rediscoverAndDelete(id) {',
+        `async function rediscoverAndDelete(id) {
+          if (typeof window.__deleteRetryTest?.onDelete === 'function') {
+            return window.__deleteRetryTest.onDelete(id);
+          }`,
+      )
+      .replace(
+        'window.__zapiaManager = Object.freeze({',
+        `window.__deleteRetryTest = {
+          deleteSelectedChats,
+          selectedChatIds,
+          isNativeDialogOpen: () => false,
+          onConfirm: null,
+          onDelete: null,
+          getActiveToasts: () => [...document.querySelectorAll('.zapia-manager-toast')],
+        };
+        window.__zapiaManager = Object.freeze({`,
+      ),
+  });
+
+  try {
+    const hooks = env.sandbox.__deleteRetryTest;
+    const confirmCalls = [];
+    const deletedCalls = [];
+    let shouldFailBeta = true;
+    let confirmResponse = true;
+
+    hooks.onConfirm = async (titles) => {
+      confirmCalls.push([...titles]);
+      return confirmResponse;
+    };
+    hooks.onDelete = async (id) => {
+      deletedCalls.push(id);
+      if (id === 'c2' && shouldFailBeta) {
+        throw new Error('Delete failed');
+      }
+    };
+
+    const triggerPartialFailure = async () => {
+      hooks.selectedChatIds.clear();
+      hooks.selectedChatIds.add('c1');
+      hooks.selectedChatIds.add('c2');
+      confirmResponse = true;
+      shouldFailBeta = true;
+      await hooks.deleteSelectedChats();
+      const retryBtn = hooks.getActiveToasts()
+        .flatMap((toastEl) => [...toastEl.querySelectorAll('button')])
+        .find((btn) => btn.textContent === 'Retry');
+      assert.ok(retryBtn, 'Expected Retry button on failed delete toast');
+      return retryBtn;
+    };
+
+    // 1. Declining confirmChatDeletion during Retry aborts cleanly without deleting.
+    const retryBtnDecline = await triggerPartialFailure();
+    hooks.selectedChatIds.clear();
+    confirmCalls.length = 0;
+    deletedCalls.length = 0;
+    confirmResponse = false;
+    shouldFailBeta = false;
+
+    retryBtnDecline.click();
+    await new Promise((resolve) => setTimeout(resolve, 20));
+
+    assert.deepEqual(confirmCalls, [['Beta']]);
+    assert.deepEqual(deletedCalls, []);
+
+    // 2. nativeDeleteDialogOpen() === true during Retry stops with NATIVE_DIALOG_OPEN before confirmation or deletion.
+    const retryBtnNative = await triggerPartialFailure();
+    hooks.selectedChatIds.clear();
+    confirmCalls.length = 0;
+    deletedCalls.length = 0;
+    hooks.isNativeDialogOpen = () => true;
+
+    retryBtnNative.click();
+    await new Promise((resolve) => setTimeout(resolve, 20));
+
+    assert.deepEqual(confirmCalls, []);
+    assert.deepEqual(deletedCalls, []);
+    const hasNativeErrorToast = hooks.getActiveToasts().some((toastEl) =>
+      toastEl.textContent.includes('Finish or cancel the open Zapia dialog before deleting another chat.'),
+    );
+    assert.ok(hasNativeErrorToast, 'Expected NATIVE_DIALOG_OPEN toast');
+    hooks.isNativeDialogOpen = () => false;
+
+    // 3. Approving confirmChatDeletion during Retry with cleared selection deletes only the original failed chat.
+    const retryBtnApprove = await triggerPartialFailure();
+    hooks.selectedChatIds.clear();
+    confirmCalls.length = 0;
+    deletedCalls.length = 0;
+    confirmResponse = true;
+    shouldFailBeta = false;
+
+    retryBtnApprove.click();
+    await new Promise((resolve) => setTimeout(resolve, 20));
+
+    assert.deepEqual(confirmCalls, [['Beta']]);
+    assert.deepEqual(deletedCalls, ['c2']);
+  } finally {
+    env.sandbox.__zapiaManager.dispose();
+  }
+});
+
+test('prefix batch Retry after clearing selection retries only failed chats and preserves unrelated selection', async () => {
+  const chats = [
+    { id: 'c1', threadId: 't1', title: 'Alpha', pinned: false },
+    { id: 'c2', threadId: 't2', title: 'Beta', pinned: false },
+    { id: 'c3', threadId: 't3', title: 'Gamma', pinned: false },
+    { id: 'c4', threadId: 't4', title: 'Delta', pinned: false },
+  ];
+  const env = bootUserscriptHarness(chats, {
+    setupDom: (doc) => { doc.documentElement.lang = 'en-US'; },
+    transformSource: (source) => source.replace(
+      'window.__zapiaManager = Object.freeze({',
+      `window.__prefixRetryTest = {
+        runBatchAction,
+        selectedChatIds,
+        getActiveToasts: () => [...document.querySelectorAll('.zapia-manager-toast')],
+      };
+      window.__zapiaManager = Object.freeze({`,
+    ),
+  });
+
+  try {
+    const hooks = env.sandbox.__prefixRetryTest;
+    const attempts = [];
+    let firstPass = true;
+
+    for (const id of ['c1', 'c2', 'c3']) hooks.selectedChatIds.add(id);
+
+    await hooks.runBatchAction('Prefixing', 'Prefixed', async (id) => {
+      attempts.push(id);
+      if (firstPass && (id === 'c2' || id === 'c3')) {
+        throw new Error(`Prefix failed for ${id}`);
+      }
+    });
+    firstPass = false;
+    assert.deepEqual(attempts, ['c1', 'c2', 'c3']);
+
+    // Clear original selection and select an unrelated chat.
+    hooks.selectedChatIds.clear();
+    hooks.selectedChatIds.add('c4');
+
+    const failToast = hooks.getActiveToasts().at(-1);
+    const retryBtn = [...failToast.querySelectorAll('button')].find(
+      (btn) => btn.textContent === 'Retry',
+    );
+    assert.ok(retryBtn, 'Expected Retry button on prefix failure toast');
+
+    retryBtn.click();
+    await new Promise((resolve) => setTimeout(resolve, 20));
+
+    assert.deepEqual(attempts, ['c1', 'c2', 'c3', 'c2', 'c3']);
+    assert.deepEqual([...hooks.selectedChatIds], ['c4']);
+  } finally {
+    env.sandbox.__zapiaManager.dispose();
+  }
+});
+
+test('Resume and Retry fail gracefully when all captured targets were removed from knownChats without touching unrelated chats', async () => {
+  const chats = [
+    { id: 'c1', threadId: 't1', title: 'Alpha', pinned: false },
+    { id: 'c2', threadId: 't2', title: 'Beta', pinned: false },
+    { id: 'c3', threadId: 't3', title: 'Gamma', pinned: false },
+  ];
+  const env = bootUserscriptHarness(chats, {
+    setupDom: (doc) => { doc.documentElement.lang = 'en-US'; },
+    transformSource: (source) => source.replace(
+      'window.__zapiaManager = Object.freeze({',
+      `window.__missingTargetTest = {
+        runBatchAction,
+        cancelActiveOperation,
+        selectedChatIds,
+        removeKnownChat: (id) => setKnownChats(withoutChatId(knownChats, id)),
+        getActiveToasts: () => [...document.querySelectorAll('.zapia-manager-toast')],
+        getNotifications: () => notificationCenter.getHistory(),
+      };
+      window.__zapiaManager = Object.freeze({`,
+    ),
+  });
+
+  try {
+    const hooks = env.sandbox.__missingTargetTest;
+    const processed = [];
+    let preflightCalls = 0;
+
+    // 1. Resume when remaining target c2 is removed from knownChats.
+    hooks.selectedChatIds.add('c1');
+    hooks.selectedChatIds.add('c2');
+    let startedResolve = null;
+    const started = new Promise((resolve) => { startedResolve = resolve; });
+    let release = null;
+
+    const batchPromise = hooks.runBatchAction(
+      'Deleting',
+      'Deleted',
+      async (id) => {
+        processed.push(id);
+        if (id === 'c1') {
+          startedResolve();
+          await new Promise((resolve) => { release = resolve; });
+        }
+      },
+      {
+        preflight: async () => {
+          preflightCalls += 1;
+          return true;
+        },
+      },
+    );
+
+    await started;
+    hooks.cancelActiveOperation();
+    release();
+    await batchPromise;
+
+    assert.deepEqual(processed, ['c1']);
+    assert.equal(preflightCalls, 1);
+
+    // Remove c2 from knownChats and select unrelated c3.
+    hooks.removeKnownChat('c2');
+    hooks.selectedChatIds.clear();
+    hooks.selectedChatIds.add('c3');
+
+    const resumeBtn = hooks.getActiveToasts()
+      .flatMap((toastEl) => [...toastEl.querySelectorAll('button')])
+      .find((btn) => btn.textContent === 'Resume');
+    assert.ok(resumeBtn, 'Expected Resume button');
+
+    resumeBtn.click();
+    await new Promise((resolve) => setTimeout(resolve, 20));
+
+    assert.deepEqual(processed, ['c1']);
+    assert.equal(preflightCalls, 1);
+    assert.deepEqual([...hooks.selectedChatIds], ['c3']);
+    assert.ok(
+      hooks.getActiveToasts().some((toastEl) =>
+        toastEl.textContent.includes('None of the selected chats were found in the current Zapia chat list.'),
+      ),
+    );
+
+    // 2. Retry when failed target c1 is removed from knownChats.
+    hooks.selectedChatIds.clear();
+    hooks.selectedChatIds.add('c1');
+    await hooks.runBatchAction(
+      'Deleting',
+      'Deleted',
+      async (id) => {
+        processed.push(id);
+        throw new Error('Delete failed');
+      },
+      {
+        preflight: async () => {
+          preflightCalls += 1;
+          return true;
+        },
+      },
+    );
+    assert.equal(preflightCalls, 2);
+
+    hooks.removeKnownChat('c1');
+    hooks.selectedChatIds.clear();
+    hooks.selectedChatIds.add('c3');
+
+    const retryBtn = hooks.getActiveToasts()
+      .flatMap((toastEl) => [...toastEl.querySelectorAll('button')])
+      .find((btn) => btn.textContent === 'Retry');
+    assert.ok(retryBtn, 'Expected Retry button');
+
+    const notFoundBeforeRetry = hooks.getNotifications().filter((entry) =>
+      entry.message.includes('None of the selected chats were found in the current Zapia chat list.'),
+    ).length;
+
+    retryBtn.click();
+    await new Promise((resolve) => setTimeout(resolve, 20));
+
+    assert.deepEqual(processed, ['c1', 'c1']);
+    assert.equal(preflightCalls, 2);
+    assert.deepEqual([...hooks.selectedChatIds], ['c3']);
+    const notFoundAfterRetry = hooks.getNotifications().filter((entry) =>
+      entry.message.includes('None of the selected chats were found in the current Zapia chat list.'),
+    ).length;
+    assert.equal(notFoundAfterRetry, notFoundBeforeRetry + 1);
+  } finally {
+    env.sandbox.__zapiaManager.dispose();
+  }
+});
+
+test('batch Copy diagnostic catches clipboard write failure and shows localized toast.diagnosticCopyFailed in en and pt-BR', async () => {
+  for (const [locale, expectedButton, expectedError] of [
+    ['en', 'Copy diagnostic', 'Could not copy diagnostic report.'],
+    ['pt-BR', 'Copiar diagnóstico', 'Não foi possível copiar o relatório de diagnóstico.'],
+  ]) {
+    const chats = [
+      { id: 'c1', threadId: 't1', title: 'Alpha', pinned: false },
+    ];
+    const env = bootUserscriptHarness(chats, {
+      initialLocalStorage: {
+        zapia_manager_preferences_v1: JSON.stringify({
+          locale,
+          prefixes: ['✔', '🟡'],
+          shortcuts: {
+            'prefix-check': { altKey: true, shiftKey: false, ctrlKey: false, metaKey: false, code: 'KeyC' },
+            'prefix-yellow': { altKey: true, shiftKey: false, ctrlKey: false, metaKey: false, code: 'KeyY' },
+            delete: { altKey: true, shiftKey: false, ctrlKey: false, metaKey: false, code: 'KeyX' },
+          },
+        }),
+      },
+      setupDom: (doc) => {
+        doc.execCommand = () => false;
+      },
+      transformSource: (source) => source.replace(
+        'window.__zapiaManager = Object.freeze({',
+        `window.__diagCopyTest = {
+          runBatchAction,
+          selectedChatIds,
+          getActiveToasts: () => [...document.querySelectorAll('.zapia-manager-toast')],
+        };
+        window.__zapiaManager = Object.freeze({`,
+      ),
+    });
+
+    try {
+      env.sandbox.navigator.clipboard = {
+        writeText: async () => {
+          throw new Error('Clipboard permission denied');
+        },
+      };
+
+      const hooks = env.sandbox.__diagCopyTest;
+      hooks.selectedChatIds.add('c1');
+
+      await hooks.runBatchAction('Prefixing', 'Prefixed', async () => {
+        throw new Error('Worker failure');
+      });
+
+      const copyBtn = hooks.getActiveToasts()
+        .flatMap((toastEl) => [...toastEl.querySelectorAll('button')])
+        .find((btn) => btn.textContent === expectedButton);
+      assert.ok(copyBtn, `Expected ${expectedButton} button in ${locale}`);
+
+      copyBtn.click();
+      await new Promise((resolve) => setTimeout(resolve, 20));
+
+      const hasExpectedError = hooks.getActiveToasts().some((toastEl) =>
+        toastEl.textContent.includes(expectedError),
+      );
+      assert.ok(
+        hasExpectedError,
+        `Expected localized diagnostic copy failure toast "${expectedError}" in ${locale}`,
+      );
+    } finally {
+      env.sandbox.__zapiaManager.dispose();
+    }
+  }
+});

@@ -4972,6 +4972,8 @@
     removeStaleThreadsFromCacheWithDb,
     bytesToBase64,
     base64ToBytes,
+    formatBackupSize,
+    formatBackupTimestamp,
     inspectStaleThreadBackup,
     clearStaleThreadBackup,
     restoreStaleThreadsToCacheWithDb,
@@ -8715,27 +8717,74 @@
     };
   }
 
-  // Runs one action per selected chat. A failure on one chat is recorded and the rest still
-  // run; failed chats stay selected so the action can be retried on just those.
-  async function runBatchAction(verb, pastTense, worker) {
-    queueFromSelection();
-    if (!deletionQueue.length) {
-      throw createCodedError('NO_CHATS_SELECTED', 'Select at least one chat.');
+  // Runs one action per target chat. Explicit targetIds resolve against knownChats; otherwise the
+  // live selection is queued. A failure on one chat is recorded and the rest still run; failed
+  // chats stay selected and recovery toasts carry the exact remaining or failed IDs plus preflight.
+  async function runBatchAction(verb, pastTense, worker, options = {}) {
+    const preflight = typeof options?.preflight === 'function' ? options.preflight : null;
+    const hasExplicitTargets = Array.isArray(options?.targetIds);
+    const chatById = new Map(knownChats.map((chat) => [chat.id, chat]));
+    let targetChats;
+
+    if (hasExplicitTargets) {
+      const seenTargetIds = new Set();
+      targetChats = [];
+      for (const id of options.targetIds) {
+        if (seenTargetIds.has(id)) continue;
+        seenTargetIds.add(id);
+        const chat = chatById.get(id);
+        if (chat) targetChats.push(chat);
+      }
+      if (!targetChats.length) {
+        throw createCodedError(
+          'SELECTED_CHATS_NOT_FOUND',
+          'None of the original target chats were found in the current Zapia chat list.',
+        );
+      }
+    } else {
+      queueFromSelection();
+      if (!deletionQueue.length) {
+        throw createCodedError('NO_CHATS_SELECTED', 'Select at least one chat.');
+      }
+      targetChats = deletionQueue
+        .map((id) => chatById.get(id))
+        .filter(Boolean);
+      if (!targetChats.length) {
+        deletionQueue = [];
+        throw createCodedError('NO_CHATS_SELECTED', 'Select at least one chat.');
+      }
     }
-    const ids = [...deletionQueue];
+
+    const ids = targetChats.map((chat) => chat.id);
+    deletionQueue = [...ids];
+
+    if (preflight) {
+      let allowed;
+      try {
+        allowed = await preflight(targetChats);
+      } catch (error) {
+        deletionQueue = [];
+        throw error;
+      }
+      if (allowed === false) {
+        deletionQueue = [];
+        return;
+      }
+    }
+
     const threadIdByChatId = new Map();
     const affectedThreadIds = [];
-    for (const id of ids) {
-      const chat = knownChats.find((candidate) => candidate.id === id);
-      const threadId = chat?.threadId ?? (chat ? threadIdsForTitle(chat.title)[0] : null);
+    for (const chat of targetChats) {
+      const threadId = chat.threadId ?? threadIdsForTitle(chat.title)[0] ?? null;
       if (threadId) {
-        threadIdByChatId.set(id, threadId);
+        threadIdByChatId.set(chat.id, threadId);
         affectedThreadIds.push(threadId);
       }
     }
     const { controller: batchController, cleanup } = createLinkedAbortController();
     batchAbortController = batchController;
     const failed = [];
+    const completedIds = new Set();
     const completedThreadIds = [];
     let done = 0;
     let canceled = false;
@@ -8756,6 +8805,7 @@
             try {
               await worker(id);
               selectedChatIds.delete(id);
+              completedIds.add(id);
               done += 1;
               const threadId = threadIdByChatId.get(id);
               if (threadId) completedThreadIds.push(threadId);
@@ -8803,6 +8853,8 @@
     }
     const locale = activeLocale();
     const remaining = Math.max(0, ids.length - done - failed.length);
+    const resumeIds = ids.filter((id) => !completedIds.has(id));
+    const retryIds = failed.map((item) => item.id);
     const result = summarizeBatch(pastTense, ids.length, done, failed, locale, { canceled });
     const actions = [];
     if (canceled && remaining > 0) {
@@ -8811,7 +8863,10 @@
         title: t('batch.resumeTooltip', {}, locale),
         tone: 'info',
         dismissOnClick: true,
-        onClick: () => runBatchAction(verb, pastTense, worker),
+        onClick: () => runBatchAction(verb, pastTense, worker, {
+          targetIds: resumeIds,
+          preflight,
+        }),
       });
     } else if (failed.length) {
       actions.push({
@@ -8819,7 +8874,10 @@
         title: t('batch.retryTooltip', { verb: verb.toLowerCase() }, locale),
         tone: 'warning',
         dismissOnClick: true,
-        onClick: () => runBatchAction(verb, pastTense, worker),
+        onClick: () => runBatchAction(verb, pastTense, worker, {
+          targetIds: retryIds,
+          preflight,
+        }),
       });
     }
     if (failed.length) {
@@ -8836,8 +8894,12 @@
             currentUrl: location.href,
             userAgent: navigator.userAgent,
           };
-          await writeClipboardText(JSON.stringify(report, null, 2));
-          toast(t('toast.diagnosticCopied'), 'info');
+          try {
+            await writeClipboardText(JSON.stringify(report, null, 2));
+            toast(t('toast.diagnosticCopied'), 'info');
+          } catch {
+            toast(t('toast.diagnosticCopyFailed'), 'error');
+          }
         },
       });
     }
@@ -8863,6 +8925,16 @@
   }
 
   async function deleteSelectedChats() {
+    const confirmDeleteBatch = async (targetChats) => {
+      if (nativeDeleteDialogOpen()) {
+        throw createCodedError(
+          'NATIVE_DIALOG_OPEN',
+          'Finish or cancel the native Zapia dialog before deleting another chat.',
+        );
+      }
+      return confirmChatDeletion(targetChats.map((chat) => chat.title));
+    };
+
     if (nativeDeleteDialogOpen()) {
       throw createCodedError(
         'NATIVE_DIALOG_OPEN',
@@ -8870,17 +8942,11 @@
       );
     }
 
-    const chats = selectedChats(knownChats, selectedChatIds);
-    if (!chats.length) {
-      throw createCodedError('NO_CHATS_SELECTED', 'Select at least one chat.');
-    }
-    const confirmed = await confirmChatDeletion(chats.map((chat) => chat.title));
-    if (!confirmed) return;
-
     await runBatchAction(
       t('batch.verbDeleting'),
       t('batch.pastDeleted'),
       rediscoverAndDelete,
+      { preflight: confirmDeleteBatch },
     );
   }
 
