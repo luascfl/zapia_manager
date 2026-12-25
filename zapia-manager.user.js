@@ -647,23 +647,68 @@
     return normalizeLocaleTag(raw);
   }
 
+  let hostLangCache = null;
+  let layoutGeometryObserver = null;
+  let semanticsRevision = 0;
+
   function resolveLocale(preference, hostLang, browserLang) {
     const normalizedPreference = normalizeLocalePreference(preference);
     if (normalizedPreference === 'pt-BR' || normalizedPreference === 'en') return normalizedPreference;
     return normalizeLocaleTag(hostLang) ?? normalizeLocaleTag(browserLang) ?? 'en';
   }
 
+  function isMatchingHostNavigationNode(node, locale) {
+    if (!node || !node.isConnected) return false;
+    const lowerSet = NAVIGATION_CONTAINER_LOWER_BY_LOCALE[locale];
+    if (!lowerSet) return false;
+    const ariaLabel = normalizeSpace(node.getAttribute?.('aria-label') || '');
+    return Boolean(ariaLabel) && lowerSet.has(ariaLabel.toLowerCase());
+  }
+
   function detectHostLang(doc = typeof document !== 'undefined' ? document : null) {
     if (!doc) return null;
     const docLang = normalizeLocaleTag(doc.documentElement?.lang || doc.documentElement?.getAttribute?.('lang'));
-    if (docLang === 'pt-BR') return 'pt-BR';
-    for (const locale of ['pt-BR', 'en']) {
-      if (findHostNavigationByLocale(locale, null, doc)) return locale;
+    const canUseCache = typeof document !== 'undefined' && doc === document && Boolean(layoutGeometryObserver);
+    if (docLang === 'pt-BR') {
+      if (canUseCache) hostLangCache = null;
+      return 'pt-BR';
     }
-    return docLang;
+    if (
+      canUseCache
+      && hostLangCache
+      && hostLangCache.docLang === docLang
+      && hostLangCache.revision === semanticsRevision
+    ) {
+      if (!hostLangCache.navNode || isMatchingHostNavigationNode(hostLangCache.navNode, hostLangCache.locale)) {
+        return hostLangCache.locale;
+      }
+    }
+    let matchedLocale = null;
+    let matchedNavNode = null;
+    for (const locale of ['pt-BR', 'en']) {
+      const navNode = findHostNavigationByLocale(locale, null, doc);
+      if (navNode) {
+        matchedLocale = locale;
+        matchedNavNode = navNode;
+        break;
+      }
+    }
+    const resolved = matchedLocale ?? docLang;
+    if (canUseCache) {
+      hostLangCache = {
+        docLang,
+        revision: semanticsRevision,
+        locale: resolved,
+        navNode: matchedNavNode,
+      };
+    }
+    return resolved;
   }
 
   function activeLocale(doc = typeof document !== 'undefined' ? document : null) {
+    if (preferences.locale === 'pt-BR' || preferences.locale === 'en') {
+      return preferences.locale;
+    }
     const browserLang = typeof navigator !== 'undefined' ? navigator.language : '';
     return resolveLocale(preferences.locale, detectHostLang(doc), browserLang);
   }
@@ -5117,9 +5162,7 @@
   let sidebarWheelGuardAttached = false;
   let sidebarViewportRefreshFrameId = null;
   let pendingChatInfoTitleHit = null;
-  let layoutGeometryObserver = null;
   let syncLoopTimer = null;
-  let semanticsRevision = 0;
   let chatIdButtonPlanCache = null;
   let lastSyncLoopKey = null;
   let lastSyncActiveTabTitle = '';
@@ -5154,6 +5197,7 @@
       chatIdButtonPlanCache = null;
     }
     if (scope === 'all' || scope === 'sidebar') {
+      hostLangCache = null;
       clearSidebarGeometryCache();
     }
     if (scope === 'all' || scope === 'composer') {
@@ -5607,6 +5651,9 @@
       const scope = classifyMutationBatch(mutations);
       if (scope.bumpSemantics || scope.invalidateSidebar || scope.invalidateComposer || scope.invalidateChatInfoTitle) {
         semanticsRevision += 1;
+        if (scope.bumpSemantics || scope.invalidateSidebar || scope.invalidateSidebarHard) {
+          hostLangCache = null;
+        }
         if (scope.invalidateSidebarHard) {
           clearSidebarGeometryCache();
         } else if (scope.invalidateSidebar) {
@@ -5654,6 +5701,7 @@
     lastPointerX = null;
     lastPointerY = null;
     layoutGeometryObserver = null;
+    hostLangCache = null;
     invalidateLayoutGeometryCache('all');
     lastSyncLoopKey = null;
     lastSyncActiveTabTitle = '';
@@ -9514,7 +9562,7 @@
   }
 
   function syncRowWorkingState(record, isWorking) {
-    const workingLabel = activeRowAction?.rowLabel || t('rowAction.working');
+    const workingLabel = isWorking ? (activeRowAction?.rowLabel || t('rowAction.working')) : null;
     if (record.working === isWorking && (!isWorking || record.statusEl?.textContent === workingLabel)) {
       return;
     }

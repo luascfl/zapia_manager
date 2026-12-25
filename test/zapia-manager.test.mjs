@@ -14310,3 +14310,321 @@ test('batch Copy diagnostic catches clipboard write failure and shows localized 
     }
   }
 });
+
+test('activeLocale short-circuits explicit en and pt-BR preferences with zero document.querySelector calls', () => {
+  const validPrefs = (locale) => JSON.stringify({
+    locale,
+    prefixes: ['✔', '🟡'],
+    view: { prioritizeAgents: false, prioritizeIds: false, hideCompleted: false, onlyUnprefixed: false, pauseAnimations: false },
+    panel: { minimized: false },
+    copy: { includeActivity: false },
+    notifications: { autoHideInfo: true },
+    hiddenChats: [],
+    shortcuts: {
+      'prefix-check': { altKey: true, shiftKey: false, ctrlKey: false, metaKey: false, code: 'KeyC' },
+      'prefix-yellow': { altKey: true, shiftKey: false, ctrlKey: false, metaKey: false, code: 'KeyY' },
+      delete: { altKey: true, shiftKey: false, ctrlKey: false, metaKey: false, code: 'KeyX' },
+    },
+  });
+
+  for (const explicitLocale of ['en', 'pt-BR']) {
+    let querySelectorCalls = 0;
+    const env = createUserscriptVmHarness({
+      defaultRect: { left: 0, top: 0, right: 280, bottom: 768, width: 280, height: 768 },
+      localStorageEntries: {
+        zapia_manager_preferences_v1: validPrefs(explicitLocale),
+      },
+      hooks: {
+        onQuerySelector: () => {
+          querySelectorCalls += 1;
+        },
+      },
+      setupDom: ({ document }) => {
+        document.documentElement.lang = '';
+        const nav = document.createElement('flt-semantics');
+        nav.setAttribute('aria-label', explicitLocale === 'en' ? 'Menu de navegação' : 'Navigation menu');
+        document.body.appendChild(nav);
+      },
+      transformSource: (src) => src.replace(
+        'dispose: disposeRuntime,',
+        `dispose: disposeRuntime,
+        __localeApi: () => ({
+          activeLocale,
+          detectHostLang,
+        }),`,
+      ),
+    });
+
+    try {
+      const api = env.window.__zapiaManager.__localeApi();
+      querySelectorCalls = 0;
+      assert.equal(api.activeLocale(), explicitLocale);
+      assert.equal(api.activeLocale(env.document), explicitLocale);
+      assert.equal(querySelectorCalls, 0, `explicit locale ${explicitLocale} should not query document`);
+    } finally {
+      env.dispose();
+    }
+  }
+});
+
+test('detectHostLang caches live-document scans under auto locale and renders/reconciles 300 chats with at most 1 host scan', () => {
+  const chats = Array.from({ length: 300 }, (_, i) => ({
+    id: `chat-${i}`,
+    title: `Conversation ${i}`,
+    pinned: i < 5,
+    unread: i % 10 === 0 ? 1 : 0,
+    pending: false,
+  }));
+
+  let navQuerySelectors = 0;
+  let detectHostLangScans = 0;
+  const env = createUserscriptVmHarness({
+    defaultRect: { left: 0, top: 0, right: 280, bottom: 768, width: 280, height: 768 },
+    localStorageEntries: {
+      zapia_manager_preferences_v1: JSON.stringify({
+        locale: 'auto',
+        prefixes: ['✔', '🟡'],
+        view: { prioritizeAgents: false, prioritizeIds: false, hideCompleted: false, onlyUnprefixed: false, pauseAnimations: false },
+        panel: { minimized: false },
+        copy: { includeActivity: false },
+        notifications: { autoHideInfo: true },
+        hiddenChats: [],
+        shortcuts: {
+          'prefix-check': { altKey: true, shiftKey: false, ctrlKey: false, metaKey: false, code: 'KeyC' },
+          'prefix-yellow': { altKey: true, shiftKey: false, ctrlKey: false, metaKey: false, code: 'KeyY' },
+          delete: { altKey: true, shiftKey: false, ctrlKey: false, metaKey: false, code: 'KeyX' },
+        },
+      }),
+    },
+    sessionStorageEntries: {
+      zapia_manager_dev_snapshot: JSON.stringify({
+        chats,
+        filters: [],
+        selection: [],
+        sidebarTopOffset: 200,
+        activeCatalogueId: null,
+        activeCatalogueUrl: 'https://app.zapia.com/chat',
+        listScroll: 0,
+        complete: true,
+      }),
+    },
+    hooks: {
+      onQuerySelector: (sel) => {
+        if (String(sel).startsWith('flt-semantics[aria-label=')) {
+          navQuerySelectors += 1;
+        }
+      },
+    },
+    setupDom: ({ document }) => {
+      document.documentElement.lang = '';
+      const nav = document.createElement('flt-semantics');
+      nav.setAttribute('aria-label', 'Navigation menu');
+      document.body.appendChild(nav);
+    },
+    transformSource: (src) => src
+      .replace(
+        "for (const locale of ['pt-BR', 'en']) {\n      const navNode = findHostNavigationByLocale(locale, null, doc);",
+        "__onDetectHostLangScan(); for (const locale of ['pt-BR', 'en']) {\n      const navNode = findHostNavigationByLocale(locale, null, doc);",
+      )
+      .replace(
+        'dispose: disposeRuntime,',
+        `dispose: disposeRuntime,
+        __autoBenchApi: () => ({
+          prefLocale: preferences.locale,
+          reconcileOneRow: () => {
+            knownChats = knownChats.map((c, idx) => (
+              idx === 0 ? { ...c, title: c.title + ' updated' } : c
+            ));
+            chatListVersion += 1;
+            renderManagerPanel();
+          },
+          activeLocale,
+          rowCount: () => document.querySelectorAll('[data-chat-id]').length,
+        }),`,
+      ),
+    sandboxOverrides: {
+      __onDetectHostLangScan: () => { detectHostLangScans += 1; },
+    },
+  });
+
+  try {
+    const api = env.window.__zapiaManager.__autoBenchApi();
+    assert.equal(api.prefLocale, 'auto');
+    assert.equal(api.rowCount(), 300);
+    assert.equal(api.activeLocale(), 'en');
+    assert.ok(detectHostLangScans <= 1, `expected at most 1 detectHostLang DOM scan during initial render, got ${detectHostLangScans}`);
+
+    navQuerySelectors = 0;
+    detectHostLangScans = 0;
+    api.reconcileOneRow();
+    assert.equal(detectHostLangScans, 0, 'single-row reconcile under unchanged host DOM should reuse cached host language');
+    assert.equal(navQuerySelectors, 0, 'single-row reconcile should execute 0 nav querySelector scans');
+  } finally {
+    env.dispose();
+  }
+});
+
+test('detectHostLang invalidates on documentElement.lang change, nav aria-label mutation, disconnect, observer mutation, dispose, and synthetic doc', () => {
+  let navQuerySelectors = 0;
+  const env = createUserscriptVmHarness({
+    defaultRect: { left: 0, top: 0, right: 280, bottom: 768, width: 280, height: 768 },
+    hooks: {
+      onQuerySelector: (sel) => {
+        if (String(sel).startsWith('flt-semantics[aria-label=')) {
+          navQuerySelectors += 1;
+        }
+      },
+    },
+    setupDom: ({ document }) => {
+      document.documentElement.lang = '';
+    },
+    transformSource: (src) => src.replace(
+      'dispose: disposeRuntime,',
+      `dispose: disposeRuntime,
+      __cacheApi: () => ({
+        detectHostLang,
+        hasObserver: () => Boolean(layoutGeometryObserver),
+        hasCache: () => hostLangCache !== null,
+      }),`,
+    ),
+  });
+
+  try {
+    const api = env.window.__zapiaManager.__cacheApi();
+    assert.equal(api.hasObserver(), true);
+
+    // 1. Negative cache hit when no navigation node exists
+    navQuerySelectors = 0;
+    assert.equal(api.detectHostLang(), null);
+    assert.equal(navQuerySelectors, 5, 'initial miss should scan all 5 bilingual nav labels');
+    navQuerySelectors = 0;
+    assert.equal(api.detectHostLang(), null);
+    assert.equal(navQuerySelectors, 0, 'repeated call with unchanged DOM should hit negative cache');
+
+    // 2. Observer invalidation on adding a navigation node
+    const nav = env.document.createElement('flt-semantics');
+    nav.setAttribute('aria-label', 'Navigation menu');
+    env.document.body.appendChild(nav);
+    const geometryObserver = env.observers.find((obs) => obs.target === env.document.documentElement);
+    assert.ok(geometryObserver, 'layoutGeometryObserver should observe documentElement');
+    geometryObserver.cb([{
+      type: 'childList',
+      target: env.document.body,
+      addedNodes: [nav],
+      removedNodes: [],
+    }]);
+    assert.equal(api.hasCache(), false, 'observer bumpSemantics should clear hostLangCache');
+
+    navQuerySelectors = 0;
+    assert.equal(api.detectHostLang(), 'en');
+    assert.equal(navQuerySelectors, 2, 'should scan pt-BR (1) then first en label (1)');
+    navQuerySelectors = 0;
+    assert.equal(api.detectHostLang(), 'en');
+    assert.equal(navQuerySelectors, 0, 'subsequent call should hit positive cache');
+
+    // 3. Synchronous aria-label mutation without observer delivery still invalidates via cached node validation
+    nav.setAttribute('aria-label', 'Menu de navegação');
+    navQuerySelectors = 0;
+    assert.equal(api.detectHostLang(), 'pt-BR');
+    assert.equal(navQuerySelectors, 1, 'changed aria-label should force re-scan and match pt-BR');
+    navQuerySelectors = 0;
+    assert.equal(api.detectHostLang(), 'pt-BR');
+    assert.equal(navQuerySelectors, 0, 'updated pt-BR nav node should now be cached');
+
+    // 4. Observer aria-label mutation invalidation
+    nav.setAttribute('aria-label', 'Navigation menu');
+    geometryObserver.cb([{
+      type: 'attributes',
+      attributeName: 'aria-label',
+      target: nav,
+    }]);
+    assert.equal(api.hasCache(), false);
+    assert.equal(api.detectHostLang(), 'en');
+
+    // 5. Disconnecting cached navigation node invalidates via isConnected check
+    nav.remove();
+    navQuerySelectors = 0;
+    assert.equal(api.detectHostLang(), null);
+    assert.equal(navQuerySelectors, 5, 'disconnected cached nav node should trigger re-scan');
+
+    // 6. Changing documentElement.lang updates result immediately
+    env.document.documentElement.lang = 'en-US';
+    navQuerySelectors = 0;
+    assert.equal(api.detectHostLang(), 'en');
+    assert.equal(navQuerySelectors, 5);
+    env.document.documentElement.lang = 'pt-BR';
+    navQuerySelectors = 0;
+    assert.equal(api.detectHostLang(), 'pt-BR');
+    assert.equal(navQuerySelectors, 0, 'pt-BR documentElement.lang short-circuits without DOM queries');
+
+    // 7. Synthetic document bypasses live-document cache deterministically
+    let syntheticQueries = 0;
+    const syntheticDoc = {
+      documentElement: { lang: '', getAttribute: () => '' },
+      querySelector: (sel) => {
+        syntheticQueries += 1;
+        return sel.includes('Menu de navegação') ? { isConnected: true, getAttribute: () => 'Menu de navegação' } : null;
+      },
+    };
+    assert.equal(api.detectHostLang(syntheticDoc), 'pt-BR');
+    assert.equal(api.detectHostLang(syntheticDoc), 'pt-BR');
+    assert.equal(syntheticQueries, 2, 'synthetic doc must bypass live-document cache on every call');
+
+    // 8. disposeRuntime clears cache and disables caching
+    env.document.documentElement.lang = '';
+    env.dispose();
+    assert.equal(api.hasObserver(), false);
+    assert.equal(api.hasCache(), false);
+    navQuerySelectors = 0;
+    assert.equal(api.detectHostLang(), null);
+    assert.equal(api.detectHostLang(), null);
+    assert.equal(navQuerySelectors, 10, 'disposed runtime must bypass cache on every call');
+  } finally {
+    env.dispose();
+  }
+});
+
+test('syncRowWorkingState skips t("rowAction.working") when isWorking is false and evaluates it when isWorking is true', () => {
+  let workingTranslationCalls = 0;
+  const chats = [
+    { id: 'chat-idle', title: 'Idle Chat', pinned: false, unread: 0, pending: false },
+  ];
+  const env = bootUserscriptHarness(chats, {
+    transformSource: (src) => src
+      .replace(
+        "function t(key, vars = {}, locale = activeLocale()) {",
+        "function t(key, vars = {}, locale = activeLocale()) { if (key === 'rowAction.working') __onWorkingT();",
+      )
+      .replace(
+        'dispose: disposeRuntime,',
+        `dispose: disposeRuntime,
+        __workingApi: () => ({
+          createChatRow,
+          syncRowWorkingState,
+          clearActiveRowAction: () => { activeRowAction = null; },
+        }),`,
+      ),
+  });
+  env.sandbox.__onWorkingT = () => { workingTranslationCalls += 1; };
+
+  try {
+    const api = env.sandbox.__zapiaManager.__workingApi();
+    api.clearActiveRowAction();
+    const record = api.createChatRow(chats[0], false, 0);
+
+    workingTranslationCalls = 0;
+    api.syncRowWorkingState(record, false);
+    assert.equal(workingTranslationCalls, 0, 'idle row must not evaluate t("rowAction.working")');
+
+    api.syncRowWorkingState(record, true);
+    assert.equal(workingTranslationCalls, 1, 'working row without custom rowLabel must evaluate t("rowAction.working")');
+    assert.ok(record.statusEl?.textContent);
+
+    workingTranslationCalls = 0;
+    api.syncRowWorkingState(record, false);
+    assert.equal(workingTranslationCalls, 0, 'transitioning back to idle must not evaluate t("rowAction.working")');
+    assert.equal(record.statusEl, null);
+  } finally {
+    env.sandbox.__zapiaManager.dispose();
+  }
+});
