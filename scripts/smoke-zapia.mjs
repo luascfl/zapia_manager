@@ -4,6 +4,20 @@ import { connectZapiaTab } from './cdp-client.mjs';
 
 const USAGE = 'Usage: node scripts/smoke-zapia.mjs [--endpoint URL] [--target CDP_TARGET_ID] [--version X.Y.Z]';
 
+export const HEADING_ACTION_SUFFIX_PATTERN = /\s*(?:Renomear|Excluir|Fixar|Desafixar|Reportar|Mais ações|Compartilhar|Ouvir|Boa Resposta|Resposta ruim|Editar|Opções|Menu|Share|Delete|Rename|Pin|Unpin|Options|\.\.\.)+$/giu;
+export const UNREAD_SUFFIX_PATTERN = /\s+\d+\s+(?:não\s+lidas?|unread(?:\s+messages?)?)$/iu;
+
+export function normalizeHeadingTitle(text) {
+  if (typeof text !== 'string') return '';
+  return text
+    .replace(/\s+/g, ' ')
+    .trim()
+    .replace(HEADING_ACTION_SUFFIX_PATTERN, '')
+    .replace(UNREAD_SUFFIX_PATTERN, '')
+    .trim()
+    .slice(0, 120);
+}
+
 export function parseSmokeArgs(argv = []) {
   let targetId = null;
   let expectedVersion = null;
@@ -80,8 +94,8 @@ async function main() {
             && rect.width > 0 && rect.height > 0;
         });
         const headingTitle = heading?.textContent?.replace(/\\s+/g, ' ').trim()
-          .replace(/\\s*(?:Renomear|Excluir|Fixar|Desafixar|Reportar|Mais ações|Compartilhar|Ouvir|Boa Resposta|Resposta ruim|Editar|Opções|Menu|Share|Delete|Rename|Pin|Unpin|Options|\\.\\.\\.)+$/giu, '')
-          .replace(/\\s+\\d+\\s+não\\s+lidas?$/iu, '')
+          .replace(${HEADING_ACTION_SUFFIX_PATTERN}, '')
+          .replace(${UNREAD_SUFFIX_PATTERN}, '')
           .trim()
           .slice(0, 120);
         return {
