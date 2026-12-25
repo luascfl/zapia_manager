@@ -1,5 +1,10 @@
 # Zapia Manager
 
+[![CI](https://img.shields.io/github/actions/workflow/status/luascfl/zapia_manager/ci.yml?branch=main&label=CI)](https://github.com/luascfl/zapia_manager/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](./LICENSE)
+
+**English** | [Português (Brasil)](./README.pt-BR.md)
+
 A zero-dependency browser userscript for **Tampermonkey** and **Violentmonkey** that enhances [Zapia Chat](https://app.zapia.com/chat) (`https://app.zapia.com/chat`) with a searchable chat catalogue, filters, bulk selection, native rename/delete actions, and configurable keyboard shortcuts.
 
 ## One-Click Install
@@ -50,7 +55,7 @@ gh attestation verify SHA256SUMS --repo luascfl/zapia_manager
 
 Click the gear icon (`⚙`) in the Zapia Manager panel header to configure:
 
-- **Language**: `auto` (browser default), `en`, or `pt-BR`.
+- **Language**: `en` (default), `auto` (browser locale detection), or `pt-BR` (Brazilian Portuguese).
 - **Managed prefixes**: Customize the two status emojis (defaults: `✔` and `🟡`).
 - **Keyboard shortcuts**:
   - Apply first prefix (`✔`): `Alt+C`
@@ -89,12 +94,13 @@ node scripts/setup-dev.mjs --non-interactive
 ### Verification Commands
 
 ```sh
-# Full verification suite (bash syntax, JS syntax, version sync, hygiene, and unit tests)
+# Full verification suite (bash syntax, JS syntax, version sync, hygiene, README parity, and unit tests)
 node scripts/verify.mjs
 
 # Individual checks
 node scripts/check-version.mjs
 node scripts/check-hygiene.mjs
+node scripts/check-readme-parity.mjs
 node --test test/*.test.mjs
 
 # Bump patch version in both @version header and SCRIPT_VERSION
