@@ -233,6 +233,7 @@ test('scripts/verify.mjs runs scripts/check-readme-parity.mjs when present and f
   const dir = createFixtureRepo({
     '.githooks/pre-commit': '#!/usr/bin/env bash\nset -euo pipefail\necho ok\n',
     'scripts/check-version.mjs': 'console.log("Version verified: 0.5.98");\n',
+    'scripts/check-hygiene.mjs': 'console.log("Hygiene check passed (0 files scanned).");\n',
     'scripts/check-readme-parity.mjs': 'console.error("README parity failed"); process.exit(1);\n',
     'test/alpha.test.mjs': "import test from 'node:test';\ntest('ok', () => {});\n",
   });

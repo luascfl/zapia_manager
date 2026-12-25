@@ -20,6 +20,21 @@ Um userscript de navegador sem dependências para **Tampermonkey** e **Violentmo
 
 As atualizações são entregues automaticamente via `@updateURL` e `@downloadURL` apontando para a branch `main` neste repositório.
 
+### Verificando lançamentos
+
+Cada versão publicada (`vX.Y.Z`) também possui um [GitHub Release](https://github.com/luascfl/zapia_manager/releases) imutável contendo `zapia-manager.user.js`, um arquivo de resumo `SHA256SUMS` e atestações assinadas de proveniência de build SLSA.
+
+Após baixar `zapia-manager.user.js` e `SHA256SUMS` de um lançamento, verifique a integridade e a origem do build:
+
+```sh
+# Verificar o checksum SHA-256
+sha256sum -c SHA256SUMS
+
+# Verificar as atestações de proveniência de build do GitHub Actions (requer a CLI do GitHub `gh`)
+gh attestation verify zapia-manager.user.js --repo luascfl/zapia_manager
+gh attestation verify SHA256SUMS --repo luascfl/zapia_manager
+```
+
 ## Recursos
 
 - **Catálogo pesquisável integrado de conversas**: Exibe os títulos completos das conversas dentro da área nativa da barra lateral, mantendo intactos o logotipo do Zapia, a navegação principal e os controles de perfil.
