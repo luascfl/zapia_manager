@@ -12968,6 +12968,502 @@ test('createChatRow delegates dynamic state to patchChatRow with identical DOM a
   }
 });
 
+test('manual refresh clears apiSession, ends loading state, and shows localized sessionExpired toast on HTTP 401 and 403', async () => {
+  const cases = [
+    {
+      status: 401,
+      locale: 'en',
+      expectedMessage: 'Your Zapia session needs a refresh. Open any chat and try again.',
+    },
+    {
+      status: 403,
+      locale: 'pt-BR',
+      expectedMessage: 'Sua sessão do Zapia precisa ser atualizada. Abra qualquer conversa e tente novamente.',
+    },
+  ];
+
+  for (const { status, locale, expectedMessage } of cases) {
+    let failWithStatus = null;
+    let threadRequests = 0;
+    const sessionUrl = 'https://app.zapia.com/api/v1/threads?contact_number=1&device_id=2&user_email=a@b.c&auth_token=tok&limit=50';
+    const makeJsonResponse = (body, responseStatus = 200) => ({
+      ok: responseStatus >= 200 && responseStatus < 300,
+      status: responseStatus,
+      async json() {
+        return structuredClone(body);
+      },
+      clone() {
+        return makeJsonResponse(body, responseStatus);
+      },
+    });
+
+    const env = bootUserscriptHarness(
+      [{ id: 'text:Existing Chat', title: 'Existing Chat', pinned: false }],
+      {
+        initialLocalStorage: {
+          zapia_manager_preferences_v1: JSON.stringify({
+            locale,
+            prefixes: ['✔', '🟡'],
+            shortcuts: {
+              'prefix-check': { altKey: true, shiftKey: false, ctrlKey: false, metaKey: false, code: 'KeyC' },
+              'prefix-yellow': { altKey: true, shiftKey: false, ctrlKey: false, metaKey: false, code: 'KeyY' },
+              delete: { altKey: true, shiftKey: false, ctrlKey: false, metaKey: false, code: 'KeyX' },
+            },
+          }),
+        },
+        setupDom(doc) {
+          doc.documentElement.lang = locale;
+          doc.documentElement.setAttribute('lang', locale);
+        },
+        transformSource: (source) => source.replace(
+          'installThreadListObserver();',
+          `window.__testThreadErrors = {
+            getApiSession: () => apiSession,
+            isScanRunning: () => chatScanRunning,
+          };
+          installThreadListObserver();`,
+        ),
+        fetchImpl: async (url) => {
+          const urlStr = String(url);
+          if (urlStr.includes('/api/v1/threads')) {
+            threadRequests += 1;
+            if (failWithStatus !== null) {
+              return makeJsonResponse({}, failWithStatus);
+            }
+            return makeJsonResponse({
+              threads: [{ id: 'ape@thread_0', label: 'Existing Chat', unread_count: 0 }],
+              threads_pinned: [],
+              has_more: false,
+              next_cursor: null,
+            });
+          }
+          return makeJsonResponse({});
+        },
+      },
+    );
+
+    try {
+      await env.sandbox.fetch(sessionUrl);
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      assert.ok(env.sandbox.__testThreadErrors.getApiSession(), 'apiSession should be seeded');
+
+      failWithStatus = status;
+      threadRequests = 0;
+
+      const refreshBtn = env.doc.querySelector('.zapia-manager-refresh');
+      assert.ok(refreshBtn, 'refresh button should exist');
+      refreshBtn.dispatchEvent({ type: 'click', bubbles: true, preventDefault() {}, stopPropagation() {} });
+      await new Promise((resolve) => setTimeout(resolve, 40));
+
+      assert.equal(threadRequests, 1);
+      assert.equal(env.sandbox.__testThreadErrors.getApiSession(), null, `HTTP ${status} must clear apiSession`);
+      assert.equal(env.sandbox.__testThreadErrors.isScanRunning(), false, 'loading state must be cleared');
+
+      const toasts = env.doc.querySelectorAll('.zapia-manager-toast');
+      assert.equal(toasts.length, 1);
+      assert.equal(toasts[0].dataset.notificationKind, 'error');
+      assert.equal(toasts[0].querySelector('.zapia-manager-toast-message')?.textContent, expectedMessage);
+      assert.equal(toasts[0].querySelectorAll('.zapia-manager-toast-action').length, 0);
+
+      // Subsequent refresh must not reuse cleared apiSession.
+      threadRequests = 0;
+      refreshBtn.dispatchEvent({ type: 'click', bubbles: true, preventDefault() {}, stopPropagation() {} });
+      await new Promise((resolve) => setTimeout(resolve, 30));
+      assert.equal(threadRequests, 0, 'cleared apiSession must not be reused for API requests');
+    } finally {
+      env.sandbox.__zapiaManager.dispose();
+    }
+  }
+});
+
+test('manual refresh shows localized threadsHttpError toast with working Retry action on HTTP 500', async () => {
+  let shouldFail = false;
+  let serverLabel = 'Initial Chat';
+  const sessionUrl = 'https://app.zapia.com/api/v1/threads?contact_number=1&device_id=2&user_email=a@b.c&auth_token=tok&limit=50';
+  const makeJsonResponse = (body, responseStatus = 200) => ({
+    ok: responseStatus >= 200 && responseStatus < 300,
+    status: responseStatus,
+    async json() {
+      return structuredClone(body);
+    },
+    clone() {
+      return makeJsonResponse(body, responseStatus);
+    },
+  });
+
+  const env = bootUserscriptHarness(
+    [{ id: 'text:Initial Chat', title: 'Initial Chat', pinned: false }],
+    {
+      setupDom(doc) {
+        doc.documentElement.setAttribute('lang', 'en');
+      },
+      transformSource: (source) => source.replace(
+        'installThreadListObserver();',
+        `window.__testThreadHttpErr = {
+          getApiSession: () => apiSession,
+          isScanRunning: () => chatScanRunning,
+          getKnownChats: () => knownChats,
+          formatUserError,
+          createCodedError,
+        };
+        installThreadListObserver();`,
+      ),
+      fetchImpl: async (url) => {
+        if (String(url).includes('/api/v1/threads')) {
+          if (shouldFail) return makeJsonResponse({}, 500);
+          return makeJsonResponse({
+            threads: [{ id: 'ape@thread_0', label: serverLabel, unread_count: 0 }],
+            threads_pinned: [],
+            has_more: false,
+            next_cursor: null,
+          });
+        }
+        return makeJsonResponse({});
+      },
+    },
+  );
+
+  try {
+    // Verify pt-BR localization as well.
+    const sampleErr = env.sandbox.__testThreadHttpErr.createCodedError('THREADS_HTTP_ERROR', '500', { status: 500 });
+    assert.equal(
+      env.sandbox.__testThreadHttpErr.formatUserError(sampleErr, 'pt-BR'),
+      'Não foi possível atualizar a lista de conversas agora. Tente novamente em instantes.',
+    );
+    assert.equal(
+      env.sandbox.__testThreadHttpErr.formatUserError(sampleErr, 'en'),
+      'Could not refresh the chat list right now. Try again in a moment.',
+    );
+
+    await env.sandbox.fetch(sessionUrl);
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    assert.ok(env.sandbox.__testThreadHttpErr.getApiSession());
+
+    shouldFail = true;
+    const refreshBtn = env.doc.querySelector('.zapia-manager-refresh');
+    refreshBtn.dispatchEvent({ type: 'click', bubbles: true, preventDefault() {}, stopPropagation() {} });
+    await new Promise((resolve) => setTimeout(resolve, 40));
+
+    assert.ok(env.sandbox.__testThreadHttpErr.getApiSession(), 'HTTP 500 must not clear apiSession');
+    assert.equal(env.sandbox.__testThreadHttpErr.isScanRunning(), false, 'loading state must be cleared');
+
+    const toasts = env.doc.querySelectorAll('.zapia-manager-toast');
+    assert.equal(toasts.length, 1);
+    assert.equal(toasts[0].dataset.notificationKind, 'error');
+    assert.equal(
+      toasts[0].querySelector('.zapia-manager-toast-message')?.textContent,
+      'Could not refresh the chat list right now. Try again in a moment.',
+    );
+    const retryBtn = toasts[0].querySelector('.zapia-manager-toast-action');
+    assert.ok(retryBtn, 'THREADS_HTTP_ERROR toast must include a Retry action button');
+    assert.equal(retryBtn.textContent, 'Retry');
+
+    // Recover server and click Retry.
+    shouldFail = false;
+    serverLabel = 'Recovered After 500';
+    retryBtn.dispatchEvent({ type: 'click', bubbles: true, preventDefault() {}, stopPropagation() {} });
+    await new Promise((resolve) => setTimeout(resolve, 40));
+
+    assert.equal(env.doc.querySelectorAll('.zapia-manager-toast').length, 0, 'Retry should dismiss error toast');
+    assert.equal(env.sandbox.__testThreadHttpErr.isScanRunning(), false);
+    assert.ok(
+      env.sandbox.__testThreadHttpErr.getKnownChats().some((chat) => chat.title === 'Recovered After 500'),
+      'Retry should run scanAllChats and reconcile updated catalogue',
+    );
+  } finally {
+    env.sandbox.__zapiaManager.dispose();
+  }
+});
+
+test('manual refresh during active background incremental sync queues a trailing full scan with live progress and reconciles catalogue', async () => {
+  const sessionUrl = 'https://app.zapia.com/api/v1/threads?contact_number=1&device_id=2&user_email=a@b.c&auth_token=tok&limit=50';
+  const pages = new Map([
+    [null, {
+      threads: [
+        { id: 'ape@t0', label: 'Chat 0', unread_count: 0 },
+        { id: 'ape@t1', label: 'Chat 1', unread_count: 0 },
+      ],
+      threads_pinned: [],
+      has_more: true,
+      next_cursor: 'cur-1',
+    }],
+    ['cur-1', {
+      threads: [
+        { id: 'ape@t2', label: 'Chat 2', unread_count: 0 },
+        { id: 'ape@t3', label: 'Chat 3', unread_count: 0 },
+      ],
+      threads_pinned: [],
+      has_more: true,
+      next_cursor: 'cur-2',
+    }],
+    ['cur-2', {
+      threads: [
+        { id: 'ape@t4', label: 'Chat 4', unread_count: 0 },
+        { id: 'ape@t5', label: 'Chat 5', unread_count: 0 },
+      ],
+      threads_pinned: [],
+      has_more: false,
+      next_cursor: null,
+    }],
+  ]);
+
+  const makeJsonResponse = (body) => ({
+    ok: true,
+    status: 200,
+    async json() {
+      return structuredClone(body);
+    },
+    clone() {
+      return makeJsonResponse(body);
+    },
+  });
+
+  let deferRequests = false;
+  const pendingFetches = [];
+  let inFlight = 0;
+  let maxInFlight = 0;
+  const fetchedCursors = [];
+
+  const env = bootUserscriptHarness([], {
+    setupDom(doc) {
+      doc.documentElement.setAttribute('lang', 'en');
+    },
+    transformSource: (source) => source.replace(
+      'installThreadListObserver();',
+      `window.__testQueuedScan = {
+        fetchThreadChain,
+        scanAllChats,
+        getScanFoundCount: () => scanFoundCount,
+        isScanRunning: () => chatScanRunning,
+        getKnownChats: () => knownChats,
+      };
+      installThreadListObserver();`,
+    ),
+    fetchImpl: (url, init = {}) => {
+      const parsed = new URL(String(url));
+      const before = parsed.searchParams.get('before');
+      fetchedCursors.push(before);
+      inFlight += 1;
+      if (inFlight > maxInFlight) maxInFlight = inFlight;
+      if (!deferRequests) {
+        inFlight -= 1;
+        return Promise.resolve(makeJsonResponse(pages.get(before)));
+      }
+      return new Promise((resolve, reject) => {
+        const entry = {
+          before,
+          resolve: () => {
+            inFlight -= 1;
+            resolve(makeJsonResponse(pages.get(before)));
+          },
+          reject: (err) => {
+            inFlight -= 1;
+            reject(err);
+          },
+        };
+        init?.signal?.addEventListener('abort', () => {
+          const err = new Error('Aborted');
+          err.name = 'AbortError';
+          entry.reject(err);
+        }, { once: true });
+        pendingFetches.push(entry);
+      });
+    },
+  });
+
+  try {
+    // Seed session and full cache so incremental sync stops after page 0.
+    await env.sandbox.fetch(sessionUrl);
+    await env.sandbox.__testQueuedScan.fetchThreadChain({ incremental: false });
+    await new Promise((resolve) => setTimeout(resolve, 20));
+
+    // Update page 2 on the server so only a full scan (incremental: false) can discover it.
+    pages.get('cur-2').threads[1].label = 'Chat 5 Updated';
+
+    deferRequests = true;
+    fetchedCursors.length = 0;
+    maxInFlight = 0;
+
+    // Start an active background incremental sync (paused on page 0).
+    const bgSync = env.sandbox.__testQueuedScan.fetchThreadChain({ incremental: true });
+    assert.equal(pendingFetches.length, 1);
+
+    // Trigger manual refresh while background incremental sync is in flight.
+    const manualScan = env.sandbox.__testQueuedScan.scanAllChats();
+    assert.equal(env.sandbox.__testQueuedScan.isScanRunning(), true);
+    assert.equal(pendingFetches.length, 1, 'manual refresh must queue instead of overlapping active sync');
+
+    // Finish background incremental sync (stops after 1 page because cur-1 is intact).
+    pendingFetches.shift().resolve();
+    await bgSync;
+    await new Promise((resolve) => setTimeout(resolve, 10));
+
+    // Queued trailing full scan should now be running page 0.
+    assert.equal(pendingFetches.length, 1);
+    assert.equal(pendingFetches[0].before, null);
+    pendingFetches.shift().resolve();
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    assert.equal(env.sandbox.__testQueuedScan.getScanFoundCount(), 2, 'onProgress should update count after page 1');
+
+    // Page 2 (cur-1)
+    assert.equal(pendingFetches.length, 1);
+    assert.equal(pendingFetches[0].before, 'cur-1');
+    pendingFetches.shift().resolve();
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    assert.equal(env.sandbox.__testQueuedScan.getScanFoundCount(), 4, 'onProgress should update count after page 2');
+
+    // Page 3 (cur-2)
+    assert.equal(pendingFetches.length, 1);
+    assert.equal(pendingFetches[0].before, 'cur-2');
+    pendingFetches.shift().resolve();
+    await manualScan;
+
+    assert.equal(maxInFlight, 1, 'queued full scan must never overlap active background sync');
+    assert.deepEqual(fetchedCursors, [null, null, 'cur-1', 'cur-2']);
+    assert.equal(env.sandbox.__testQueuedScan.isScanRunning(), false);
+    assert.ok(
+      env.sandbox.__testQueuedScan.getKnownChats().some((chat) => chat.title === 'Chat 5 Updated'),
+      'reconcileCatalogue should incorporate full scan results',
+    );
+    assert.equal(env.doc.querySelectorAll('.zapia-manager-toast').length, 0);
+  } finally {
+    env.sandbox.__zapiaManager.dispose();
+  }
+});
+
+test('canceling manual refresh while queued or while running stops cleanly without showing an error toast', async () => {
+  const sessionUrl = 'https://app.zapia.com/api/v1/threads?contact_number=1&device_id=2&user_email=a@b.c&auth_token=tok&limit=50';
+  const pages = new Map([
+    [null, {
+      threads: [{ id: 'ape@t0', label: 'Chat 0', unread_count: 0 }],
+      threads_pinned: [],
+      has_more: true,
+      next_cursor: 'cur-1',
+    }],
+    ['cur-1', {
+      threads: [{ id: 'ape@t1', label: 'Chat 1', unread_count: 0 }],
+      threads_pinned: [],
+      has_more: false,
+      next_cursor: null,
+    }],
+  ]);
+
+  const makeJsonResponse = (body) => ({
+    ok: true,
+    status: 200,
+    async json() {
+      return structuredClone(body);
+    },
+    clone() {
+      return makeJsonResponse(body);
+    },
+  });
+
+  let deferRequests = false;
+  const pendingFetches = [];
+  let abortedFetches = 0;
+
+  const env = bootUserscriptHarness([], {
+    setupDom(doc) {
+      doc.documentElement.setAttribute('lang', 'en');
+    },
+    transformSource: (source) => source.replace(
+      'installThreadListObserver();',
+      `window.__testCancelScan = {
+        fetchThreadChain,
+        scanAllChats,
+        cancelActiveOperation,
+        isScanRunning: () => chatScanRunning,
+      };
+      installThreadListObserver();`,
+    ),
+    fetchImpl: (url, init = {}) => {
+      const parsed = new URL(String(url));
+      const before = parsed.searchParams.get('before');
+      if (!deferRequests) {
+        return Promise.resolve(makeJsonResponse(pages.get(before)));
+      }
+      return new Promise((resolve, reject) => {
+        let settled = false;
+        const entry = {
+          before,
+          resolve: () => {
+            if (settled) return;
+            settled = true;
+            resolve(makeJsonResponse(pages.get(before)));
+          },
+        };
+        init?.signal?.addEventListener('abort', () => {
+          if (settled) return;
+          settled = true;
+          abortedFetches += 1;
+          const err = new Error('Aborted');
+          err.name = 'AbortError';
+          reject(err);
+        }, { once: true });
+        pendingFetches.push(entry);
+      });
+    },
+  });
+
+  try {
+    await env.sandbox.fetch(sessionUrl);
+    await env.sandbox.__testCancelScan.fetchThreadChain({ incremental: false });
+    await new Promise((resolve) => setTimeout(resolve, 20));
+
+    deferRequests = true;
+
+    // 1. Direct fetchThreadChain queued promise rejects immediately with AbortError when signal aborts before start.
+    const bgSync1 = env.sandbox.__testCancelScan.fetchThreadChain({ incremental: true });
+    assert.equal(pendingFetches.length, 1);
+    const ac = new AbortController();
+    const queuedDirect = env.sandbox.__testCancelScan.fetchThreadChain({
+      incremental: false,
+      trailing: true,
+      signal: ac.signal,
+    });
+    ac.abort();
+    await assert.rejects(queuedDirect, (err) => err?.name === 'AbortError');
+    pendingFetches.shift().resolve();
+    await bgSync1;
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    assert.equal(pendingFetches.length, 0, 'aborted queued scan must not start after active sync completes');
+
+    // 2. Manual refresh canceled while still queued resolves cleanly without error toast.
+    const bgSync2 = env.sandbox.__testCancelScan.fetchThreadChain({ incremental: true });
+    assert.equal(pendingFetches.length, 1);
+    const manualQueued = env.sandbox.__testCancelScan.scanAllChats();
+    assert.equal(env.sandbox.__testCancelScan.isScanRunning(), true);
+
+    env.sandbox.__testCancelScan.cancelActiveOperation();
+    await manualQueued;
+    assert.equal(env.sandbox.__testCancelScan.isScanRunning(), false);
+    assert.equal(env.doc.querySelectorAll('.zapia-manager-toast').length, 0);
+
+    pendingFetches.shift().resolve();
+    await bgSync2;
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    assert.equal(pendingFetches.length, 0, 'canceled manual refresh must not run after active sync finishes');
+
+    // 3. Manual refresh canceled after the queued full scan starts aborts the in-flight request cleanly.
+    const bgSync3 = env.sandbox.__testCancelScan.fetchThreadChain({ incremental: true });
+    const manualRunning = env.sandbox.__testCancelScan.scanAllChats();
+    pendingFetches.shift().resolve();
+    await bgSync3;
+    await new Promise((resolve) => setTimeout(resolve, 10));
+
+    assert.equal(pendingFetches.length, 1, 'queued full scan should now be in flight');
+    env.sandbox.__testCancelScan.cancelActiveOperation();
+    await manualRunning;
+
+    assert.equal(abortedFetches, 1, 'canceling running queued scan must abort the active HTTP request');
+    assert.equal(env.sandbox.__testCancelScan.isScanRunning(), false);
+    assert.equal(env.doc.querySelectorAll('.zapia-manager-toast').length, 0);
+  } finally {
+    env.sandbox.__zapiaManager.dispose();
+  }
+});
+
 test('setButtonTooltip normalizes tooltips, synchronizes title and aria-description, and clears blank values', () => {
   const { textButton, setButtonTooltip } = manager.createButtonHelpers(createFakeDocument());
 
@@ -13146,6 +13642,93 @@ test('all 9 persistent sidebar buttons synchronize title and aria-description ac
   }
 });
 
+test('background requestThreadChain and reconcileCatalogue stay quiet on HTTP 401/403 and 500 while honoring apiSession invalidation', async () => {
+  let responseStatus = 200;
+  let includeUntitled = false;
+  const sessionUrl = 'https://app.zapia.com/api/v1/threads?contact_number=1&device_id=2&user_email=a@b.c&auth_token=tok&limit=50';
+  const makeJsonResponse = (body, status = 200) => ({
+    ok: status >= 200 && status < 300,
+    status,
+    async json() {
+      return structuredClone(body);
+    },
+    clone() {
+      return makeJsonResponse(body, status);
+    },
+  });
+
+  const env = bootUserscriptHarness([], {
+    setupDom(doc) {
+      doc.documentElement.setAttribute('lang', 'en');
+    },
+    transformSource: (source) => source.replace(
+      'installThreadListObserver();',
+      `window.__testBgErrors = {
+        requestThreadChain,
+        fetchThreadChain,
+        reconcileCatalogue,
+        getApiSession: () => apiSession,
+        resetUntitledThrottle: () => { lastUntitledRefresh = 0; },
+      };
+      installThreadListObserver();`,
+    ),
+    fetchImpl: async (url) => {
+      if (String(url).includes('/api/v1/threads')) {
+        if (responseStatus !== 200) return makeJsonResponse({}, responseStatus);
+        return makeJsonResponse({
+          threads: [
+            {
+              id: 'ape@thread_0',
+              label: includeUntitled ? '' : 'Stable Chat',
+              created_at: new Date().toISOString(),
+              unread_count: 0,
+            },
+          ],
+          threads_pinned: [],
+          has_more: false,
+          next_cursor: null,
+        });
+      }
+      return makeJsonResponse({});
+    },
+  });
+
+  try {
+    await env.sandbox.fetch(sessionUrl);
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    assert.ok(env.sandbox.__testBgErrors.getApiSession());
+
+    // 1. Background requestThreadChain swallows HTTP 500 quietly and keeps apiSession.
+    responseStatus = 500;
+    await env.sandbox.__testBgErrors.requestThreadChain({ force: true });
+    assert.ok(env.sandbox.__testBgErrors.getApiSession());
+    assert.equal(env.doc.querySelectorAll('.zapia-manager-toast').length, 0);
+
+    // 2. Background requestThreadChain swallows HTTP 401 quietly and clears apiSession.
+    responseStatus = 401;
+    await env.sandbox.__testBgErrors.requestThreadChain({ force: true });
+    assert.equal(env.sandbox.__testBgErrors.getApiSession(), null);
+    assert.equal(env.doc.querySelectorAll('.zapia-manager-toast').length, 0);
+
+    // 3. Re-seed with an untitled recent thread so reconcileCatalogue triggers background poll; HTTP 403 clears apiSession quietly.
+    responseStatus = 200;
+    includeUntitled = true;
+    await env.sandbox.fetch(sessionUrl);
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    assert.ok(env.sandbox.__testBgErrors.getApiSession());
+
+    responseStatus = 403;
+    env.sandbox.__testBgErrors.resetUntitledThrottle();
+    env.sandbox.__testBgErrors.reconcileCatalogue();
+    await new Promise((resolve) => setTimeout(resolve, 30));
+
+    assert.equal(env.sandbox.__testBgErrors.getApiSession(), null, 'reconcileCatalogue background 403 must clear apiSession');
+    assert.equal(env.doc.querySelectorAll('.zapia-manager-toast').length, 0, 'background errors must not show toasts');
+  } finally {
+    env.sandbox.__zapiaManager.dispose();
+  }
+});
+
 test('openCatalogueChat displays localized progress banner text for named and unknown chats in pt-BR and en', async () => {
   const chats = [
     { id: 'c1', threadId: 't1', title: 'Conversa de Planejamento', pinned: false },
@@ -13243,6 +13826,488 @@ test('openCatalogueChat displays localized progress banner text for named and un
     });
   } finally {
     env.sandbox.__zapiaManager.dispose();
+  }
+});
+
+test('deleteSelectedChats Resume after selection change targets only original remaining and failed chats with confirmChatDeletion', async () => {
+  const chats = [
+    { id: 'c1', threadId: 't1', title: 'Alpha', pinned: false },
+    { id: 'c2', threadId: 't2', title: 'Beta', pinned: false },
+    { id: 'c3', threadId: 't3', title: 'Gamma', pinned: false },
+    { id: 'c4', threadId: 't4', title: 'Delta', pinned: false },
+    { id: 'c5', threadId: 't5', title: 'Epsilon', pinned: false },
+  ];
+  const env = bootUserscriptHarness(chats, {
+    setupDom: (doc) => { doc.documentElement.lang = 'en-US'; },
+    transformSource: (source) => source
+      .replace(
+        'async function confirmChatDeletion(titles, options = {}) {',
+        `async function confirmChatDeletion(titles, options = {}) {
+          if (typeof window.__batchRecoveryTest?.onConfirm === 'function') {
+            return window.__batchRecoveryTest.onConfirm([...titles]);
+          }`,
+      )
+      .replace(
+        'async function rediscoverAndDelete(id) {',
+        `async function rediscoverAndDelete(id) {
+          if (typeof window.__batchRecoveryTest?.onDelete === 'function') {
+            return window.__batchRecoveryTest.onDelete(id);
+          }`,
+      )
+      .replace(
+        'window.__zapiaManager = Object.freeze({',
+        `window.__batchRecoveryTest = {
+          deleteSelectedChats,
+          cancelActiveOperation,
+          selectedChatIds,
+          onConfirm: null,
+          onDelete: null,
+          getActiveToasts: () => [...document.querySelectorAll('.zapia-manager-toast')],
+        };
+        window.__zapiaManager = Object.freeze({`,
+      ),
+  });
+
+  try {
+    const hooks = env.sandbox.__batchRecoveryTest;
+    const confirmCalls = [];
+    const deletedCalls = [];
+    let failBetaOnce = true;
+
+    hooks.onConfirm = async (titles) => {
+      confirmCalls.push([...titles]);
+      return true;
+    };
+
+    let betaStartedResolve = null;
+    const betaStarted = new Promise((resolve) => { betaStartedResolve = resolve; });
+    let releaseBeta = null;
+
+    hooks.onDelete = async (id) => {
+      deletedCalls.push(id);
+      if (id === 'c2' && failBetaOnce) {
+        failBetaOnce = false;
+        betaStartedResolve();
+        await new Promise((resolve) => { releaseBeta = resolve; });
+        throw new Error('Temporary failure on Beta');
+      }
+    };
+
+    for (const id of ['c1', 'c2', 'c3', 'c4']) hooks.selectedChatIds.add(id);
+
+    const deletePromise = hooks.deleteSelectedChats();
+    await betaStarted;
+    hooks.cancelActiveOperation();
+    releaseBeta();
+    await deletePromise;
+
+    assert.deepEqual(confirmCalls, [['Alpha', 'Beta', 'Gamma', 'Delta']]);
+    assert.deepEqual(deletedCalls, ['c1', 'c2']);
+
+    // User changes selection to an unrelated chat before clicking Resume on the lingering toast.
+    hooks.selectedChatIds.clear();
+    hooks.selectedChatIds.add('c5');
+
+    const toasts = hooks.getActiveToasts();
+    const cancelToast = toasts[toasts.length - 1];
+    const resumeBtn = [...cancelToast.querySelectorAll('button')].find(
+      (btn) => btn.textContent === 'Resume',
+    );
+    assert.ok(resumeBtn, 'Expected Resume button on canceled delete toast');
+
+    resumeBtn.click();
+    await new Promise((resolve) => setTimeout(resolve, 20));
+
+    // Resume must prompt confirmChatDeletion with only the failed + unprocessed original chats.
+    assert.deepEqual(confirmCalls, [
+      ['Alpha', 'Beta', 'Gamma', 'Delta'],
+      ['Beta', 'Gamma', 'Delta'],
+    ]);
+    assert.deepEqual(deletedCalls, ['c1', 'c2', 'c2', 'c3', 'c4']);
+    // Unrelated selected chat c5 must never be deleted or deselected.
+    assert.deepEqual([...hooks.selectedChatIds], ['c5']);
+  } finally {
+    env.sandbox.__zapiaManager.dispose();
+  }
+});
+
+test('deleteSelectedChats Retry after clearing selection prompts confirmChatDeletion, respects decline, and blocks on NATIVE_DIALOG_OPEN', async () => {
+  const chats = [
+    { id: 'c1', threadId: 't1', title: 'Alpha', pinned: false },
+    { id: 'c2', threadId: 't2', title: 'Beta', pinned: false },
+    { id: 'c3', threadId: 't3', title: 'Gamma', pinned: false },
+  ];
+  const env = bootUserscriptHarness(chats, {
+    setupDom: (doc) => { doc.documentElement.lang = 'en-US'; },
+    transformSource: (source) => source
+      .replace(
+        'function nativeDeleteDialogOpen() {',
+        `function nativeDeleteDialogOpen() {
+          if (typeof window.__deleteRetryTest?.isNativeDialogOpen === 'function') {
+            return window.__deleteRetryTest.isNativeDialogOpen();
+          }`,
+      )
+      .replace(
+        'async function confirmChatDeletion(titles, options = {}) {',
+        `async function confirmChatDeletion(titles, options = {}) {
+          if (typeof window.__deleteRetryTest?.onConfirm === 'function') {
+            return window.__deleteRetryTest.onConfirm([...titles]);
+          }`,
+      )
+      .replace(
+        'async function rediscoverAndDelete(id) {',
+        `async function rediscoverAndDelete(id) {
+          if (typeof window.__deleteRetryTest?.onDelete === 'function') {
+            return window.__deleteRetryTest.onDelete(id);
+          }`,
+      )
+      .replace(
+        'window.__zapiaManager = Object.freeze({',
+        `window.__deleteRetryTest = {
+          deleteSelectedChats,
+          selectedChatIds,
+          isNativeDialogOpen: () => false,
+          onConfirm: null,
+          onDelete: null,
+          getActiveToasts: () => [...document.querySelectorAll('.zapia-manager-toast')],
+        };
+        window.__zapiaManager = Object.freeze({`,
+      ),
+  });
+
+  try {
+    const hooks = env.sandbox.__deleteRetryTest;
+    const confirmCalls = [];
+    const deletedCalls = [];
+    let shouldFailBeta = true;
+    let confirmResponse = true;
+
+    hooks.onConfirm = async (titles) => {
+      confirmCalls.push([...titles]);
+      return confirmResponse;
+    };
+    hooks.onDelete = async (id) => {
+      deletedCalls.push(id);
+      if (id === 'c2' && shouldFailBeta) {
+        throw new Error('Delete failed');
+      }
+    };
+
+    const triggerPartialFailure = async () => {
+      hooks.selectedChatIds.clear();
+      hooks.selectedChatIds.add('c1');
+      hooks.selectedChatIds.add('c2');
+      confirmResponse = true;
+      shouldFailBeta = true;
+      await hooks.deleteSelectedChats();
+      const retryBtn = hooks.getActiveToasts()
+        .flatMap((toastEl) => [...toastEl.querySelectorAll('button')])
+        .find((btn) => btn.textContent === 'Retry');
+      assert.ok(retryBtn, 'Expected Retry button on failed delete toast');
+      return retryBtn;
+    };
+
+    // 1. Declining confirmChatDeletion during Retry aborts cleanly without deleting.
+    const retryBtnDecline = await triggerPartialFailure();
+    hooks.selectedChatIds.clear();
+    confirmCalls.length = 0;
+    deletedCalls.length = 0;
+    confirmResponse = false;
+    shouldFailBeta = false;
+
+    retryBtnDecline.click();
+    await new Promise((resolve) => setTimeout(resolve, 20));
+
+    assert.deepEqual(confirmCalls, [['Beta']]);
+    assert.deepEqual(deletedCalls, []);
+
+    // 2. nativeDeleteDialogOpen() === true during Retry stops with NATIVE_DIALOG_OPEN before confirmation or deletion.
+    const retryBtnNative = await triggerPartialFailure();
+    hooks.selectedChatIds.clear();
+    confirmCalls.length = 0;
+    deletedCalls.length = 0;
+    hooks.isNativeDialogOpen = () => true;
+
+    retryBtnNative.click();
+    await new Promise((resolve) => setTimeout(resolve, 20));
+
+    assert.deepEqual(confirmCalls, []);
+    assert.deepEqual(deletedCalls, []);
+    const hasNativeErrorToast = hooks.getActiveToasts().some((toastEl) =>
+      toastEl.textContent.includes('Finish or cancel the open Zapia dialog before deleting another chat.'),
+    );
+    assert.ok(hasNativeErrorToast, 'Expected NATIVE_DIALOG_OPEN toast');
+    hooks.isNativeDialogOpen = () => false;
+
+    // 3. Approving confirmChatDeletion during Retry with cleared selection deletes only the original failed chat.
+    const retryBtnApprove = await triggerPartialFailure();
+    hooks.selectedChatIds.clear();
+    confirmCalls.length = 0;
+    deletedCalls.length = 0;
+    confirmResponse = true;
+    shouldFailBeta = false;
+
+    retryBtnApprove.click();
+    await new Promise((resolve) => setTimeout(resolve, 20));
+
+    assert.deepEqual(confirmCalls, [['Beta']]);
+    assert.deepEqual(deletedCalls, ['c2']);
+  } finally {
+    env.sandbox.__zapiaManager.dispose();
+  }
+});
+
+test('prefix batch Retry after clearing selection retries only failed chats and preserves unrelated selection', async () => {
+  const chats = [
+    { id: 'c1', threadId: 't1', title: 'Alpha', pinned: false },
+    { id: 'c2', threadId: 't2', title: 'Beta', pinned: false },
+    { id: 'c3', threadId: 't3', title: 'Gamma', pinned: false },
+    { id: 'c4', threadId: 't4', title: 'Delta', pinned: false },
+  ];
+  const env = bootUserscriptHarness(chats, {
+    setupDom: (doc) => { doc.documentElement.lang = 'en-US'; },
+    transformSource: (source) => source.replace(
+      'window.__zapiaManager = Object.freeze({',
+      `window.__prefixRetryTest = {
+        runBatchAction,
+        selectedChatIds,
+        getActiveToasts: () => [...document.querySelectorAll('.zapia-manager-toast')],
+      };
+      window.__zapiaManager = Object.freeze({`,
+    ),
+  });
+
+  try {
+    const hooks = env.sandbox.__prefixRetryTest;
+    const attempts = [];
+    let firstPass = true;
+
+    for (const id of ['c1', 'c2', 'c3']) hooks.selectedChatIds.add(id);
+
+    await hooks.runBatchAction('Prefixing', 'Prefixed', async (id) => {
+      attempts.push(id);
+      if (firstPass && (id === 'c2' || id === 'c3')) {
+        throw new Error(`Prefix failed for ${id}`);
+      }
+    });
+    firstPass = false;
+    assert.deepEqual(attempts, ['c1', 'c2', 'c3']);
+
+    // Clear original selection and select an unrelated chat.
+    hooks.selectedChatIds.clear();
+    hooks.selectedChatIds.add('c4');
+
+    const failToast = hooks.getActiveToasts().at(-1);
+    const retryBtn = [...failToast.querySelectorAll('button')].find(
+      (btn) => btn.textContent === 'Retry',
+    );
+    assert.ok(retryBtn, 'Expected Retry button on prefix failure toast');
+
+    retryBtn.click();
+    await new Promise((resolve) => setTimeout(resolve, 20));
+
+    assert.deepEqual(attempts, ['c1', 'c2', 'c3', 'c2', 'c3']);
+    assert.deepEqual([...hooks.selectedChatIds], ['c4']);
+  } finally {
+    env.sandbox.__zapiaManager.dispose();
+  }
+});
+
+test('Resume and Retry fail gracefully when all captured targets were removed from knownChats without touching unrelated chats', async () => {
+  const chats = [
+    { id: 'c1', threadId: 't1', title: 'Alpha', pinned: false },
+    { id: 'c2', threadId: 't2', title: 'Beta', pinned: false },
+    { id: 'c3', threadId: 't3', title: 'Gamma', pinned: false },
+  ];
+  const env = bootUserscriptHarness(chats, {
+    setupDom: (doc) => { doc.documentElement.lang = 'en-US'; },
+    transformSource: (source) => source.replace(
+      'window.__zapiaManager = Object.freeze({',
+      `window.__missingTargetTest = {
+        runBatchAction,
+        cancelActiveOperation,
+        selectedChatIds,
+        removeKnownChat: (id) => setKnownChats(withoutChatId(knownChats, id)),
+        getActiveToasts: () => [...document.querySelectorAll('.zapia-manager-toast')],
+        getNotifications: () => notificationCenter.getHistory(),
+      };
+      window.__zapiaManager = Object.freeze({`,
+    ),
+  });
+
+  try {
+    const hooks = env.sandbox.__missingTargetTest;
+    const processed = [];
+    let preflightCalls = 0;
+
+    // 1. Resume when remaining target c2 is removed from knownChats.
+    hooks.selectedChatIds.add('c1');
+    hooks.selectedChatIds.add('c2');
+    let startedResolve = null;
+    const started = new Promise((resolve) => { startedResolve = resolve; });
+    let release = null;
+
+    const batchPromise = hooks.runBatchAction(
+      'Deleting',
+      'Deleted',
+      async (id) => {
+        processed.push(id);
+        if (id === 'c1') {
+          startedResolve();
+          await new Promise((resolve) => { release = resolve; });
+        }
+      },
+      {
+        preflight: async () => {
+          preflightCalls += 1;
+          return true;
+        },
+      },
+    );
+
+    await started;
+    hooks.cancelActiveOperation();
+    release();
+    await batchPromise;
+
+    assert.deepEqual(processed, ['c1']);
+    assert.equal(preflightCalls, 1);
+
+    // Remove c2 from knownChats and select unrelated c3.
+    hooks.removeKnownChat('c2');
+    hooks.selectedChatIds.clear();
+    hooks.selectedChatIds.add('c3');
+
+    const resumeBtn = hooks.getActiveToasts()
+      .flatMap((toastEl) => [...toastEl.querySelectorAll('button')])
+      .find((btn) => btn.textContent === 'Resume');
+    assert.ok(resumeBtn, 'Expected Resume button');
+
+    resumeBtn.click();
+    await new Promise((resolve) => setTimeout(resolve, 20));
+
+    assert.deepEqual(processed, ['c1']);
+    assert.equal(preflightCalls, 1);
+    assert.deepEqual([...hooks.selectedChatIds], ['c3']);
+    assert.ok(
+      hooks.getActiveToasts().some((toastEl) =>
+        toastEl.textContent.includes('None of the selected chats were found in the current Zapia chat list.'),
+      ),
+    );
+
+    // 2. Retry when failed target c1 is removed from knownChats.
+    hooks.selectedChatIds.clear();
+    hooks.selectedChatIds.add('c1');
+    await hooks.runBatchAction(
+      'Deleting',
+      'Deleted',
+      async (id) => {
+        processed.push(id);
+        throw new Error('Delete failed');
+      },
+      {
+        preflight: async () => {
+          preflightCalls += 1;
+          return true;
+        },
+      },
+    );
+    assert.equal(preflightCalls, 2);
+
+    hooks.removeKnownChat('c1');
+    hooks.selectedChatIds.clear();
+    hooks.selectedChatIds.add('c3');
+
+    const retryBtn = hooks.getActiveToasts()
+      .flatMap((toastEl) => [...toastEl.querySelectorAll('button')])
+      .find((btn) => btn.textContent === 'Retry');
+    assert.ok(retryBtn, 'Expected Retry button');
+
+    const notFoundBeforeRetry = hooks.getNotifications().filter((entry) =>
+      entry.message.includes('None of the selected chats were found in the current Zapia chat list.'),
+    ).length;
+
+    retryBtn.click();
+    await new Promise((resolve) => setTimeout(resolve, 20));
+
+    assert.deepEqual(processed, ['c1', 'c1']);
+    assert.equal(preflightCalls, 2);
+    assert.deepEqual([...hooks.selectedChatIds], ['c3']);
+    const notFoundAfterRetry = hooks.getNotifications().filter((entry) =>
+      entry.message.includes('None of the selected chats were found in the current Zapia chat list.'),
+    ).length;
+    assert.equal(notFoundAfterRetry, notFoundBeforeRetry + 1);
+  } finally {
+    env.sandbox.__zapiaManager.dispose();
+  }
+});
+
+test('batch Copy diagnostic catches clipboard write failure and shows localized toast.diagnosticCopyFailed in en and pt-BR', async () => {
+  for (const [locale, expectedButton, expectedError] of [
+    ['en', 'Copy diagnostic', 'Could not copy diagnostic report.'],
+    ['pt-BR', 'Copiar diagnóstico', 'Não foi possível copiar o relatório de diagnóstico.'],
+  ]) {
+    const chats = [
+      { id: 'c1', threadId: 't1', title: 'Alpha', pinned: false },
+    ];
+    const env = bootUserscriptHarness(chats, {
+      initialLocalStorage: {
+        zapia_manager_preferences_v1: JSON.stringify({
+          locale,
+          prefixes: ['✔', '🟡'],
+          shortcuts: {
+            'prefix-check': { altKey: true, shiftKey: false, ctrlKey: false, metaKey: false, code: 'KeyC' },
+            'prefix-yellow': { altKey: true, shiftKey: false, ctrlKey: false, metaKey: false, code: 'KeyY' },
+            delete: { altKey: true, shiftKey: false, ctrlKey: false, metaKey: false, code: 'KeyX' },
+          },
+        }),
+      },
+      setupDom: (doc) => {
+        doc.execCommand = () => false;
+      },
+      transformSource: (source) => source.replace(
+        'window.__zapiaManager = Object.freeze({',
+        `window.__diagCopyTest = {
+          runBatchAction,
+          selectedChatIds,
+          getActiveToasts: () => [...document.querySelectorAll('.zapia-manager-toast')],
+        };
+        window.__zapiaManager = Object.freeze({`,
+      ),
+    });
+
+    try {
+      env.sandbox.navigator.clipboard = {
+        writeText: async () => {
+          throw new Error('Clipboard permission denied');
+        },
+      };
+
+      const hooks = env.sandbox.__diagCopyTest;
+      hooks.selectedChatIds.add('c1');
+
+      await hooks.runBatchAction('Prefixing', 'Prefixed', async () => {
+        throw new Error('Worker failure');
+      });
+
+      const copyBtn = hooks.getActiveToasts()
+        .flatMap((toastEl) => [...toastEl.querySelectorAll('button')])
+        .find((btn) => btn.textContent === expectedButton);
+      assert.ok(copyBtn, `Expected ${expectedButton} button in ${locale}`);
+
+      copyBtn.click();
+      await new Promise((resolve) => setTimeout(resolve, 20));
+
+      const hasExpectedError = hooks.getActiveToasts().some((toastEl) =>
+        toastEl.textContent.includes(expectedError),
+      );
+      assert.ok(
+        hasExpectedError,
+        `Expected localized diagnostic copy failure toast "${expectedError}" in ${locale}`,
+      );
+    } finally {
+      env.sandbox.__zapiaManager.dispose();
+    }
   }
 });
 
