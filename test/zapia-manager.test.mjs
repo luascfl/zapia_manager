@@ -1927,6 +1927,206 @@ test('readStaleThreadTitles batches store.get calls into 1 readonly transaction 
   assert.equal(db._transactions.length, 1);
 });
 
+test('purgeStaleThreads slices stale IDs to 12 before IndexedDB reads while preserving moreCount and full deletion', async () => {
+  const encoder = new TextEncoder();
+  const staleIds = Array.from({ length: 25 }, (_, i) => `stale-thread-${String(i).padStart(2, '0')}`);
+  const entries = new Map(staleIds.map((id, i) => [id, encoder.encode(`payload Known Chat ${String(i).padStart(2, '0')}`)]));
+  const db = createMockIdbDatabase(entries);
+
+  const mockIdb = {
+    open(name) {
+      const req = { result: null, error: null, onupgradeneeded: null, onsuccess: null, onerror: null };
+      queueMicrotask(() => {
+        if (name === 'basechatsbox') {
+          req.result = db;
+          req.onsuccess?.();
+        } else {
+          req.error = new Error(`Unexpected DB ${name}`);
+          req.onerror?.();
+        }
+      });
+      return req;
+    },
+  };
+
+  const dialogCalls = [];
+  let nextChoice = 'clean';
+  let reloadCount = 0;
+
+  const harness = createUserscriptVmHarness({
+    vmMode: 'createContext',
+    alwaysConnected: true,
+    disableQueries: true,
+    sandboxOverrides: {
+      indexedDB: mockIdb,
+      btoa,
+    },
+    transformSource: (source) => source
+      .replace(
+        "    const choice = await showConfirmDialog({\n      title: t('stale.purgeDialogTitle'),",
+        "    const choice = await window.__testPurgeStale.onConfirm({\n      title: t('stale.purgeDialogTitle'),",
+      )
+      .replace(
+        'installThreadListObserver();',
+        `window.__testPurgeStale = {
+          purgeStaleThreads,
+          recordThreadsPages,
+          setStaleThreadIds: (next) => { staleThreadIds = next; },
+          addRetainedTitles: (titles) => { for (const title of titles) retainedTitles.add(title); },
+          onConfirm: async (opts) => {
+            window.__testPurgeStale.dialogCalls.push(opts);
+            return window.__testPurgeStale.getNextChoice();
+          },
+          dialogCalls: [],
+          getNextChoice: () => 'clean',
+        };
+        installThreadListObserver();`,
+      ),
+  });
+
+  try {
+    const api = harness.sandbox.__testPurgeStale;
+    api.dialogCalls = dialogCalls;
+    api.getNextChoice = () => nextChoice;
+    harness.sandbox.location.reload = () => {
+      reloadCount += 1;
+    };
+
+    // Seed an active thread page and candidate titles so titleFromCacheText can match preview blobs.
+    api.addRetainedTitles(staleIds.map((_, i) => `Known Chat ${String(i).padStart(2, '0')}`));
+    api.recordThreadsPages([
+      {
+        request: { before: null, unreadOnly: false },
+        body: {
+          threads: staleIds.map((_, i) => ({
+            id: `active-${i}`,
+            label: `Known Chat ${String(i).padStart(2, '0')}`,
+            unread_count: 0,
+          })),
+          threads_pinned: [],
+          has_more: false,
+          next_cursor: null,
+        },
+      },
+    ]);
+
+    // 1. > 12 stale IDs: preview reads only the first 12, reports moreCount = 13, and deletes all 25.
+    api.setStaleThreadIds(staleIds);
+    nextChoice = 'clean';
+    await api.purgeStaleThreads();
+
+    assert.equal(dialogCalls.length, 1);
+    assert.equal(dialogCalls[0].items.length, 12);
+    assert.equal(dialogCalls[0].items[0], 'Known Chat 00');
+    assert.equal(dialogCalls[0].items[11], 'Known Chat 11');
+    assert.equal(dialogCalls[0].itemsMoreCount, 13);
+    assert.match(dialogCalls[0].description, /\b25\b/);
+
+    // Transaction 0: readonly preview read (12 gets only)
+    // Transaction 1: readonly backup read before delete (all 25 gets)
+    // Transaction 2: readwrite delete (all 25 deletes)
+    assert.equal(db._transactions.length, 3);
+    assert.equal(db._transactions[0].mode, 'readonly');
+    assert.deepEqual(db._transactions[0].gets, staleIds.slice(0, 12));
+    assert.equal(db._transactions[1].mode, 'readonly');
+    assert.deepEqual(db._transactions[1].gets, staleIds);
+    assert.equal(db._transactions[2].mode, 'readwrite');
+    assert.deepEqual(db._transactions[2].deletes, staleIds);
+    assert.equal(db._data.size, 0);
+    assert.equal(reloadCount, 1);
+
+    // 2. <= 12 stale IDs: preview reads all 5 and reports moreCount = 0.
+    const smallIds = staleIds.slice(0, 5);
+    for (const id of smallIds) {
+      db._data.set(id, encoder.encode(`payload ${id}`));
+    }
+    const txCountBeforeSmall = db._transactions.length;
+    api.setStaleThreadIds(smallIds);
+    nextChoice = 'cancel';
+    await api.purgeStaleThreads();
+
+    assert.equal(dialogCalls.length, 2);
+    assert.equal(dialogCalls[1].items.length, 5);
+    assert.equal(dialogCalls[1].itemsMoreCount, 0);
+    assert.equal(db._transactions.length, txCountBeforeSmall + 1);
+    assert.deepEqual(db._transactions[txCountBeforeSmall].gets, smallIds);
+
+    // 3. When staleThreadTitles rejects, fallback builds 12 placeholders while preserving moreCount and full count.
+    const fallbackIds = Array.from({ length: 20 }, (_, i) => `fallback-id-${String(i).padStart(4, '0')}`);
+    const failingHarness = createUserscriptVmHarness({
+      vmMode: 'createContext',
+      alwaysConnected: true,
+      disableQueries: true,
+      sandboxOverrides: {
+        indexedDB: {
+          open() {
+            const req = { result: null, error: null, onupgradeneeded: null, onsuccess: null, onerror: null };
+            queueMicrotask(() => {
+              req.error = new Error('Simulated IDB open failure');
+              req.onerror?.();
+            });
+            return req;
+          },
+        },
+      },
+      transformSource: (source) => source
+        .replace(
+          "    const choice = await showConfirmDialog({\n      title: t('stale.purgeDialogTitle'),",
+          "    const choice = await window.__testPurgeFallback.onConfirm({\n      title: t('stale.purgeDialogTitle'),",
+        )
+        .replace(
+          'await removeStaleThreadsFromCache(ids);',
+          'window.__testPurgeFallback.deletedIds = ids;',
+        )
+        .replace(
+          'installThreadListObserver();',
+          `window.__testPurgeFallback = {
+            purgeStaleThreads,
+            recordThreadsPages,
+            setStaleThreadIds: (next) => { staleThreadIds = next; },
+            onConfirm: async (opts) => {
+              window.__testPurgeFallback.dialogCalls.push(opts);
+              return 'clean';
+            },
+            dialogCalls: [],
+            deletedIds: null,
+          };
+          installThreadListObserver();`,
+        ),
+    });
+
+    try {
+      const fbApi = failingHarness.sandbox.__testPurgeFallback;
+      failingHarness.sandbox.location.reload = () => {};
+      fbApi.recordThreadsPages([
+        {
+          request: { before: null, unreadOnly: false },
+          body: {
+            threads: [{ id: 'active-0', label: 'Active Chat', unread_count: 0 }],
+            threads_pinned: [],
+            has_more: false,
+            next_cursor: null,
+          },
+        },
+      ]);
+      fbApi.setStaleThreadIds(fallbackIds);
+      await fbApi.purgeStaleThreads();
+
+      assert.equal(fbApi.dialogCalls.length, 1);
+      assert.equal(fbApi.dialogCalls[0].items.length, 12);
+      assert.match(fbApi.dialogCalls[0].items[0], /id-0000/);
+      assert.match(fbApi.dialogCalls[0].items[11], /id-0011/);
+      assert.equal(fbApi.dialogCalls[0].itemsMoreCount, 8);
+      assert.match(fbApi.dialogCalls[0].description, /\b20\b/);
+      assert.deepEqual([...fbApi.deletedIds], fallbackIds);
+    } finally {
+      failingHarness.dispose();
+    }
+  } finally {
+    harness.dispose();
+  }
+});
+
 test('removeStaleThreadsFromCacheWithDb uses at most 2 transactions and preserves backup-before-delete', async () => {
   const encoder = new TextEncoder();
   const ids = Array.from({ length: 100 }, (_, i) => `stale-${i}`);

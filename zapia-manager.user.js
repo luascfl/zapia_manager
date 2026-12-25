@@ -12207,15 +12207,16 @@
     return withThreadCache(THREAD_CACHE_DB, (db) => readStaleThreadTitles(db, ids, known, { prepared: true }));
   }
 
+  const STALE_PURGE_PREVIEW_LIMIT = 12;
+
   async function purgeStaleThreads() {
     const server = threadListFromPages([...threadPages.values()]);
     if (!server || !staleThreadIds.length || chatActionDepth > 0) return;
     const ids = [...staleThreadIds];
-    const resolved = await staleThreadTitles(ids).catch(() => ids.map((id) => ({ id, title: null })));
-    const items = resolved
-      .slice(0, 12)
-      .map(({ id, title }) => title ?? t('stale.titleNotFound', { shortId: id.slice(-8) }));
-    const moreCount = Math.max(0, resolved.length - 12);
+    const previewIds = ids.slice(0, STALE_PURGE_PREVIEW_LIMIT);
+    const resolved = await staleThreadTitles(previewIds).catch(() => previewIds.map((id) => ({ id, title: null })));
+    const items = resolved.map(({ id, title }) => title ?? t('stale.titleNotFound', { shortId: id.slice(-8) }));
+    const moreCount = Math.max(0, ids.length - previewIds.length);
 
     const existingBackup = inspectStaleThreadBackup(window.localStorage);
     const choice = await showConfirmDialog({
