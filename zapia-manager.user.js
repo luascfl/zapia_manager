@@ -316,6 +316,7 @@
       'error.renameDialogUnavailable': 'Não foi possível concluir a renomeação agora. Tente abrir o menu da conversa e tentar novamente.',
       'error.waitTimeout': 'O Zapia demorou para responder. Aguarde um instante e tente novamente.',
       'error.sessionExpired': 'Sua sessão do Zapia precisa ser atualizada. Abra qualquer conversa e tente novamente.',
+      'error.threadsHttpError': 'Não foi possível atualizar a lista de conversas agora. Tente novamente em instantes.',
       'error.messagesHttpError': 'Não foi possível carregar as mensagens da conversa agora. Tente novamente em instantes.',
       'error.messagesCursorLoop': 'Não foi possível carregar o histórico completo desta conversa. Tente novamente em instantes.',
       'error.apiSessionMissing': 'O Zapia ainda não carregou os dados da sessão. Abra qualquer conversa e tente novamente.',
@@ -609,6 +610,7 @@
       'error.renameDialogUnavailable': 'Could not complete the rename right now. Try opening the chat menu and trying again.',
       'error.waitTimeout': 'Zapia took too long to respond. Wait a moment and try again.',
       'error.sessionExpired': 'Your Zapia session needs a refresh. Open any chat and try again.',
+      'error.threadsHttpError': 'Could not refresh the chat list right now. Try again in a moment.',
       'error.messagesHttpError': 'Could not load messages for this chat right now. Try again in a moment.',
       'error.messagesCursorLoop': 'Could not load the full history for this chat. Try again in a moment.',
       'error.apiSessionMissing': 'Zapia has not loaded session data yet. Open any chat and try again.',
@@ -690,6 +692,7 @@
     RENAME_DIALOG_UNAVAILABLE: 'error.renameDialogUnavailable',
     WAIT_TIMEOUT: 'error.waitTimeout',
     SESSION_EXPIRED: 'error.sessionExpired',
+    THREADS_HTTP_ERROR: 'error.threadsHttpError',
     MESSAGES_HTTP_ERROR: 'error.messagesHttpError',
     MESSAGES_CURSOR_LOOP: 'error.messagesCursorLoop',
     API_SESSION_MISSING: 'error.apiSessionMissing',
@@ -5658,7 +5661,15 @@
     syncLoopTimer = null;
     actionRefreshTimer = null;
     cancelSearchDebounce();
-    queuedThreadSync = null;
+    if (queuedThreadSync) {
+      const pendingQueue = queuedThreadSync;
+      queuedThreadSync = null;
+      for (const waiter of pendingQueue.waiters) {
+        waiter.cleanup?.();
+        waiter.cleanup = null;
+        waiter.resolve();
+      }
+    }
     pendingRenames.clear();
     activeActionCursors = null;
     browserTabTitleSyncActive = false;
@@ -6622,7 +6633,19 @@
       details: error?.details ?? null,
       error,
     });
-    toast(formatUserError(error), 'error');
+    const options = error?.code === 'THREADS_HTTP_ERROR'
+      ? {
+        actions: [
+          {
+            label: t('toast.retry'),
+            title: t('panel.refresh'),
+            dismissOnClick: true,
+            onClick: () => scanAllChats(),
+          },
+        ],
+      }
+      : {};
+    toast(formatUserError(error), 'error', options);
   }
 
   function chatInfoTitleNode() {
@@ -8603,9 +8626,10 @@
     }
   }
 
-  async function scanAllChats() {
+  async function scanAllChats(options = {}) {
     if (chatScanRunning || chatActionDepth > 0) return;
 
+    const trailing = options?.trailing !== false;
     const { controller, cleanup } = createLinkedAbortController();
     const { signal } = controller;
     scanAbortController = controller;
@@ -8626,6 +8650,7 @@
         }
         await fetchThreadChain({
           incremental: false,
+          trailing,
           resetAttempts: true,
           signal,
           onProgress: (count) => {
@@ -8821,27 +8846,74 @@
     };
   }
 
-  // Runs one action per selected chat. A failure on one chat is recorded and the rest still
-  // run; failed chats stay selected so the action can be retried on just those.
-  async function runBatchAction(verb, pastTense, worker) {
-    queueFromSelection();
-    if (!deletionQueue.length) {
-      throw createCodedError('NO_CHATS_SELECTED', 'Select at least one chat.');
+  // Runs one action per target chat. Explicit targetIds resolve against knownChats; otherwise the
+  // live selection is queued. A failure on one chat is recorded and the rest still run; failed
+  // chats stay selected and recovery toasts carry the exact remaining or failed IDs plus preflight.
+  async function runBatchAction(verb, pastTense, worker, options = {}) {
+    const preflight = typeof options?.preflight === 'function' ? options.preflight : null;
+    const hasExplicitTargets = Array.isArray(options?.targetIds);
+    const chatById = new Map(knownChats.map((chat) => [chat.id, chat]));
+    let targetChats;
+
+    if (hasExplicitTargets) {
+      const seenTargetIds = new Set();
+      targetChats = [];
+      for (const id of options.targetIds) {
+        if (seenTargetIds.has(id)) continue;
+        seenTargetIds.add(id);
+        const chat = chatById.get(id);
+        if (chat) targetChats.push(chat);
+      }
+      if (!targetChats.length) {
+        throw createCodedError(
+          'SELECTED_CHATS_NOT_FOUND',
+          'None of the original target chats were found in the current Zapia chat list.',
+        );
+      }
+    } else {
+      queueFromSelection();
+      if (!deletionQueue.length) {
+        throw createCodedError('NO_CHATS_SELECTED', 'Select at least one chat.');
+      }
+      targetChats = deletionQueue
+        .map((id) => chatById.get(id))
+        .filter(Boolean);
+      if (!targetChats.length) {
+        deletionQueue = [];
+        throw createCodedError('NO_CHATS_SELECTED', 'Select at least one chat.');
+      }
     }
-    const ids = [...deletionQueue];
+
+    const ids = targetChats.map((chat) => chat.id);
+    deletionQueue = [...ids];
+
+    if (preflight) {
+      let allowed;
+      try {
+        allowed = await preflight(targetChats);
+      } catch (error) {
+        deletionQueue = [];
+        throw error;
+      }
+      if (allowed === false) {
+        deletionQueue = [];
+        return;
+      }
+    }
+
     const threadIdByChatId = new Map();
     const affectedThreadIds = [];
-    for (const id of ids) {
-      const chat = knownChats.find((candidate) => candidate.id === id);
-      const threadId = chat?.threadId ?? (chat ? threadIdsForTitle(chat.title)[0] : null);
+    for (const chat of targetChats) {
+      const threadId = chat.threadId ?? threadIdsForTitle(chat.title)[0] ?? null;
       if (threadId) {
-        threadIdByChatId.set(id, threadId);
+        threadIdByChatId.set(chat.id, threadId);
         affectedThreadIds.push(threadId);
       }
     }
     const { controller: batchController, cleanup } = createLinkedAbortController();
     batchAbortController = batchController;
     const failed = [];
+    const completedIds = new Set();
     const completedThreadIds = [];
     let done = 0;
     let canceled = false;
@@ -8862,6 +8934,7 @@
             try {
               await worker(id);
               selectedChatIds.delete(id);
+              completedIds.add(id);
               done += 1;
               const threadId = threadIdByChatId.get(id);
               if (threadId) completedThreadIds.push(threadId);
@@ -8909,6 +8982,8 @@
     }
     const locale = activeLocale();
     const remaining = Math.max(0, ids.length - done - failed.length);
+    const resumeIds = ids.filter((id) => !completedIds.has(id));
+    const retryIds = failed.map((item) => item.id);
     const result = summarizeBatch(pastTense, ids.length, done, failed, locale, { canceled });
     const actions = [];
     if (canceled && remaining > 0) {
@@ -8917,7 +8992,10 @@
         title: t('batch.resumeTooltip', {}, locale),
         tone: 'info',
         dismissOnClick: true,
-        onClick: () => runBatchAction(verb, pastTense, worker),
+        onClick: () => runBatchAction(verb, pastTense, worker, {
+          targetIds: resumeIds,
+          preflight,
+        }),
       });
     } else if (failed.length) {
       actions.push({
@@ -8925,7 +9003,10 @@
         title: t('batch.retryTooltip', { verb: verb.toLowerCase() }, locale),
         tone: 'warning',
         dismissOnClick: true,
-        onClick: () => runBatchAction(verb, pastTense, worker),
+        onClick: () => runBatchAction(verb, pastTense, worker, {
+          targetIds: retryIds,
+          preflight,
+        }),
       });
     }
     if (failed.length) {
@@ -8942,8 +9023,12 @@
             currentUrl: location.href,
             userAgent: navigator.userAgent,
           };
-          await writeClipboardText(JSON.stringify(report, null, 2));
-          toast(t('toast.diagnosticCopied'), 'info');
+          try {
+            await writeClipboardText(JSON.stringify(report, null, 2));
+            toast(t('toast.diagnosticCopied'), 'info');
+          } catch {
+            toast(t('toast.diagnosticCopyFailed'), 'error');
+          }
         },
       });
     }
@@ -8969,6 +9054,16 @@
   }
 
   async function deleteSelectedChats() {
+    const confirmDeleteBatch = async (targetChats) => {
+      if (nativeDeleteDialogOpen()) {
+        throw createCodedError(
+          'NATIVE_DIALOG_OPEN',
+          'Finish or cancel the native Zapia dialog before deleting another chat.',
+        );
+      }
+      return confirmChatDeletion(targetChats.map((chat) => chat.title));
+    };
+
     if (nativeDeleteDialogOpen()) {
       throw createCodedError(
         'NATIVE_DIALOG_OPEN',
@@ -8976,17 +9071,11 @@
       );
     }
 
-    const chats = selectedChats(knownChats, selectedChatIds);
-    if (!chats.length) {
-      throw createCodedError('NO_CHATS_SELECTED', 'Select at least one chat.');
-    }
-    const confirmed = await confirmChatDeletion(chats.map((chat) => chat.title));
-    if (!confirmed) return;
-
     await runBatchAction(
       t('batch.verbDeleting'),
       t('batch.pastDeleted'),
       rediscoverAndDelete,
+      { preflight: confirmDeleteBatch },
     );
   }
 
@@ -11128,7 +11217,7 @@
 
     if (apiSession && !chatScanStarted && !chatScanRunning && chatActionDepth === 0 && !viewport?.nav) {
       chatScanStarted = true;
-      void scanAllChats().catch((error) => reportActionError(error, 'Initial chat scan failed'));
+      void scanAllChats({ trailing: false }).catch((error) => reportActionError(error, 'Initial chat scan failed'));
     }
 
     if (blocked) {
@@ -11188,7 +11277,7 @@
 
     if (!chatScanStarted && rows.length && chatActionDepth === 0) {
       chatScanStarted = true;
-      void scanAllChats().catch((error) => reportActionError(error, 'Sidebar chat scan failed'));
+      void scanAllChats({ trailing: false }).catch((error) => reportActionError(error, 'Sidebar chat scan failed'));
     }
 
     if (shouldRenderManagerPanel(forceRender || knownChatsChanged)) {
@@ -11510,7 +11599,21 @@
 
             const response = await fetchFn.call(window, url, { signal: activeSignal });
             pagesFetched += 1;
-            if (!response.ok) break;
+            if (response.status === 401 || response.status === 403) {
+              apiSession = null;
+              throw createCodedError(
+                'SESSION_EXPIRED',
+                'Zapia rejected the saved session. Open any chat once and try again.',
+                { status: response.status, before },
+              );
+            }
+            if (!response.ok) {
+              throw createCodedError(
+                'THREADS_HTTP_ERROR',
+                `Zapia answered ${response.status} while loading the chat list.`,
+                { status: response.status, before },
+              );
+            }
             const body = await response.json();
             fetchedEntries.push({ request: { before, unreadOnly: false }, body });
             if (Array.isArray(body.threads)) {
@@ -11530,10 +11633,71 @@
         if (queuedThreadSync) {
           const next = queuedThreadSync;
           queuedThreadSync = null;
-          if (lifetime.signal.aborted || !apiSession) {
-            next.resolve();
+          const activeWaiters = [];
+          for (const waiter of next.waiters) {
+            waiter.cleanup?.();
+            waiter.cleanup = null;
+            if (waiter.signal?.aborted) {
+              waiter.reject(createAbortError('Chat scan canceled.'));
+            } else {
+              activeWaiters.push(waiter);
+            }
+          }
+          if (!activeWaiters.length) {
+            // All queued callers aborted before the trailing sync started.
+          } else if (lifetime.signal.aborted) {
+            for (const waiter of activeWaiters) waiter.resolve();
+          } else if (!apiSession) {
+            const sessionError = createCodedError(
+              'SESSION_EXPIRED',
+              'Zapia rejected the saved session. Open any chat once and try again.',
+            );
+            for (const waiter of activeWaiters) waiter.reject(sessionError);
           } else {
-            runThreadChain(next.options).then(next.resolve, next.reject);
+            const progressCallbacks = activeWaiters
+              .map((waiter) => waiter.onProgress)
+              .filter((fn) => typeof fn === 'function');
+            const queuedOnProgress = progressCallbacks.length
+              ? (count) => {
+                for (const cb of progressCallbacks) cb(count);
+              }
+              : null;
+            const signalWaiters = activeWaiters.filter((waiter) => waiter.signal);
+            let queuedSignal = null;
+            let cleanupSignalBridge = null;
+            if (signalWaiters.length === 1) {
+              queuedSignal = signalWaiters[0].signal;
+            } else if (signalWaiters.length > 1) {
+              const bridge = new AbortController();
+              const listeners = [];
+              const onAnyAbort = () => {
+                if (signalWaiters.every((waiter) => waiter.signal.aborted)) {
+                  bridge.abort(createAbortError('Chat scan canceled.'));
+                }
+              };
+              for (const waiter of signalWaiters) {
+                waiter.signal.addEventListener('abort', onAnyAbort, { once: true });
+                listeners.push([waiter.signal, onAnyAbort]);
+              }
+              cleanupSignalBridge = () => {
+                for (const [sig, fn] of listeners) sig.removeEventListener('abort', fn);
+              };
+              queuedSignal = bridge.signal;
+            }
+            runThreadChain({
+              ...next.options,
+              signal: queuedSignal,
+              onProgress: queuedOnProgress,
+            }).then(
+              (value) => {
+                cleanupSignalBridge?.();
+                for (const waiter of activeWaiters) waiter.resolve(value);
+              },
+              (error) => {
+                cleanupSignalBridge?.();
+                for (const waiter of activeWaiters) waiter.reject(error);
+              },
+            );
           }
         }
       }
@@ -11552,6 +11716,7 @@
     onProgress = null,
   } = {}) {
     if (lifetime.signal.aborted || !apiSession) return Promise.resolve();
+    if (signal?.aborted) return Promise.reject(createAbortError('Chat scan canceled.'));
     if (activeThreadSync) {
       if (!trailing) return activeThreadSync;
       if (queuedThreadSync) {
@@ -11565,25 +11730,40 @@
         }
         if (!incremental) queuedThreadSync.options.incremental = false;
         if (resetAttempts) queuedThreadSync.options.resetAttempts = true;
-        return queuedThreadSync.promise;
+      } else {
+        queuedThreadSync = {
+          options: {
+            targetCursors: targetCursors?.length ? [...targetCursors] : null,
+            incremental,
+            resetAttempts,
+          },
+          waiters: new Set(),
+        };
       }
-      let resolveQueued;
-      let rejectQueued;
-      const queuedPromise = new Promise((resolve, reject) => {
-        resolveQueued = resolve;
-        rejectQueued = reject;
+      const queueEntry = queuedThreadSync;
+      return new Promise((resolve, reject) => {
+        const waiter = {
+          resolve,
+          reject,
+          signal,
+          onProgress,
+          cleanup: null,
+        };
+        if (signal) {
+          const onAbort = () => {
+            waiter.cleanup?.();
+            waiter.cleanup = null;
+            queueEntry.waiters.delete(waiter);
+            if (queuedThreadSync === queueEntry && queueEntry.waiters.size === 0) {
+              queuedThreadSync = null;
+            }
+            reject(createAbortError('Chat scan canceled.'));
+          };
+          signal.addEventListener('abort', onAbort, { once: true });
+          waiter.cleanup = () => signal.removeEventListener('abort', onAbort);
+        }
+        queueEntry.waiters.add(waiter);
       });
-      queuedThreadSync = {
-        promise: queuedPromise,
-        resolve: resolveQueued,
-        reject: rejectQueued,
-        options: {
-          targetCursors: targetCursors?.length ? [...targetCursors] : null,
-          incremental,
-          resetAttempts,
-        },
-      };
-      return queuedPromise;
     }
     return runThreadChain({ targetCursors, incremental, resetAttempts, signal, onProgress });
   }
@@ -11593,7 +11773,7 @@
   // At most three tries in a row, so a list that never completes cannot cause endless polling.
   function requestThreadChain({ force = false, incremental = true, trailing = false, targetCursors = null } = {}) {
     if (lifetime.signal.aborted || !apiSession) return Promise.resolve();
-    if (activeThreadSync && !trailing) return activeThreadSync;
+    if (activeThreadSync && !trailing) return activeThreadSync.catch(() => {});
     if (!force && (chainAttempts >= 3 || Date.now() - lastThreadListRefresh <= 5000)) {
       return Promise.resolve();
     }
