@@ -4972,6 +4972,8 @@
     removeStaleThreadsFromCacheWithDb,
     bytesToBase64,
     base64ToBytes,
+    formatBackupSize,
+    formatBackupTimestamp,
     inspectStaleThreadBackup,
     clearStaleThreadBackup,
     restoreStaleThreadsToCacheWithDb,
