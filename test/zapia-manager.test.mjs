@@ -1327,26 +1327,6 @@ test('MESSAGES dictionary maintains full key and placeholder parity between pt-B
   }
 });
 
-test('toastDurationForKind keeps warning and error notices open for 10 seconds and info notices for 4.5 seconds', () => {
-  assert.equal(manager.toastDurationForKind('info'), 4500);
-  assert.equal(manager.toastDurationForKind('warning'), 10000);
-  assert.equal(manager.toastDurationForKind('error'), 10000);
-});
-
-test('deleteConfirmationSpec builds clear single-chat and batch confirmation copy', () => {
-  assert.deepEqual(manager.deleteConfirmationSpec(['Weekly sync']), {
-    title: 'Delete chat?',
-    message: 'This permanently removes this chat from Zapia and cannot be undone.',
-    items: ['Weekly sync'],
-  });
-
-  assert.deepEqual(manager.deleteConfirmationSpec(['Weekly sync', 'Project roadmap', 'Draft notes']), {
-    title: 'Delete 3 selected chats?',
-    message: 'This permanently removes these chats from Zapia and cannot be undone.',
-    items: ['Weekly sync', 'Project roadmap', 'Draft notes'],
-  });
-});
-
 test('writeClipboardText uses navigator.clipboard first and falls back to execCommand copy when clipboard rejects', async () => {
   const written = [];
   await manager.writeClipboardText('hello', {
@@ -1429,12 +1409,10 @@ test('formatProgressBanner reports scan counts, per-page copy progress, batch pr
   assert.equal(copying.cancelable, true);
   assert.equal(copying.indeterminate, false);
   assert.equal(copying.percent, 40);
-  assert.equal(manager.formatCopyProgress({ chatIndex: 2, totalChats: 5, page: 3 }), '2/5, page 3');
   assert.equal(
     manager.formatProgressBanner({ copyState: { chatIndex: 2, totalChats: 5, page: 3 }, translate: enT }).text,
     'Copying 2/5, page 3',
   );
-  assert.equal(manager.formatCopyProgress({ chatIndex: 2, totalChats: 5, page: 3 }, enT), '2/5, page 3');
 
   const batch = manager.formatProgressBanner({ batchProgress: 'Prefixing 1/4' });
   assert.equal(batch.visible, true);
@@ -1517,58 +1495,11 @@ test('computeControlLocks keeps search, filters, and view options enabled during
   assert.equal(duringAction.copyLocked, true);
 });
 
-test('planRowReconciliation preserves existing row keys and identifies additions and removals', () => {
-  const plan = manager.planRowReconciliation(
-    ['text:A', 'text:B', 'text:C'],
-    ['text:B', 'text:D', 'text:A'],
-  );
-  assert.deepEqual(plan.removed, ['text:C']);
-  assert.deepEqual(plan.added, ['text:D']);
-  assert.deepEqual(plan.kept, ['text:B', 'text:A']);
-  assert.deepEqual(plan.order, ['text:B', 'text:D', 'text:A']);
-});
-
 test('createAbortError produces a standard AbortError for cancellation guards', () => {
   const error = manager.createAbortError('Chat scan canceled.');
   assert.equal(error instanceof Error, true);
   assert.equal(error.name, 'AbortError');
   assert.equal(error.message, 'Chat scan canceled.');
-});
-
-test('runWithSidebarHomeLock allows only one active scrollSidebarToTop call and clears on settle', async () => {
-  const state = { sidebarHomePending: false };
-  let calls = 0;
-  let releaseFirst;
-  let finallyCount = 0;
-
-  const first = manager.runWithSidebarHomeLock(
-    state,
-    () => new Promise((resolve) => {
-      calls += 1;
-      releaseFirst = resolve;
-    }),
-    () => { finallyCount += 1; },
-  );
-
-  assert.equal(state.sidebarHomePending, true);
-  assert.equal(calls, 1);
-
-  // Repeated ticks while in flight are ignored.
-  const second = manager.runWithSidebarHomeLock(state, () => { calls += 1; });
-  assert.equal(second, null);
-  assert.equal(calls, 1);
-
-  releaseFirst();
-  await first;
-  assert.equal(state.sidebarHomePending, false);
-  assert.equal(finallyCount, 1);
-
-  // Also clears sidebarHomePending when the task rejects.
-  await assert.rejects(
-    manager.runWithSidebarHomeLock(state, () => Promise.reject(new Error('scroll failed'))),
-    /scroll failed/,
-  );
-  assert.equal(state.sidebarHomePending, false);
 });
 
 test('filterChipDefinitions uses localized Plain/Unread labels and separates Unread from OR type chips', () => {
@@ -1610,58 +1541,6 @@ test('filterChipDefinitions uses localized Plain/Unread labels and separates Unr
     assert.notEqual(chip.label, '●');
     assert.ok(chip.label.trim().length > 0);
   }
-});
-
-test('drawerOptionLabels renders localized emoji-aware copy for default and custom prefixes', () => {
-  assert.deepEqual(manager.drawerOptionLabels(['✔', '🟡'], 'en'), [
-    ['prioritizeAgents', 'Prioritize 🟡 chats'],
-    ['prioritizeIds', 'Prioritize [id] chats'],
-    ['hideCompleted', 'Hide ✔ chats'],
-  ]);
-  assert.deepEqual(manager.drawerOptionLabels(['🏁', '🔥'], 'en'), [
-    ['prioritizeAgents', 'Prioritize 🔥 chats'],
-    ['prioritizeIds', 'Prioritize [id] chats'],
-    ['hideCompleted', 'Hide 🏁 chats'],
-  ]);
-  assert.deepEqual(manager.drawerOptionLabels(['✔', '🟡'], 'pt-BR'), [
-    ['prioritizeAgents', 'Priorizar conversas 🟡'],
-    ['prioritizeIds', 'Priorizar conversas [id]'],
-    ['hideCompleted', 'Ocultar conversas ✔'],
-  ]);
-});
-
-test('validatePreferencesInput returns inline errors for invalid emojis or shortcuts without throwing', () => {
-  const chord = (code) => ({ altKey: true, shiftKey: false, ctrlKey: false, metaKey: false, code });
-  const validShortcuts = {
-    'prefix-check': chord('KeyC'),
-    'prefix-yellow': chord('KeyY'),
-    delete: chord('KeyX'),
-  };
-
-  assert.equal(manager.validatePreferencesInput(['✔', '🟡'], validShortcuts), null);
-  assert.equal(manager.validatePreferencesInput(['✔', '✔'], validShortcuts), 'Use two different emojis.');
-  assert.equal(manager.validatePreferencesInput(['', '🟡'], validShortcuts), 'Use two different emojis.');
-  assert.equal(manager.validatePreferencesInput(['12345678901234567', '🟡'], validShortcuts), 'Use two different emojis.');
-
-  const duplicateShortcuts = {
-    'prefix-check': chord('KeyC'),
-    'prefix-yellow': chord('KeyC'),
-    delete: chord('KeyX'),
-  };
-  assert.equal(
-    manager.validatePreferencesInput(['✔', '🟡'], duplicateShortcuts),
-    'Use valid shortcuts that differ from one another.',
-  );
-
-  const reservedShortcuts = {
-    'prefix-check': chord('F4'),
-    'prefix-yellow': chord('KeyY'),
-    delete: chord('KeyX'),
-  };
-  assert.equal(
-    manager.validatePreferencesInput(['✔', '🟡'], reservedShortcuts),
-    'Use valid shortcuts that differ from one another.',
-  );
 });
 
 function createMockIdbDatabase(
@@ -2732,7 +2611,6 @@ test('sidebar styles include wrapping filter toolbar, non-color active cues, lis
 });
 
 test('resolveUserContentLang reads valid host BCP 47 tags and falls back to empty string', () => {
-  assert.equal(manager.MANAGED_UI_LANG, 'en');
   assert.equal(manager.resolveUserContentLang({ documentElement: { lang: 'pt-BR' } }), 'pt-BR');
   assert.equal(manager.resolveUserContentLang({ documentElement: { lang: '  pt  ' } }), 'pt');
   assert.equal(
@@ -9319,16 +9197,6 @@ test('localized pure helpers return expected pt-BR and en copy via translate par
   });
   assert.equal(ptScanBanner.text, 'Verificando conversas: 20 encontradas');
   assert.equal(enScanBanner.text, 'Scanning chats: 20 found');
-
-  // formatCopyProgress
-  assert.equal(
-    manager.formatCopyProgress({ chatIndex: 1, totalChats: 3, page: 2 }, ptT),
-    '1/3, página 2',
-  );
-  assert.equal(
-    manager.formatCopyProgress({ chatIndex: 1, totalChats: 3, page: 2 }, enT),
-    '1/3, page 2',
-  );
 
   // formatNotificationHistoryLabel
   assert.equal(manager.formatNotificationHistoryLabel(0, ptT), 'Histórico de notificações');

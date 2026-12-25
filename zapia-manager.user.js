@@ -78,8 +78,6 @@
       'panel.selectAllVisible': 'Selecionar todas visíveis',
       'panel.removePrefix': 'Remover prefixo',
       'panel.removePrefixTooltip': 'Remover o prefixo de emoji gerenciado das conversas selecionadas',
-      'drawer.prioritizeAgents': 'Priorizar conversas {emoji}',
-      'drawer.prioritizeIds': 'Priorizar conversas [id]',
       'drawer.hideCompleted': 'Ocultar conversas {emoji}',
       'panel.loadingChats': 'Carregando conversas…',
       'panel.noChats': 'Nenhuma conversa encontrada.',
@@ -134,7 +132,6 @@
       'progress.scanningOne': 'Verificando conversas: 1 encontrada',
       'progress.scanningMany': 'Verificando conversas: {count} encontradas',
       'progress.copying': 'Copiando {index}/{total}, página {page}',
-      'progress.copyPage': '{index}/{total}, página {page}',
       'notifications.regionLabel': 'Notificações',
       'notifications.drawerLabel': 'Histórico de notificações',
       'notifications.heading': 'Notificações',
@@ -372,8 +369,6 @@
       'panel.selectAllVisible': 'Select all visible',
       'panel.removePrefix': 'Remove prefix',
       'panel.removePrefixTooltip': 'Remove managed emoji prefix from selected chats',
-      'drawer.prioritizeAgents': 'Prioritize {emoji} chats',
-      'drawer.prioritizeIds': 'Prioritize [id] chats',
       'drawer.hideCompleted': 'Hide {emoji} chats',
       'panel.loadingChats': 'Loading chats…',
       'panel.noChats': 'No chats found.',
@@ -428,7 +423,6 @@
       'progress.scanningOne': 'Scanning chats: 1 found',
       'progress.scanningMany': 'Scanning chats: {count} found',
       'progress.copying': 'Copying {index}/{total}, page {page}',
-      'progress.copyPage': '{index}/{total}, page {page}',
       'notifications.regionLabel': 'Notifications',
       'notifications.drawerLabel': 'Notification History',
       'notifications.heading': 'Notifications',
@@ -1321,35 +1315,6 @@
     ];
   }
 
-  function drawerOptionLabels(prefixes = DEFAULT_PREFERENCES.prefixes, locale = activeLocale()) {
-    return [
-      ['prioritizeAgents', t('drawer.prioritizeAgents', { emoji: prefixes[1] }, locale)],
-      ['prioritizeIds', t('drawer.prioritizeIds', {}, locale)],
-      ['hideCompleted', t('drawer.hideCompleted', { emoji: prefixes[0] }, locale)],
-    ];
-  }
-
-  function validatePreferencesInput(prefixes, shortcuts) {
-    const normalizedPrefixes = prefixes.map((emoji) => String(emoji ?? '').trim());
-    if (
-      normalizedPrefixes.some((emoji) => !emoji || emoji.length > 16)
-      || new Set(normalizedPrefixes).size !== 2
-    ) {
-      return 'Use two different emojis.';
-    }
-
-    const shortcutValues = Object.values(shortcuts);
-    const labels = shortcutValues.map(shortcutLabel);
-    if (
-      shortcutValues.some(shortcutValidationError)
-      || new Set(labels).size !== labels.length
-    ) {
-      return 'Use valid shortcuts that differ from one another.';
-    }
-
-    return null;
-  }
-
   function excludeHiddenChats(chats, hiddenChats = preferences.hiddenChats) {
     const hiddenIds = new Set((hiddenChats ?? []).map((item) => (typeof item === 'string' ? item : item.id)));
     return chats.filter((chat) => !hiddenIds.has(chat.id));
@@ -2000,29 +1965,6 @@
     }
 
     return null;
-  }
-
-  function toastDurationForKind(kind = 'info') {
-    return kind === 'warning' || kind === 'error' ? 10000 : 4500;
-  }
-
-  function deleteConfirmationSpec(titles) {
-    const items = (Array.isArray(titles) ? titles : [titles])
-      .map((title) => String(title ?? '').trim())
-      .filter(Boolean);
-    const count = items.length;
-    if (count <= 1) {
-      return {
-        title: 'Delete chat?',
-        message: 'This permanently removes this chat from Zapia and cannot be undone.',
-        items,
-      };
-    }
-    return {
-      title: `Delete ${count} selected chats?`,
-      message: 'This permanently removes these chats from Zapia and cannot be undone.',
-      items,
-    };
   }
 
   function selectRootChatRows(candidates) {
@@ -3368,16 +3310,6 @@
     return error;
   }
 
-  function formatCopyProgress(copyState, translate = t) {
-    if (!copyState || !copyState.totalChats) return '';
-    const page = copyState.page > 0 ? copyState.page : 1;
-    return translate('progress.copyPage', {
-      index: copyState.chatIndex,
-      total: copyState.totalChats,
-      page,
-    });
-  }
-
   function formatProgressBanner({
     scanning = false,
     scanFound = 0,
@@ -3470,30 +3402,6 @@
       rowActionLocked: mutatingLocked,
       copyLocked: Boolean(copyRunning || actionRunning),
     };
-  }
-
-  function planRowReconciliation(previousIds, nextIds) {
-    const prevSet = new Set(previousIds);
-    const nextSet = new Set(nextIds);
-    const removed = previousIds.filter((id) => !nextSet.has(id));
-    const added = nextIds.filter((id) => !prevSet.has(id));
-    const kept = nextIds.filter((id) => prevSet.has(id));
-    return { removed, added, kept, order: [...nextIds] };
-  }
-
-  function runWithSidebarHomeLock(lockState, task, onFinally = null) {
-    if (lockState.sidebarHomePending) return null;
-    lockState.sidebarHomePending = true;
-    let pending;
-    try {
-      pending = Promise.resolve(task());
-    } catch (error) {
-      pending = Promise.reject(error);
-    }
-    return pending.finally(() => {
-      lockState.sidebarHomePending = false;
-      if (typeof onFinally === 'function') onFinally();
-    });
   }
 
   const NOTIFICATION_HISTORY_LIMIT = 50;
@@ -4928,8 +4836,6 @@
       .zapia-manager-button-cancel:hover:not(:disabled) { background: #343537; }
     `;
 
-  const MANAGED_UI_LANG = 'en';
-
   function resolveUserContentLang(doc = typeof document !== 'undefined' ? document : null) {
     const raw = doc?.documentElement?.lang ?? doc?.documentElement?.getAttribute?.('lang') ?? '';
     const trimmed = typeof raw === 'string' ? raw.trim() : '';
@@ -5007,8 +4913,6 @@
     mergeChatList,
     catalogueView,
     filterChipDefinitions,
-    drawerOptionLabels,
-    validatePreferencesInput,
     pinnedBetweenSections,
     excludeHiddenChats,
     formatCauseList,
@@ -5069,8 +4973,6 @@
     shouldShowChatManager,
     requestZapiaCacheRecovery,
     currentChatShortcut,
-    toastDurationForKind,
-    deleteConfirmationSpec,
     withoutChatId,
     shouldPassThroughShortcutKey,
     shortcutValidationError,
@@ -5083,12 +4985,8 @@
     formatUserError,
     createCodedError,
     createAbortError,
-    formatCopyProgress,
     formatProgressBanner,
     computeControlLocks,
-    planRowReconciliation,
-    runWithSidebarHomeLock,
-    MANAGED_UI_LANG,
     resolveUserContentLang,
     applyUserContentLang,
     createManagedSurface,
