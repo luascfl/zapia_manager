@@ -12968,6 +12968,502 @@ test('createChatRow delegates dynamic state to patchChatRow with identical DOM a
   }
 });
 
+test('manual refresh clears apiSession, ends loading state, and shows localized sessionExpired toast on HTTP 401 and 403', async () => {
+  const cases = [
+    {
+      status: 401,
+      locale: 'en',
+      expectedMessage: 'Your Zapia session needs a refresh. Open any chat and try again.',
+    },
+    {
+      status: 403,
+      locale: 'pt-BR',
+      expectedMessage: 'Sua sessão do Zapia precisa ser atualizada. Abra qualquer conversa e tente novamente.',
+    },
+  ];
+
+  for (const { status, locale, expectedMessage } of cases) {
+    let failWithStatus = null;
+    let threadRequests = 0;
+    const sessionUrl = 'https://app.zapia.com/api/v1/threads?contact_number=1&device_id=2&user_email=a@b.c&auth_token=tok&limit=50';
+    const makeJsonResponse = (body, responseStatus = 200) => ({
+      ok: responseStatus >= 200 && responseStatus < 300,
+      status: responseStatus,
+      async json() {
+        return structuredClone(body);
+      },
+      clone() {
+        return makeJsonResponse(body, responseStatus);
+      },
+    });
+
+    const env = bootUserscriptHarness(
+      [{ id: 'text:Existing Chat', title: 'Existing Chat', pinned: false }],
+      {
+        initialLocalStorage: {
+          zapia_manager_preferences_v1: JSON.stringify({
+            locale,
+            prefixes: ['✔', '🟡'],
+            shortcuts: {
+              'prefix-check': { altKey: true, shiftKey: false, ctrlKey: false, metaKey: false, code: 'KeyC' },
+              'prefix-yellow': { altKey: true, shiftKey: false, ctrlKey: false, metaKey: false, code: 'KeyY' },
+              delete: { altKey: true, shiftKey: false, ctrlKey: false, metaKey: false, code: 'KeyX' },
+            },
+          }),
+        },
+        setupDom(doc) {
+          doc.documentElement.lang = locale;
+          doc.documentElement.setAttribute('lang', locale);
+        },
+        transformSource: (source) => source.replace(
+          'installThreadListObserver();',
+          `window.__testThreadErrors = {
+            getApiSession: () => apiSession,
+            isScanRunning: () => chatScanRunning,
+          };
+          installThreadListObserver();`,
+        ),
+        fetchImpl: async (url) => {
+          const urlStr = String(url);
+          if (urlStr.includes('/api/v1/threads')) {
+            threadRequests += 1;
+            if (failWithStatus !== null) {
+              return makeJsonResponse({}, failWithStatus);
+            }
+            return makeJsonResponse({
+              threads: [{ id: 'ape@thread_0', label: 'Existing Chat', unread_count: 0 }],
+              threads_pinned: [],
+              has_more: false,
+              next_cursor: null,
+            });
+          }
+          return makeJsonResponse({});
+        },
+      },
+    );
+
+    try {
+      await env.sandbox.fetch(sessionUrl);
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      assert.ok(env.sandbox.__testThreadErrors.getApiSession(), 'apiSession should be seeded');
+
+      failWithStatus = status;
+      threadRequests = 0;
+
+      const refreshBtn = env.doc.querySelector('.zapia-manager-refresh');
+      assert.ok(refreshBtn, 'refresh button should exist');
+      refreshBtn.dispatchEvent({ type: 'click', bubbles: true, preventDefault() {}, stopPropagation() {} });
+      await new Promise((resolve) => setTimeout(resolve, 40));
+
+      assert.equal(threadRequests, 1);
+      assert.equal(env.sandbox.__testThreadErrors.getApiSession(), null, `HTTP ${status} must clear apiSession`);
+      assert.equal(env.sandbox.__testThreadErrors.isScanRunning(), false, 'loading state must be cleared');
+
+      const toasts = env.doc.querySelectorAll('.zapia-manager-toast');
+      assert.equal(toasts.length, 1);
+      assert.equal(toasts[0].dataset.notificationKind, 'error');
+      assert.equal(toasts[0].querySelector('.zapia-manager-toast-message')?.textContent, expectedMessage);
+      assert.equal(toasts[0].querySelectorAll('.zapia-manager-toast-action').length, 0);
+
+      // Subsequent refresh must not reuse cleared apiSession.
+      threadRequests = 0;
+      refreshBtn.dispatchEvent({ type: 'click', bubbles: true, preventDefault() {}, stopPropagation() {} });
+      await new Promise((resolve) => setTimeout(resolve, 30));
+      assert.equal(threadRequests, 0, 'cleared apiSession must not be reused for API requests');
+    } finally {
+      env.sandbox.__zapiaManager.dispose();
+    }
+  }
+});
+
+test('manual refresh shows localized threadsHttpError toast with working Retry action on HTTP 500', async () => {
+  let shouldFail = false;
+  let serverLabel = 'Initial Chat';
+  const sessionUrl = 'https://app.zapia.com/api/v1/threads?contact_number=1&device_id=2&user_email=a@b.c&auth_token=tok&limit=50';
+  const makeJsonResponse = (body, responseStatus = 200) => ({
+    ok: responseStatus >= 200 && responseStatus < 300,
+    status: responseStatus,
+    async json() {
+      return structuredClone(body);
+    },
+    clone() {
+      return makeJsonResponse(body, responseStatus);
+    },
+  });
+
+  const env = bootUserscriptHarness(
+    [{ id: 'text:Initial Chat', title: 'Initial Chat', pinned: false }],
+    {
+      setupDom(doc) {
+        doc.documentElement.setAttribute('lang', 'en');
+      },
+      transformSource: (source) => source.replace(
+        'installThreadListObserver();',
+        `window.__testThreadHttpErr = {
+          getApiSession: () => apiSession,
+          isScanRunning: () => chatScanRunning,
+          getKnownChats: () => knownChats,
+          formatUserError,
+          createCodedError,
+        };
+        installThreadListObserver();`,
+      ),
+      fetchImpl: async (url) => {
+        if (String(url).includes('/api/v1/threads')) {
+          if (shouldFail) return makeJsonResponse({}, 500);
+          return makeJsonResponse({
+            threads: [{ id: 'ape@thread_0', label: serverLabel, unread_count: 0 }],
+            threads_pinned: [],
+            has_more: false,
+            next_cursor: null,
+          });
+        }
+        return makeJsonResponse({});
+      },
+    },
+  );
+
+  try {
+    // Verify pt-BR localization as well.
+    const sampleErr = env.sandbox.__testThreadHttpErr.createCodedError('THREADS_HTTP_ERROR', '500', { status: 500 });
+    assert.equal(
+      env.sandbox.__testThreadHttpErr.formatUserError(sampleErr, 'pt-BR'),
+      'Não foi possível atualizar a lista de conversas agora. Tente novamente em instantes.',
+    );
+    assert.equal(
+      env.sandbox.__testThreadHttpErr.formatUserError(sampleErr, 'en'),
+      'Could not refresh the chat list right now. Try again in a moment.',
+    );
+
+    await env.sandbox.fetch(sessionUrl);
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    assert.ok(env.sandbox.__testThreadHttpErr.getApiSession());
+
+    shouldFail = true;
+    const refreshBtn = env.doc.querySelector('.zapia-manager-refresh');
+    refreshBtn.dispatchEvent({ type: 'click', bubbles: true, preventDefault() {}, stopPropagation() {} });
+    await new Promise((resolve) => setTimeout(resolve, 40));
+
+    assert.ok(env.sandbox.__testThreadHttpErr.getApiSession(), 'HTTP 500 must not clear apiSession');
+    assert.equal(env.sandbox.__testThreadHttpErr.isScanRunning(), false, 'loading state must be cleared');
+
+    const toasts = env.doc.querySelectorAll('.zapia-manager-toast');
+    assert.equal(toasts.length, 1);
+    assert.equal(toasts[0].dataset.notificationKind, 'error');
+    assert.equal(
+      toasts[0].querySelector('.zapia-manager-toast-message')?.textContent,
+      'Could not refresh the chat list right now. Try again in a moment.',
+    );
+    const retryBtn = toasts[0].querySelector('.zapia-manager-toast-action');
+    assert.ok(retryBtn, 'THREADS_HTTP_ERROR toast must include a Retry action button');
+    assert.equal(retryBtn.textContent, 'Retry');
+
+    // Recover server and click Retry.
+    shouldFail = false;
+    serverLabel = 'Recovered After 500';
+    retryBtn.dispatchEvent({ type: 'click', bubbles: true, preventDefault() {}, stopPropagation() {} });
+    await new Promise((resolve) => setTimeout(resolve, 40));
+
+    assert.equal(env.doc.querySelectorAll('.zapia-manager-toast').length, 0, 'Retry should dismiss error toast');
+    assert.equal(env.sandbox.__testThreadHttpErr.isScanRunning(), false);
+    assert.ok(
+      env.sandbox.__testThreadHttpErr.getKnownChats().some((chat) => chat.title === 'Recovered After 500'),
+      'Retry should run scanAllChats and reconcile updated catalogue',
+    );
+  } finally {
+    env.sandbox.__zapiaManager.dispose();
+  }
+});
+
+test('manual refresh during active background incremental sync queues a trailing full scan with live progress and reconciles catalogue', async () => {
+  const sessionUrl = 'https://app.zapia.com/api/v1/threads?contact_number=1&device_id=2&user_email=a@b.c&auth_token=tok&limit=50';
+  const pages = new Map([
+    [null, {
+      threads: [
+        { id: 'ape@t0', label: 'Chat 0', unread_count: 0 },
+        { id: 'ape@t1', label: 'Chat 1', unread_count: 0 },
+      ],
+      threads_pinned: [],
+      has_more: true,
+      next_cursor: 'cur-1',
+    }],
+    ['cur-1', {
+      threads: [
+        { id: 'ape@t2', label: 'Chat 2', unread_count: 0 },
+        { id: 'ape@t3', label: 'Chat 3', unread_count: 0 },
+      ],
+      threads_pinned: [],
+      has_more: true,
+      next_cursor: 'cur-2',
+    }],
+    ['cur-2', {
+      threads: [
+        { id: 'ape@t4', label: 'Chat 4', unread_count: 0 },
+        { id: 'ape@t5', label: 'Chat 5', unread_count: 0 },
+      ],
+      threads_pinned: [],
+      has_more: false,
+      next_cursor: null,
+    }],
+  ]);
+
+  const makeJsonResponse = (body) => ({
+    ok: true,
+    status: 200,
+    async json() {
+      return structuredClone(body);
+    },
+    clone() {
+      return makeJsonResponse(body);
+    },
+  });
+
+  let deferRequests = false;
+  const pendingFetches = [];
+  let inFlight = 0;
+  let maxInFlight = 0;
+  const fetchedCursors = [];
+
+  const env = bootUserscriptHarness([], {
+    setupDom(doc) {
+      doc.documentElement.setAttribute('lang', 'en');
+    },
+    transformSource: (source) => source.replace(
+      'installThreadListObserver();',
+      `window.__testQueuedScan = {
+        fetchThreadChain,
+        scanAllChats,
+        getScanFoundCount: () => scanFoundCount,
+        isScanRunning: () => chatScanRunning,
+        getKnownChats: () => knownChats,
+      };
+      installThreadListObserver();`,
+    ),
+    fetchImpl: (url, init = {}) => {
+      const parsed = new URL(String(url));
+      const before = parsed.searchParams.get('before');
+      fetchedCursors.push(before);
+      inFlight += 1;
+      if (inFlight > maxInFlight) maxInFlight = inFlight;
+      if (!deferRequests) {
+        inFlight -= 1;
+        return Promise.resolve(makeJsonResponse(pages.get(before)));
+      }
+      return new Promise((resolve, reject) => {
+        const entry = {
+          before,
+          resolve: () => {
+            inFlight -= 1;
+            resolve(makeJsonResponse(pages.get(before)));
+          },
+          reject: (err) => {
+            inFlight -= 1;
+            reject(err);
+          },
+        };
+        init?.signal?.addEventListener('abort', () => {
+          const err = new Error('Aborted');
+          err.name = 'AbortError';
+          entry.reject(err);
+        }, { once: true });
+        pendingFetches.push(entry);
+      });
+    },
+  });
+
+  try {
+    // Seed session and full cache so incremental sync stops after page 0.
+    await env.sandbox.fetch(sessionUrl);
+    await env.sandbox.__testQueuedScan.fetchThreadChain({ incremental: false });
+    await new Promise((resolve) => setTimeout(resolve, 20));
+
+    // Update page 2 on the server so only a full scan (incremental: false) can discover it.
+    pages.get('cur-2').threads[1].label = 'Chat 5 Updated';
+
+    deferRequests = true;
+    fetchedCursors.length = 0;
+    maxInFlight = 0;
+
+    // Start an active background incremental sync (paused on page 0).
+    const bgSync = env.sandbox.__testQueuedScan.fetchThreadChain({ incremental: true });
+    assert.equal(pendingFetches.length, 1);
+
+    // Trigger manual refresh while background incremental sync is in flight.
+    const manualScan = env.sandbox.__testQueuedScan.scanAllChats();
+    assert.equal(env.sandbox.__testQueuedScan.isScanRunning(), true);
+    assert.equal(pendingFetches.length, 1, 'manual refresh must queue instead of overlapping active sync');
+
+    // Finish background incremental sync (stops after 1 page because cur-1 is intact).
+    pendingFetches.shift().resolve();
+    await bgSync;
+    await new Promise((resolve) => setTimeout(resolve, 10));
+
+    // Queued trailing full scan should now be running page 0.
+    assert.equal(pendingFetches.length, 1);
+    assert.equal(pendingFetches[0].before, null);
+    pendingFetches.shift().resolve();
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    assert.equal(env.sandbox.__testQueuedScan.getScanFoundCount(), 2, 'onProgress should update count after page 1');
+
+    // Page 2 (cur-1)
+    assert.equal(pendingFetches.length, 1);
+    assert.equal(pendingFetches[0].before, 'cur-1');
+    pendingFetches.shift().resolve();
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    assert.equal(env.sandbox.__testQueuedScan.getScanFoundCount(), 4, 'onProgress should update count after page 2');
+
+    // Page 3 (cur-2)
+    assert.equal(pendingFetches.length, 1);
+    assert.equal(pendingFetches[0].before, 'cur-2');
+    pendingFetches.shift().resolve();
+    await manualScan;
+
+    assert.equal(maxInFlight, 1, 'queued full scan must never overlap active background sync');
+    assert.deepEqual(fetchedCursors, [null, null, 'cur-1', 'cur-2']);
+    assert.equal(env.sandbox.__testQueuedScan.isScanRunning(), false);
+    assert.ok(
+      env.sandbox.__testQueuedScan.getKnownChats().some((chat) => chat.title === 'Chat 5 Updated'),
+      'reconcileCatalogue should incorporate full scan results',
+    );
+    assert.equal(env.doc.querySelectorAll('.zapia-manager-toast').length, 0);
+  } finally {
+    env.sandbox.__zapiaManager.dispose();
+  }
+});
+
+test('canceling manual refresh while queued or while running stops cleanly without showing an error toast', async () => {
+  const sessionUrl = 'https://app.zapia.com/api/v1/threads?contact_number=1&device_id=2&user_email=a@b.c&auth_token=tok&limit=50';
+  const pages = new Map([
+    [null, {
+      threads: [{ id: 'ape@t0', label: 'Chat 0', unread_count: 0 }],
+      threads_pinned: [],
+      has_more: true,
+      next_cursor: 'cur-1',
+    }],
+    ['cur-1', {
+      threads: [{ id: 'ape@t1', label: 'Chat 1', unread_count: 0 }],
+      threads_pinned: [],
+      has_more: false,
+      next_cursor: null,
+    }],
+  ]);
+
+  const makeJsonResponse = (body) => ({
+    ok: true,
+    status: 200,
+    async json() {
+      return structuredClone(body);
+    },
+    clone() {
+      return makeJsonResponse(body);
+    },
+  });
+
+  let deferRequests = false;
+  const pendingFetches = [];
+  let abortedFetches = 0;
+
+  const env = bootUserscriptHarness([], {
+    setupDom(doc) {
+      doc.documentElement.setAttribute('lang', 'en');
+    },
+    transformSource: (source) => source.replace(
+      'installThreadListObserver();',
+      `window.__testCancelScan = {
+        fetchThreadChain,
+        scanAllChats,
+        cancelActiveOperation,
+        isScanRunning: () => chatScanRunning,
+      };
+      installThreadListObserver();`,
+    ),
+    fetchImpl: (url, init = {}) => {
+      const parsed = new URL(String(url));
+      const before = parsed.searchParams.get('before');
+      if (!deferRequests) {
+        return Promise.resolve(makeJsonResponse(pages.get(before)));
+      }
+      return new Promise((resolve, reject) => {
+        let settled = false;
+        const entry = {
+          before,
+          resolve: () => {
+            if (settled) return;
+            settled = true;
+            resolve(makeJsonResponse(pages.get(before)));
+          },
+        };
+        init?.signal?.addEventListener('abort', () => {
+          if (settled) return;
+          settled = true;
+          abortedFetches += 1;
+          const err = new Error('Aborted');
+          err.name = 'AbortError';
+          reject(err);
+        }, { once: true });
+        pendingFetches.push(entry);
+      });
+    },
+  });
+
+  try {
+    await env.sandbox.fetch(sessionUrl);
+    await env.sandbox.__testCancelScan.fetchThreadChain({ incremental: false });
+    await new Promise((resolve) => setTimeout(resolve, 20));
+
+    deferRequests = true;
+
+    // 1. Direct fetchThreadChain queued promise rejects immediately with AbortError when signal aborts before start.
+    const bgSync1 = env.sandbox.__testCancelScan.fetchThreadChain({ incremental: true });
+    assert.equal(pendingFetches.length, 1);
+    const ac = new AbortController();
+    const queuedDirect = env.sandbox.__testCancelScan.fetchThreadChain({
+      incremental: false,
+      trailing: true,
+      signal: ac.signal,
+    });
+    ac.abort();
+    await assert.rejects(queuedDirect, (err) => err?.name === 'AbortError');
+    pendingFetches.shift().resolve();
+    await bgSync1;
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    assert.equal(pendingFetches.length, 0, 'aborted queued scan must not start after active sync completes');
+
+    // 2. Manual refresh canceled while still queued resolves cleanly without error toast.
+    const bgSync2 = env.sandbox.__testCancelScan.fetchThreadChain({ incremental: true });
+    assert.equal(pendingFetches.length, 1);
+    const manualQueued = env.sandbox.__testCancelScan.scanAllChats();
+    assert.equal(env.sandbox.__testCancelScan.isScanRunning(), true);
+
+    env.sandbox.__testCancelScan.cancelActiveOperation();
+    await manualQueued;
+    assert.equal(env.sandbox.__testCancelScan.isScanRunning(), false);
+    assert.equal(env.doc.querySelectorAll('.zapia-manager-toast').length, 0);
+
+    pendingFetches.shift().resolve();
+    await bgSync2;
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    assert.equal(pendingFetches.length, 0, 'canceled manual refresh must not run after active sync finishes');
+
+    // 3. Manual refresh canceled after the queued full scan starts aborts the in-flight request cleanly.
+    const bgSync3 = env.sandbox.__testCancelScan.fetchThreadChain({ incremental: true });
+    const manualRunning = env.sandbox.__testCancelScan.scanAllChats();
+    pendingFetches.shift().resolve();
+    await bgSync3;
+    await new Promise((resolve) => setTimeout(resolve, 10));
+
+    assert.equal(pendingFetches.length, 1, 'queued full scan should now be in flight');
+    env.sandbox.__testCancelScan.cancelActiveOperation();
+    await manualRunning;
+
+    assert.equal(abortedFetches, 1, 'canceling running queued scan must abort the active HTTP request');
+    assert.equal(env.sandbox.__testCancelScan.isScanRunning(), false);
+    assert.equal(env.doc.querySelectorAll('.zapia-manager-toast').length, 0);
+  } finally {
+    env.sandbox.__zapiaManager.dispose();
+  }
+});
+
 test('setButtonTooltip normalizes tooltips, synchronizes title and aria-description, and clears blank values', () => {
   const { textButton, setButtonTooltip } = manager.createButtonHelpers(createFakeDocument());
 
@@ -13141,6 +13637,93 @@ test('all 9 persistent sidebar buttons synchronize title and aria-description ac
     hooks.selectedChatIds.add('c1');
     hooks.selectedChatIds.add('c2');
     await assertProgressCancelTransition('en');
+  } finally {
+    env.sandbox.__zapiaManager.dispose();
+  }
+});
+
+test('background requestThreadChain and reconcileCatalogue stay quiet on HTTP 401/403 and 500 while honoring apiSession invalidation', async () => {
+  let responseStatus = 200;
+  let includeUntitled = false;
+  const sessionUrl = 'https://app.zapia.com/api/v1/threads?contact_number=1&device_id=2&user_email=a@b.c&auth_token=tok&limit=50';
+  const makeJsonResponse = (body, status = 200) => ({
+    ok: status >= 200 && status < 300,
+    status,
+    async json() {
+      return structuredClone(body);
+    },
+    clone() {
+      return makeJsonResponse(body, status);
+    },
+  });
+
+  const env = bootUserscriptHarness([], {
+    setupDom(doc) {
+      doc.documentElement.setAttribute('lang', 'en');
+    },
+    transformSource: (source) => source.replace(
+      'installThreadListObserver();',
+      `window.__testBgErrors = {
+        requestThreadChain,
+        fetchThreadChain,
+        reconcileCatalogue,
+        getApiSession: () => apiSession,
+        resetUntitledThrottle: () => { lastUntitledRefresh = 0; },
+      };
+      installThreadListObserver();`,
+    ),
+    fetchImpl: async (url) => {
+      if (String(url).includes('/api/v1/threads')) {
+        if (responseStatus !== 200) return makeJsonResponse({}, responseStatus);
+        return makeJsonResponse({
+          threads: [
+            {
+              id: 'ape@thread_0',
+              label: includeUntitled ? '' : 'Stable Chat',
+              created_at: new Date().toISOString(),
+              unread_count: 0,
+            },
+          ],
+          threads_pinned: [],
+          has_more: false,
+          next_cursor: null,
+        });
+      }
+      return makeJsonResponse({});
+    },
+  });
+
+  try {
+    await env.sandbox.fetch(sessionUrl);
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    assert.ok(env.sandbox.__testBgErrors.getApiSession());
+
+    // 1. Background requestThreadChain swallows HTTP 500 quietly and keeps apiSession.
+    responseStatus = 500;
+    await env.sandbox.__testBgErrors.requestThreadChain({ force: true });
+    assert.ok(env.sandbox.__testBgErrors.getApiSession());
+    assert.equal(env.doc.querySelectorAll('.zapia-manager-toast').length, 0);
+
+    // 2. Background requestThreadChain swallows HTTP 401 quietly and clears apiSession.
+    responseStatus = 401;
+    await env.sandbox.__testBgErrors.requestThreadChain({ force: true });
+    assert.equal(env.sandbox.__testBgErrors.getApiSession(), null);
+    assert.equal(env.doc.querySelectorAll('.zapia-manager-toast').length, 0);
+
+    // 3. Re-seed with an untitled recent thread so reconcileCatalogue triggers background poll; HTTP 403 clears apiSession quietly.
+    responseStatus = 200;
+    includeUntitled = true;
+    await env.sandbox.fetch(sessionUrl);
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    assert.ok(env.sandbox.__testBgErrors.getApiSession());
+
+    responseStatus = 403;
+    env.sandbox.__testBgErrors.resetUntitledThrottle();
+    env.sandbox.__testBgErrors.reconcileCatalogue();
+    await new Promise((resolve) => setTimeout(resolve, 30));
+
+    assert.equal(env.sandbox.__testBgErrors.getApiSession(), null, 'reconcileCatalogue background 403 must clear apiSession');
+    assert.equal(env.doc.querySelectorAll('.zapia-manager-toast').length, 0, 'background errors must not show toasts');
   } finally {
     env.sandbox.__zapiaManager.dispose();
   }
