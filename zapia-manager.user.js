@@ -2552,12 +2552,17 @@
     if (!container) return;
     const statusNode = container.querySelector('[data-zapia-manager-live-status]');
     const alertNode = container.querySelector('[data-zapia-manager-live-alert]');
+    const actionsNode = container.querySelector('[data-zapia-manager-live-actions]');
     if (statusNode) {
       statusNode.textContent = '';
       statusNode.classList?.remove('zapia-manager-toast-warning');
     }
     if (alertNode) {
       alertNode.textContent = '';
+    }
+    if (actionsNode) {
+      actionsNode.replaceChildren();
+      actionsNode.hidden = true;
     }
   }
 
@@ -2566,11 +2571,17 @@
     const text = String(message ?? '');
     const statusNode = container.querySelector('[data-zapia-manager-live-status]');
     const alertNode = container.querySelector('[data-zapia-manager-live-alert]');
+    const actionsNode = container.querySelector('[data-zapia-manager-live-actions]');
     if (!statusNode && !alertNode) return false;
 
     if (!text) {
       clearLiveRegion(container);
       return true;
+    }
+
+    if (actionsNode) {
+      actionsNode.replaceChildren();
+      actionsNode.hidden = true;
     }
 
     if (kind === 'error') {
@@ -2651,7 +2662,12 @@
     alertNode.setAttribute('aria-atomic', 'true');
     alertNode.dataset.zapiaManagerLiveAlert = 'true';
 
-    feedback.append(statusNode, alertNode);
+    const actionsNode = doc.createElement('div');
+    actionsNode.className = 'zapia-manager-dialog-feedback-actions zapia-manager-toast-actions';
+    actionsNode.dataset.zapiaManagerLiveActions = 'true';
+    actionsNode.hidden = true;
+
+    feedback.append(statusNode, alertNode, actionsNode);
 
     let trigger = null;
     let shouldRestoreFocus = true;
@@ -2677,6 +2693,7 @@
       statusId,
       alertNode,
       alertId,
+      actionsNode,
       getTrigger() {
         return trigger;
       },
@@ -3497,7 +3514,7 @@
       refreshLocked: Boolean(chatScanRunning || actionRunning || copyRunning),
       mutatingLocked,
       rowActionLocked: mutatingLocked,
-      copyLocked: Boolean(copyRunning || actionRunning),
+      copyLocked: Boolean(chatScanRunning || copyRunning || actionRunning),
     };
   }
 
@@ -4718,6 +4735,8 @@
       .zapia-manager-field-error { color: #f28b82; font-size: 12px; line-height: 1.35; }
       .zapia-manager-field-error:not(:empty) { margin-top: 2px; }
       .zapia-manager-dialog-feedback { margin-top: 10px; font-size: 12px; line-height: 1.4; }
+      .zapia-manager-dialog-feedback-actions { margin-top: 8px; }
+      .zapia-manager-dialog-feedback-actions[hidden] { display: none; }
       .zapia-manager-dialog-status { color: #9be7d8; }
       .zapia-manager-dialog-status.zapia-manager-toast-warning { color: #f0b65a; }
       .zapia-manager-dialog-status:not(:empty) { padding: 6px 8px; border-radius: 5px; background: #163832; border: 1px solid #32bfa6; }
@@ -6650,13 +6669,48 @@
 
   function toast(message, kind = 'info', options = {}) {
     if (lifetime.signal.aborted) return null;
-    const hasActions = (Array.isArray(options?.actions) && options.actions.length > 0) || Boolean(options?.action);
-    if (!hasActions) {
-      const openDialogs = [...document.querySelectorAll('dialog[open].zapia-manager-settings')];
-      const openDialog = openDialogs[openDialogs.length - 1] ?? null;
-      if (openDialog && announceInLiveRegion(openDialog, message, kind)) {
-        return null;
+    const actionList = Array.isArray(options?.actions) ? options.actions : [];
+    const singleAction = options?.action && typeof options.action.onClick === 'function' && options.action.label
+      ? options.action
+      : null;
+    const hasActions = actionList.length > 0 || Boolean(singleAction);
+    const openDialogs = [...document.querySelectorAll('dialog[open].zapia-manager-settings')];
+    const openDialog = openDialogs[openDialogs.length - 1] ?? null;
+    const actionsNode = openDialog?.querySelector('[data-zapia-manager-live-actions]') ?? null;
+    if (openDialog && (!hasActions || actionsNode) && announceInLiveRegion(openDialog, message, kind)) {
+      if (hasActions && actionsNode) {
+        const dismiss = () => clearLiveRegion(openDialog);
+        for (const action of actionList) {
+          if (!action || typeof action.onClick !== 'function') continue;
+          const actionBtn = textButton(
+            action.label,
+            action.title || action.label,
+            async () => {
+              if (action.dismissOnClick) dismiss();
+              await action.onClick({ dismiss, id: null });
+            },
+          );
+          actionBtn.classList.add('zapia-manager-toast-action');
+          if (action.variant === 'warning' || action.tone === 'warning') {
+            actionBtn.classList.add('zapia-manager-toast-action-warning');
+          }
+          actionsNode.append(actionBtn);
+        }
+        if (singleAction) {
+          const actionBtn = textButton(
+            singleAction.label,
+            singleAction.title || singleAction.label,
+            async () => {
+              dismiss();
+              await singleAction.onClick();
+            },
+          );
+          actionBtn.classList.add('zapia-manager-toast-action');
+          actionsNode.append(actionBtn);
+        }
+        actionsNode.hidden = actionsNode.children.length === 0;
       }
+      return null;
     }
     return notificationCenter.notify(message, kind, options);
   }
@@ -10704,12 +10758,20 @@
       renderManagerPanel();
       return;
     }
-    const copyProgressKey = `${copyProgress ?? ''}|${activeLocale()}|${chatActionDepth > 0 ? 1 : 0}`;
+    const copyRunning = Boolean(copyState || copyProgress);
+    const locks = computeControlLocks({
+      chatScanRunning,
+      chatActionDepth,
+      copyRunning,
+      onlyUnprefixed: preferences.view.onlyUnprefixed,
+    });
+    const locksKey = `${locks.mutatingLocked}|${locks.rowActionLocked}|${locks.refreshLocked}|${locks.copyLocked}|${locks.searchLocked}|${locks.filtersLocked}`;
+    const copyProgressKey = `${copyProgress ?? ''}|${activeLocale()}|${locksKey}`;
     if (panelShell.lastCopyProgressKey !== copyProgressKey) {
       panelShell.copyContextBtn.textContent = copyProgress
         ? t('panel.copyingContext', { progress: copyProgress })
         : t('panel.copyContext');
-      panelShell.copyContextBtn.disabled = Boolean(copyProgress || chatActionDepth > 0);
+      panelShell.copyContextBtn.disabled = locks.copyLocked;
       panelShell.lastCopyProgressKey = copyProgressKey;
     }
     syncProgressBanner(panelShell);
@@ -13072,7 +13134,7 @@
 
   async function copySelectedChatsContext(explicitChats = null) {
     const chats = Array.isArray(explicitChats) ? explicitChats : selectedChats(knownChats, selectedChatIds);
-    if (copyProgress || copyState || !chats.length) return;
+    if (copyProgress || copyState || chatScanRunning || chatActionDepth > 0 || !chats.length) return;
     if (!apiSession) {
       throw createCodedError(
         'API_SESSION_MISSING',
@@ -13190,7 +13252,7 @@
       try {
         copyProgress = `${completedChats}/${chats.length}`;
         copyState = { chatIndex: Math.min(chats.length, completedChats + 1), totalChats: chats.length, page: 1 };
-        updateCopyProgress();
+        renderManagerPanel();
         const workerCount = Math.min(COPY_CONTEXT_CONCURRENCY, jobs.length);
         await Promise.all(Array.from({ length: workerCount }, () => worker()));
         if (firstError) throw firstError;
@@ -13205,7 +13267,7 @@
         copyAbortController = null;
         copyState = null;
         copyProgress = '';
-        updateCopyProgress();
+        renderManagerPanel();
       }
 
       if (aborted) return;
@@ -13235,7 +13297,12 @@
             title: t('copy.retryFailedTooltip', {}, locale),
             tone: 'warning',
             dismissOnClick: true,
-            onClick: () => copySelectedChatsContext(failedChats),
+            onClick: () => {
+              for (const openContextDialog of document.querySelectorAll('dialog[open].zapia-manager-context-dialog')) {
+                openContextDialog.close();
+              }
+              return copySelectedChatsContext(failedChats);
+            },
           },
           {
             label: t('copy.copyDiagnostic', {}, locale),
@@ -13248,8 +13315,10 @@
                 failed,
                 missing,
               });
+              const openDialogs = [...document.querySelectorAll('dialog[open].zapia-manager-settings')];
+              const openDialog = openDialogs[openDialogs.length - 1] ?? null;
               try {
-                await writeClipboardText(JSON.stringify(report, null, 2));
+                await writeClipboardText(JSON.stringify(report, null, 2), { container: openDialog });
                 toast(t('copy.diagnosticCopied', {}, locale), 'info');
               } catch {
                 toast(t('copy.diagnosticCopyFailed', {}, locale), 'error');
