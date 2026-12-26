@@ -1060,6 +1060,93 @@ test('titleFromCacheText picks the longest known title found in a cache record',
   assert.equal(manager.titleFromCacheText('anything', []), null);
 });
 
+test('createCandidateTitleMatcher preserves overlapping, equal-length tie-breaking, UTF-8, invalid binary bytes, and fallback semantics', () => {
+  const encoder = new TextEncoder();
+
+  // 1. Overlapping prefix/suffix/infix/nested titles
+  const overlapTitles = ['ab', 'bc', 'cd', 'abc', 'bcd', 'abcd'];
+  const overlapMatcher = manager.createCandidateTitleMatcher(overlapTitles);
+  assert.equal(overlapMatcher.usesByteMatcher, true);
+  assert.equal(overlapMatcher.matchBytes(encoder.encode('xxabcdyy')), 'abcd');
+  assert.equal(overlapMatcher.matchBytes(encoder.encode('xxabcyy')), 'abc');
+  assert.equal(overlapMatcher.matchBytes(encoder.encode('xxbcdyy')), 'bcd');
+  assert.equal(overlapMatcher.matchBytes(encoder.encode('xxab--bcdyy')), 'bcd');
+  assert.equal(manager.titleFromCacheText('xxab--bcdyy', overlapTitles, { matcher: overlapMatcher }), 'bcd');
+
+  // 2. Equal-length tie-breaking follows candidate order, even if a later candidate appears earlier in the blob
+  const tieTitles = ['Alpha', 'Bravo', 'Gamma'];
+  const tieMatcher = manager.createCandidateTitleMatcher(tieTitles);
+  assert.equal(tieMatcher.matchBytes(encoder.encode('Gamma ... Bravo ... Alpha')), 'Alpha');
+  assert.equal(tieMatcher.matchBytes(encoder.encode('Gamma ... Bravo')), 'Bravo');
+  assert.equal(
+    manager.titleFromCacheText('Gamma ... Bravo ... Alpha', tieTitles, { matcher: tieMatcher }),
+    manager.titleFromCacheText('Gamma ... Bravo ... Alpha', tieTitles),
+  );
+
+  // 3. Multi-byte UTF-8 (accented Portuguese + 4-byte emoji) adjacent to arbitrary invalid binary bytes
+  const utf8Titles = ['ação', 'Ação rápida', 'Épico', 'Projeto 🚀 lançamento'];
+  const utf8Matcher = manager.createCandidateTitleMatcher(utf8Titles);
+  assert.equal(utf8Matcher.usesByteMatcher, true);
+
+  const concatBytes = (...parts) => {
+    const total = parts.reduce((sum, part) => sum + part.length, 0);
+    const out = new Uint8Array(total);
+    let offset = 0;
+    for (const part of parts) {
+      out.set(part, offset);
+      offset += part.length;
+    }
+    return out;
+  };
+
+  // Invalid bytes: 0xFF, 0x80, truncated 2-byte lead 0xC3, truncated 3-byte lead 0xE2 0x82
+  const blobAccented = concatBytes(
+    new Uint8Array([0xff, 0x80, 0xc3]),
+    encoder.encode('Ação rápida'),
+    new Uint8Array([0xe2, 0x82, 0xfe]),
+  );
+  assert.equal(utf8Matcher.matchBytes(blobAccented), 'Ação rápida');
+
+  // Truncated 0xC3 immediately before multi-byte lead 0xC3 0x89 ('É')
+  const blobLeadingLead = concatBytes(
+    new Uint8Array([0xc3]),
+    encoder.encode('Épico'),
+    new Uint8Array([0x80]),
+  );
+  assert.equal(utf8Matcher.matchBytes(blobLeadingLead), 'Épico');
+
+  // 4-byte emoji title surrounded by invalid binary framing
+  const blobEmoji = concatBytes(
+    new Uint8Array([0x00, 0xfe, 0xff]),
+    encoder.encode('Projeto 🚀 lançamento'),
+    new Uint8Array([0x80, 0xbf]),
+  );
+  assert.equal(utf8Matcher.matchBytes(blobEmoji), 'Projeto 🚀 lançamento');
+
+  // 4. Fallback when TextEncoder is unavailable
+  const noEncoderMatcher = manager.createCandidateTitleMatcher(utf8Titles, { encoder: null });
+  assert.equal(noEncoderMatcher.usesByteMatcher, false);
+  assert.equal(noEncoderMatcher.matchBytes(blobAccented), 'Ação rápida');
+  assert.equal(manager.titleFromCacheText('...Épico...', utf8Titles, { matcher: noEncoderMatcher }), 'Épico');
+
+  // 5. Fallback when a candidate title contains U+FFFD (must match invalid bytes decoded as U+FFFD)
+  const replacementTitles = ['ok', 'Bad \uFFFD title'];
+  const replacementMatcher = manager.createCandidateTitleMatcher(replacementTitles);
+  assert.equal(replacementMatcher.usesByteMatcher, false);
+  const blobWithInvalidByteForReplacement = concatBytes(
+    encoder.encode('Bad '),
+    new Uint8Array([0xff]),
+    encoder.encode(' title'),
+  );
+  assert.equal(replacementMatcher.matchBytes(blobWithInvalidByteForReplacement), 'Bad \uFFFD title');
+
+  // 6. Empty or <2-char candidates
+  const emptyMatcher = manager.createCandidateTitleMatcher(['', 'a']);
+  assert.deepEqual(emptyMatcher.titles, []);
+  assert.equal(emptyMatcher.matchBytes(encoder.encode('anything')), null);
+  assert.equal(manager.titleFromCacheText('anything', [], { matcher: emptyMatcher }), null);
+});
+
 test('reconcileChatList gives every server thread its own entry and keeps same-titled chats apart', () => {
   const chats = [
     { id: 'text:Alpha', title: 'Alpha', pinned: false },
@@ -1954,6 +2041,171 @@ test('readStaleThreadTitles batches store.get calls into 1 readonly transaction 
   // Empty id list opens zero transactions
   assert.deepEqual(await manager.readStaleThreadTitles(db, [], candidates), []);
   assert.equal(db._transactions.length, 1);
+
+  // Empty candidate list returns null titles immediately and opens zero transactions
+  assert.deepEqual(
+    await manager.readStaleThreadTitles(db, ['id-1', 'id-2'], []),
+    [{ id: 'id-1', title: null }, { id: 'id-2', title: null }],
+  );
+  assert.deepEqual(
+    await manager.readStaleThreadTitles(db, ['id-1'], ['', 'a']),
+    [{ id: 'id-1', title: null }],
+  );
+  assert.equal(db._transactions.length, 1);
+
+  // Prebuilt matcher works with subarray Uint8Array views (non-zero byteOffset)
+  const padded = new Uint8Array(64);
+  const encodedTitle = encoder.encode('Alpha Beta');
+  padded.set(encodedTitle, 10);
+  db._data.set('id-subarray', padded.subarray(10, 10 + encodedTitle.length));
+  const prebuilt = manager.createCandidateTitleMatcher(prepared, { prepared: true });
+  assert.deepEqual(
+    await manager.readStaleThreadTitles(db, ['id-subarray'], prepared, { prepared: true, matcher: prebuilt }),
+    [{ id: 'id-subarray', title: 'Alpha Beta' }],
+  );
+  assert.equal(db._transactions.length, 2);
+});
+
+test('staleThreadTitles caches compiled matcher by candidateCatalogueKey and skips DB open when no candidates exist', async () => {
+  const encoder = new TextEncoder();
+  const entries = new Map([
+    ['stale-1', encoder.encode('\u0001..Alpha Chat..\u0000')],
+    ['stale-2', encoder.encode('\u0001..Beta Chat..\u0000')],
+  ]);
+  const db = createMockIdbDatabase(entries);
+  let openCount = 0;
+
+  const harness = createUserscriptVmHarness({
+    vmMode: 'createContext',
+    alwaysConnected: true,
+    disableQueries: true,
+    sandboxOverrides: {
+      TextEncoder,
+      TextDecoder,
+      indexedDB: {
+        open(name) {
+          if (name === 'basechatsbox') openCount += 1;
+          const req = { result: null, error: null, onupgradeneeded: null, onsuccess: null, onerror: null };
+          queueMicrotask(() => {
+            if (name === 'basechatsbox') {
+              req.result = db;
+              req.onsuccess?.();
+            } else {
+              req.error = new Error(`Unexpected DB ${name}`);
+              req.onerror?.();
+            }
+          });
+          return req;
+        },
+      },
+    },
+    transformSource: (source) => source.replace(
+      'installThreadListObserver();',
+      `window.__testStaleMatcher = {
+        staleThreadTitles,
+        getCandidateTitleMatcher,
+        addRetainedTitles: (titles) => { for (const title of titles) retainedTitles.add(title); },
+      };
+      installThreadListObserver();`,
+    ),
+  });
+
+  try {
+    const api = harness.sandbox.__testStaleMatcher;
+
+    // With zero candidate titles, staleThreadTitles returns null titles without opening IndexedDB
+    assert.deepEqual(
+      Array.from(await api.staleThreadTitles(['stale-1']), (row) => Object.assign({}, row)),
+      [{ id: 'stale-1', title: null }],
+    );
+    assert.equal(openCount, 0);
+    assert.equal(db._transactions.length, 0);
+
+    // Adding a candidate title builds and caches the matcher under candidateCatalogueKey()
+    api.addRetainedTitles(['Alpha Chat']);
+    const matcher1 = api.getCandidateTitleMatcher();
+    const matcher2 = api.getCandidateTitleMatcher();
+    assert.equal(matcher1, matcher2);
+    assert.equal(matcher1.usesByteMatcher, true);
+
+    assert.deepEqual(
+      Array.from(await api.staleThreadTitles(['stale-1', 'stale-2']), (row) => Object.assign({}, row)),
+      [{ id: 'stale-1', title: 'Alpha Chat' }, { id: 'stale-2', title: null }],
+    );
+    assert.equal(openCount, 1);
+
+    // Changing the candidate catalogue invalidates the cached matcher and resolves newly added titles
+    api.addRetainedTitles(['Beta Chat']);
+    const matcher3 = api.getCandidateTitleMatcher();
+    assert.notEqual(matcher3, matcher1);
+    assert.deepEqual(
+      Array.from(await api.staleThreadTitles(['stale-1', 'stale-2']), (row) => Object.assign({}, row)),
+      [{ id: 'stale-1', title: 'Alpha Chat' }, { id: 'stale-2', title: 'Beta Chat' }],
+    );
+  } finally {
+    harness.dispose();
+  }
+});
+
+test('readStaleThreadTitles cached byte matcher scales linearly O(S * B) and outperforms legacy decode + linear scan', async () => {
+  const candidateCount = 500;
+  const candidates = Array.from(
+    { length: candidateCount },
+    (_, i) => `Conversa sobre prospecção comercial número ${String(i).padStart(4, '0')}`,
+  );
+  const prepared = manager.prepareCandidateTitles(candidates);
+
+  // Build 4 multi-megabyte unmatched binary blobs (4 MB total) with mixed ASCII and invalid UTF-8 bytes
+  const blobSize = 1024 * 1024;
+  const blobCount = 4;
+  const baseBlob = new Uint8Array(blobSize);
+  for (let i = 0; i < blobSize; i++) {
+    baseBlob[i] = (i * 31 + 17) & 0xff;
+  }
+  const entries = new Map();
+  const ids = [];
+  for (let s = 0; s < blobCount; s++) {
+    const id = `unmatched-${s}`;
+    ids.push(id);
+    entries.set(id, baseBlob);
+  }
+  const db = createMockIdbDatabase(entries);
+
+  // Compile cached matcher once
+  const matcher = manager.createCandidateTitleMatcher(prepared, { prepared: true });
+  assert.equal(matcher.usesByteMatcher, true);
+
+  // Legacy baseline: TextDecoder.decode(bytes) + linear titleFromCacheText(text, prepared, { sorted: true })
+  const decoder = new TextDecoder('utf-8');
+  const legacyStart = performance.now();
+  const legacyResults = ids.map((id) => {
+    const bytes = entries.get(id);
+    return { id, title: manager.titleFromCacheText(decoder.decode(bytes), prepared, { sorted: true }) };
+  });
+  const legacyMs = performance.now() - legacyStart;
+
+  // Optimized path: readStaleThreadTitles with cached byte matcher
+  const fastStart = performance.now();
+  const fastResults = await manager.readStaleThreadTitles(db, ids, prepared, { prepared: true, matcher });
+  const fastMs = performance.now() - fastStart;
+
+  assert.deepEqual(fastResults, legacyResults);
+  assert.equal(fastResults.every((entry) => entry.title === null), true);
+  // Cached byte matcher must be substantially faster than legacy O(S * C * B) decode + linear scans
+  assert.ok(
+    fastMs < legacyMs,
+    `Expected cached byte matcher (${fastMs.toFixed(1)}ms) to beat legacy decode+linear scan (${legacyMs.toFixed(1)}ms)`,
+  );
+
+  // Early-exit check: top-priority max-length title at start of a 4 MB blob returns immediately
+  const encoder = new TextEncoder();
+  const hitBlob = new Uint8Array(4 * 1024 * 1024);
+  hitBlob.set(encoder.encode(prepared[0]), 4);
+  const earlyStart = performance.now();
+  const earlyHit = matcher.matchBytes(hitBlob);
+  const earlyMs = performance.now() - earlyStart;
+  assert.equal(earlyHit, prepared[0]);
+  assert.ok(earlyMs < 50, `Expected early exit on top-priority hit to complete quickly, took ${earlyMs.toFixed(1)}ms`);
 });
 
 test('purgeStaleThreads slices stale IDs to 12 before IndexedDB reads while preserving moreCount and full deletion', async () => {
