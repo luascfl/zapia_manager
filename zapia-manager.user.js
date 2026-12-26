@@ -339,6 +339,8 @@
       'storage.sessionOnlyGeneric': 'Não foi possível salvar no armazenamento do navegador. Esta alteração vale apenas nesta sessão.',
       'storage.hiddenChatSessionOnlyQuota': '"{title}" ocultada apenas nesta sessão porque o armazenamento do navegador está cheio.',
       'storage.hiddenChatSessionOnlyGeneric': '"{title}" ocultada apenas nesta sessão porque não foi possível salvar no armazenamento do navegador.',
+      'storage.restoredChatSessionOnlyQuota': '"{title}" restaurada apenas nesta sessão porque o armazenamento do navegador está cheio.',
+      'storage.restoredChatSessionOnlyGeneric': '"{title}" restaurada apenas nesta sessão porque não foi possível salvar no armazenamento do navegador.',
       'storage.clearBackupAndRetry': 'Limpar backup e tentar novamente',
       'storage.clearBackupAndRetryTooltip': 'Limpar o backup do cache desatualizado e tentar salvar as configurações novamente',
       'storage.openSettings': 'Abrir configurações',
@@ -644,6 +646,8 @@
       'storage.sessionOnlyGeneric': 'Could not save to browser storage. This change applies to this session only.',
       'storage.hiddenChatSessionOnlyQuota': 'Hid "{title}" for this session only because browser storage is full.',
       'storage.hiddenChatSessionOnlyGeneric': 'Hid "{title}" for this session only because browser storage could not be saved.',
+      'storage.restoredChatSessionOnlyQuota': 'Restored "{title}" for this session only because browser storage is full.',
+      'storage.restoredChatSessionOnlyGeneric': 'Restored "{title}" for this session only because browser storage could not be saved.',
       'storage.clearBackupAndRetry': 'Clear backup & retry',
       'storage.clearBackupAndRetryTooltip': 'Clear the stale-cache backup and retry saving settings',
       'storage.openSettings': 'Open settings',
@@ -1084,6 +1088,10 @@
   const PENDING_FULL_SCAN_IDLE_MS = 20_000;
   const UNLABELED_TITLE_MISS_TTL_MS = 10_000;
   const UTF8_DECODER = typeof TextDecoder === 'function' ? new TextDecoder('utf-8') : null;
+  const UTF8_ENCODER = typeof TextEncoder === 'function' ? new TextEncoder() : null;
+  // U+FFFD or unpaired UTF-16 surrogates cannot be matched on raw UTF-8 bytes
+  // with exact TextDecoder('utf-8') equivalence, so those trigger string fallback.
+  const UNSAFE_BYTE_MATCH_PATTERN = /\uFFFD|(?:^|[^\uD800-\uDBFF])[\uDC00-\uDFFF]|[\uD800-\uDBFF](?:$|[^\uDC00-\uDFFF])/;
 
   const CHAT_HEADER_BOTTOM = 70;
 
@@ -1612,31 +1620,10 @@
     return String(text).normalize('NFC').replace(/\uFE0F/gu, '').replace(/\s+/gu, ' ').trim();
   }
 
-  // pages: [{ before, nextCursor, hasMore, threads: [{ id, label }] }]. Returns the
-  // full server thread list (Map id -> thread) only when the page chain from the
-  // first page to a page with hasMore=false was observed without gaps.
-  function threadListFromPages(pages) {
-    const byCursor = new Map(pages.map((page) => [page.before, page]));
-    const visited = new Set();
-    const threads = new Map();
-    let cursor = null;
-
-    for (;;) {
-      if (visited.has(cursor)) return null;
-      visited.add(cursor);
-      const page = byCursor.get(cursor);
-      if (!page) return null;
-      for (const thread of page.threads) threads.set(thread.id, thread);
-      if (!page.hasMore) return threads;
-      if (!page.nextCursor) return null;
-      cursor = page.nextCursor;
-    }
-  }
-
-  // Returns true when following nextCursor links from startCursor in pages reaches a page
-  // with hasMore=false without gaps, cycles, or revisiting any cursor in blockedCursors.
-  function hasIntactTail(pages, startCursor, blockedCursors = null) {
-    if (!startCursor) return false;
+  // Walks nextCursor links from startCursor over a Map (keyed by page.before) or array of
+  // pages, invoking onPage(page) for each visited page. Returns true only when the chain
+  // reaches a page with hasMore=false without gaps, cycles, or blocked cursors.
+  function walkThreadPageChain(pages, { startCursor = null, blockedCursors = null, onPage = null } = {}) {
     const byCursor = pages instanceof Map
       ? pages
       : new Map(pages.map((page) => [page.before, page]));
@@ -1648,10 +1635,31 @@
       visited.add(cursor);
       const page = byCursor.get(cursor);
       if (!page) return false;
+      if (onPage) onPage(page);
       if (!page.hasMore) return true;
       if (!page.nextCursor) return false;
       cursor = page.nextCursor;
     }
+  }
+
+  // pages: Map (keyed by page.before) or [{ before, nextCursor, hasMore, threads: [{ id, label }] }].
+  // Returns the full server thread list (Map id -> thread) only when the page chain from the
+  // first page to a page with hasMore=false was observed without gaps.
+  function threadListFromPages(pages) {
+    const threads = new Map();
+    const complete = walkThreadPageChain(pages, {
+      onPage(page) {
+        for (const thread of page.threads) threads.set(thread.id, thread);
+      },
+    });
+    return complete ? threads : null;
+  }
+
+  // Returns true when following nextCursor links from startCursor in pages reaches a page
+  // with hasMore=false without gaps, cycles, or revisiting any cursor in blockedCursors.
+  function hasIntactTail(pages, startCursor, blockedCursors = null) {
+    if (!startCursor) return false;
+    return walkThreadPageChain(pages, { startCursor, blockedCursors });
   }
 
   // Only a chat created within the last 180s counts as "about to get a title".
@@ -1662,31 +1670,20 @@
   // Walks the active null -> nextCursor chain and returns the page cursors holding
   // at least one recent untitled thread.
   function untitledPageCursors(pages, now = Date.now()) {
-    const byCursor = pages instanceof Map
-      ? pages
-      : new Map(pages.map((page) => [page.before, page]));
-    const visited = new Set();
     const cursors = [];
-    let cursor = null;
-
-    for (;;) {
-      if (visited.has(cursor)) return [];
-      visited.add(cursor);
-      const page = byCursor.get(cursor);
-      if (!page) return [];
-      if (page.threads.some((thread) => isRecentUntitledThread(thread, now))) {
-        cursors.push(page.before);
-      }
-      if (!page.hasMore) return cursors;
-      if (!page.nextCursor) return [];
-      cursor = page.nextCursor;
-    }
+    const complete = walkThreadPageChain(pages, {
+      onPage(page) {
+        if (page.threads.some((thread) => isRecentUntitledThread(thread, now))) {
+          cursors.push(page.before);
+        }
+      },
+    });
+    return complete ? cursors : [];
   }
 
   // Deterministic summary of the complete server thread list, or null when incomplete.
   function threadListSignature(pages) {
-    const list = pages instanceof Map ? [...pages.values()] : pages;
-    const server = threadListFromPages(list);
+    const server = threadListFromPages(pages);
     if (!server) return null;
     const parts = [];
     for (const thread of server.values()) {
@@ -5041,6 +5038,7 @@
     threadListSignature,
     titleFromCacheText,
     prepareCandidateTitles,
+    createCandidateTitleMatcher,
     createVisibilityPoller,
     createThreadCachePool,
     readPendingThreadIdsFromDb,
@@ -5987,7 +5985,7 @@
       scanning: chatScanRunning,
       acting: chatActionDepth > 0,
       staleThreads: staleThreadIds.length,
-      threadChainComplete: Boolean(threadListFromPages([...threadPages.values()])),
+      threadChainComplete: Boolean(threadListFromPages(threadPages)),
       threadChainAttempts: chainAttempts,
       threadSyncInFlight: Boolean(activeThreadSync),
       hasApiSession: Boolean(apiSession),
@@ -8477,6 +8475,16 @@
           if (!focusIfAvailable(nextTarget, document)) {
             focusIfAvailable(save, document);
           }
+          if (result && !result.persisted) {
+            managed.announce(
+              result.message || (
+                result.code === 'QUOTA_EXCEEDED'
+                  ? t('storage.sessionOnlyQuota')
+                  : t('storage.sessionOnlyGeneric')
+              ),
+              'warning',
+            );
+          }
         });
         row.append(label, restore);
         hiddenList.append(row);
@@ -9591,15 +9599,39 @@
 
   function unhideChat(chatId) {
     const current = preferences.hiddenChats ?? [];
-    const result = savePreferences(
-      { ...preferences, hiddenChats: current.filter((c) => c.id !== chatId) },
-      window.localStorage,
-    );
-    if (result.ok) {
-      markPreferencesPersisted();
-      renderManagerPanel();
+    const target = current.find((c) => c.id === chatId);
+    if (!target) {
+      return {
+        ok: true,
+        alreadyVisible: true,
+        persisted: !hasUnsavedPreferences,
+        appliedInMemory: false,
+        code: null,
+        message: null,
+      };
     }
-    return result;
+    const displayTitle = target.title || chatId;
+    let resolvedWarningMessage = null;
+    const result = applyPreferenceUpdate(
+      { ...preferences, hiddenChats: current.filter((c) => c.id !== chatId) },
+      {
+        warningMessage: (saveResult) => {
+          resolvedWarningMessage = saveResult.code === 'QUOTA_EXCEEDED'
+            ? t('storage.restoredChatSessionOnlyQuota', { title: displayTitle })
+            : t('storage.restoredChatSessionOnlyGeneric', { title: displayTitle });
+          return resolvedWarningMessage;
+        },
+      },
+    );
+    renderManagerPanel();
+    return {
+      ok: true,
+      alreadyVisible: false,
+      persisted: result.persisted,
+      appliedInMemory: result.appliedInMemory,
+      code: result.code ?? null,
+      message: resolvedWarningMessage ?? result.message ?? null,
+    };
   }
 
   async function attemptUnavailableChatDelete(chat) {
@@ -10864,26 +10896,30 @@
     return shell;
   }
 
-  function updateBatchProgress() {
-    if (!panelShell) {
-      renderManagerPanel();
-      return;
-    }
+  function syncPanelSummary(shell, visibleCount) {
     const summaryText = formatPanelSummaryText({
       batchProgress,
       chatScanRunning,
       selectedCount: selectedChatIds.size,
-      visibleCount: panelShell.renderedChats.length,
+      visibleCount,
       totalCount: knownChats.length,
       activeFilters,
       view: preferences.view,
       searchQuery: catalogueSearchQuery,
       translate: t,
     });
-    if (panelShell.lastSummaryText !== summaryText) {
-      panelShell.summary.textContent = summaryText;
-      panelShell.lastSummaryText = summaryText;
+    if (shell.lastSummaryText !== summaryText) {
+      shell.summary.textContent = summaryText;
+      shell.lastSummaryText = summaryText;
     }
+  }
+
+  function updateBatchProgress() {
+    if (!panelShell) {
+      renderManagerPanel();
+      return;
+    }
+    syncPanelSummary(panelShell, panelShell.renderedChats.length);
     syncProgressBanner(panelShell);
   }
 
@@ -10907,8 +10943,7 @@
     return Boolean(panelShell && panelShell.panel.isConnected !== false && panelShell.panel.parentNode);
   }
 
-  function panelRenderInputKey() {
-    const selectionKey = selectedChatIds.size === 0 ? '' : [...selectedChatIds].join('\0');
+  function resolvePanelControlLocks() {
     const copyRunning = Boolean(copyState || copyProgress);
     const locks = computeControlLocks({
       chatScanRunning,
@@ -10917,6 +10952,12 @@
       onlyUnprefixed: preferences.view.onlyUnprefixed,
     });
     const locksKey = `${locks.mutatingLocked}|${locks.rowActionLocked}|${locks.refreshLocked}|${locks.copyLocked}|${locks.searchLocked}|${locks.filtersLocked}`;
+    return { locks, locksKey };
+  }
+
+  function panelRenderInputKey() {
+    const selectionKey = selectedChatIds.size === 0 ? '' : [...selectedChatIds].join('\0');
+    const { locksKey } = resolvePanelControlLocks();
     return [
       filteredChatsCacheKey(),
       locksKey,
@@ -10975,15 +11016,8 @@
     if (!skipLayoutSync && (!hadShell || minimizedChanged)) {
       syncNativeSidebarLayout();
     }
-    const copyRunning = Boolean(copyState || copyProgress);
-    const locks = computeControlLocks({
-      chatScanRunning,
-      chatActionDepth,
-      copyRunning,
-      onlyUnprefixed: preferences.view.onlyUnprefixed,
-    });
+    const { locks, locksKey } = resolvePanelControlLocks();
     const busy = locks.mutatingLocked;
-    const locksKey = `${locks.mutatingLocked}|${locks.rowActionLocked}|${locks.refreshLocked}|${locks.copyLocked}|${locks.searchLocked}|${locks.filtersLocked}`;
     const chats = precomputedChats ?? filteredChats();
 
     try {
@@ -10996,21 +11030,7 @@
         applyPanelLocale(shell, locale);
       }
 
-      const summaryText = formatPanelSummaryText({
-        batchProgress,
-        chatScanRunning,
-        selectedCount: selectedChatIds.size,
-        visibleCount: chats.length,
-        totalCount: knownChats.length,
-        activeFilters,
-        view: preferences.view,
-        searchQuery: catalogueSearchQuery,
-        translate: t,
-      });
-      if (shell.lastSummaryText !== summaryText) {
-        shell.summary.textContent = summaryText;
-        shell.lastSummaryText = summaryText;
-      }
+      syncPanelSummary(shell, chats.length);
 
       if (shell.lastLocksKey !== locksKey) {
         shell.settingsBtn.disabled = locks.mutatingLocked;
@@ -11722,7 +11742,7 @@
   let threadsVersion = 0;
   let reconciledKey = '';
   let serverKeysCache = { version: -1, keys: null };
-  let candidateTitlesCache = { key: '', titles: [] };
+  let candidateTitlesCache = { key: '', titles: [], matcher: null };
   const unlabeledTitleCache = new Map();
   let untitledRefreshes = 0;
   let lastUntitledRefresh = 0;
@@ -12237,7 +12257,7 @@
   // still has no title (Zapia names it ~15 s after the first message).
   function serverLabelKeys() {
     if (serverKeysCache.version === threadsVersion) return serverKeysCache.keys;
-    const server = threadListFromPages([...threadPages.values()]);
+    const server = threadListFromPages(threadPages);
     const threads = server ? [...server.values()] : [];
     // Only a chat created within the last minutes counts as "about to get a title".
     const waiting = threads.some((thread) => isRecentUntitledThread(thread));
@@ -12262,7 +12282,7 @@
     if ((!allowDuringScan && chatScanRunning) || chatActionDepth > 0) return;
     const key = `${chatListVersion}:${threadsVersion}`;
     if (key === reconciledKey && !untitledRefreshPending) return;
-    const server = threadListFromPages([...threadPages.values()]);
+    const server = threadListFromPages(threadPages);
     const keys = server ? serverLabelKeys() : null;
     // Zapia delivers the generated title without refetching the list, so ask for only the
     // page(s) holding untitled recent threads (every 4 s, at most 40 times).
@@ -12323,8 +12343,19 @@
       ...knownChats.map((chat) => chat.title),
       ...retainedTitles,
     ]);
-    candidateTitlesCache = { key, titles };
+    candidateTitlesCache = { key, titles, matcher: null };
     return titles;
+  }
+
+  function getCandidateTitleMatcher() {
+    const key = candidateCatalogueKey();
+    if (candidateTitlesCache.key === key && candidateTitlesCache.matcher) {
+      return candidateTitlesCache.matcher;
+    }
+    const titles = getPreparedCandidateTitles();
+    const matcher = createCandidateTitleMatcher(titles, { prepared: true });
+    candidateTitlesCache = { key, titles, matcher };
+    return matcher;
   }
 
   // A chat without a server title yet (just created) is matched through its cache record,
@@ -12696,7 +12727,7 @@
     staleCheckScheduled = true;
     later(() => {
       staleCheckScheduled = false;
-      const incomplete = !threadListFromPages([...threadPages.values()]);
+      const incomplete = !threadListFromPages(threadPages);
       (incomplete ? requestThreadChain() : Promise.resolve())
         .then(() => refreshStaleThreads())
         .catch((error) => {
@@ -12711,7 +12742,7 @@
   }
 
   async function refreshStaleThreads() {
-    const server = threadListFromPages([...threadPages.values()]);
+    const server = threadListFromPages(threadPages);
     const ids = server
       ? findStaleThreadIds(await readThreadCacheKeys(), new Set(server.keys()))
       : [];
@@ -12973,6 +13004,13 @@
     return withThreadCache(THREAD_CACHE_DB, (db) => removeStaleThreadsFromCacheWithDb(db, ids));
   }
 
+  function toUint8ArrayView(value) {
+    if (value instanceof Uint8Array) return value;
+    if (value instanceof ArrayBuffer) return new Uint8Array(value);
+    if (ArrayBuffer.isView(value)) return new Uint8Array(value.buffer, value.byteOffset, value.byteLength);
+    return null;
+  }
+
   function prepareCandidateTitles(titles) {
     const unique = new Set();
     for (const title of titles) {
@@ -12981,9 +13019,221 @@
     return [...unique].sort((a, b) => b.length - a.length);
   }
 
+  // Compiles prepared candidate titles into a UTF-8 byte Aho-Corasick automaton.
+  // Ranks follow prepared title order (longest UTF-16 length first, then earliest
+  // candidate order), so tracking the minimum matched rank preserves exact
+  // longest-match and equal-length tie-breaking semantics in O(B) per blob.
+  function createCandidateTitleMatcher(titles, {
+    prepared = false,
+    encoder = UTF8_ENCODER,
+  } = {}) {
+    const known = prepared ? [...(titles ?? [])] : prepareCandidateTitles(titles ?? []);
+    if (!known.length) {
+      return {
+        titles: known,
+        usesByteMatcher: false,
+        matchBytes() { return null; },
+        matchText() { return null; },
+      };
+    }
+
+    const canUseByteMatcher = Boolean(encoder)
+      && !known.some((title) => title && title.length >= 2 && UNSAFE_BYTE_MATCH_PATTERN.test(title));
+
+    if (!canUseByteMatcher) {
+      const matchTextFallback = (text) => {
+        if (!text) return null;
+        for (const title of known) {
+          if (title && title.length >= 2 && text.includes(title)) return title;
+        }
+        return null;
+      };
+      return {
+        titles: known,
+        usesByteMatcher: false,
+        matchBytes(bytes) {
+          const view = toUint8ArrayView(bytes);
+          if (!view || !view.length) return null;
+          const decoder = UTF8_DECODER ?? new TextDecoder('utf-8');
+          return matchTextFallback(decoder.decode(view));
+        },
+        matchText: matchTextFallback,
+      };
+    }
+
+    const rootNext = new Int32Array(256);
+    const children = [null];
+    const outArr = [-1];
+    let topRank = -1;
+
+    for (let index = 0; index < known.length; index++) {
+      const title = known[index];
+      if (!title || title.length < 2) continue;
+      const encoded = encoder.encode(title);
+      if (!encoded.length) continue;
+      if (topRank === -1) topRank = index;
+
+      let state = 0;
+      for (let j = 0; j < encoded.length; j++) {
+        const b = encoded[j];
+        let next;
+        if (state === 0) {
+          next = rootNext[b];
+          if (next === 0) {
+            next = outArr.length;
+            rootNext[b] = next;
+            children.push(null);
+            outArr.push(-1);
+          }
+        } else {
+          let map = children[state];
+          next = map ? map.get(b) : undefined;
+          if (next === undefined) {
+            if (!map) {
+              map = new Map();
+              children[state] = map;
+            }
+            next = outArr.length;
+            map.set(b, next);
+            children.push(null);
+            outArr.push(-1);
+          }
+        }
+        state = next;
+      }
+      if (outArr[state] === -1) outArr[state] = index;
+    }
+
+    if (topRank === -1) {
+      return {
+        titles: [],
+        usesByteMatcher: false,
+        matchBytes() { return null; },
+        matchText() { return null; },
+      };
+    }
+
+    const numStates = outArr.length;
+    const singleByte = new Int16Array(numStates);
+    singleByte.fill(-1);
+    const singleNext = new Int32Array(numStates);
+    const multiNext = new Array(numStates);
+
+    for (let s = 1; s < numStates; s++) {
+      const map = children[s];
+      if (!map || map.size === 0) continue;
+      if (map.size === 1) {
+        for (const [b, next] of map) {
+          singleByte[s] = b;
+          singleNext[s] = next;
+        }
+      } else {
+        singleByte[s] = -2;
+        multiNext[s] = map;
+      }
+    }
+
+    const fail = new Int32Array(numStates);
+    const out = Int32Array.from(outArr);
+    const queue = new Int32Array(numStates);
+    let qHead = 0;
+    let qTail = 0;
+
+    for (let b = 0; b < 256; b++) {
+      const child = rootNext[b];
+      if (child !== 0) {
+        queue[qTail++] = child;
+      }
+    }
+
+    const stepState = (state, b) => {
+      while (state !== 0) {
+        const sb = singleByte[state];
+        if (sb === b) return singleNext[state];
+        if (sb === -2) {
+          const next = multiNext[state].get(b);
+          if (next !== undefined) return next;
+        }
+        state = fail[state];
+      }
+      return rootNext[b];
+    };
+
+    while (qHead < qTail) {
+      const u = queue[qHead++];
+      const sb = singleByte[u];
+      if (sb >= 0) {
+        const v = singleNext[u];
+        const f = stepState(fail[u], sb);
+        fail[v] = f;
+        const fOut = out[f];
+        if (fOut !== -1 && (out[v] === -1 || fOut < out[v])) out[v] = fOut;
+        queue[qTail++] = v;
+      } else if (sb === -2) {
+        for (const [b, v] of multiNext[u]) {
+          const f = stepState(fail[u], b);
+          fail[v] = f;
+          const fOut = out[f];
+          if (fOut !== -1 && (out[v] === -1 || fOut < out[v])) out[v] = fOut;
+          queue[qTail++] = v;
+        }
+      }
+    }
+
+    const matchBytes = (bytes) => {
+      const view = toUint8ArrayView(bytes);
+      if (!view || !view.length) return null;
+      let state = 0;
+      let best = -1;
+      for (let i = 0; i < view.length; i++) {
+        const b = view[i];
+        if (state === 0) {
+          state = rootNext[b];
+        } else {
+          while (state !== 0) {
+            const sb = singleByte[state];
+            if (sb === b) {
+              state = singleNext[state];
+              break;
+            }
+            if (sb === -2) {
+              const next = multiNext[state].get(b);
+              if (next !== undefined) {
+                state = next;
+                break;
+              }
+            }
+            state = fail[state];
+          }
+          if (state === 0) state = rootNext[b];
+        }
+        if (state !== 0) {
+          const match = out[state];
+          if (match !== -1 && (best === -1 || match < best)) {
+            best = match;
+            if (best === topRank) break;
+          }
+        }
+      }
+      return best === -1 ? null : known[best];
+    };
+
+    return {
+      titles: known,
+      usesByteMatcher: true,
+      matchBytes,
+      matchText(text) {
+        if (!text) return null;
+        return matchBytes(encoder.encode(text));
+      },
+    };
+  }
+
   // The sidebar draws chat titles from the same cache record, so the title of a stale chat
   // appears as text inside its raw bytes. The longest known title found there wins.
-  function titleFromCacheText(text, titles, { sorted = false } = {}) {
+  function titleFromCacheText(text, titles, { sorted = false, matcher = null } = {}) {
+    if (!text) return null;
+    if (matcher) return matcher.matchText(text);
     if (sorted) {
       for (const title of titles) {
         if (title && title.length >= 2 && text.includes(title)) return title;
@@ -13000,31 +13250,37 @@
   async function readStaleThreadTitles(db, ids, candidateTitles, {
     storeName = THREAD_CACHE_STORE,
     prepared = false,
+    matcher = null,
   } = {}) {
     if (!ids.length) return [];
+    const resolvedMatcher = matcher ?? createCandidateTitleMatcher(candidateTitles ?? [], { prepared });
+    if (!resolvedMatcher.titles.length) {
+      return ids.map((id) => ({ id, title: null }));
+    }
     const store = db.transaction(storeName, 'readonly').objectStore(storeName);
     const values = await Promise.all(ids.map((id) => idbRequest(store.get(id))));
-    const known = prepared ? candidateTitles : prepareCandidateTitles(candidateTitles);
-    const decoder = UTF8_DECODER ?? new TextDecoder('utf-8');
     return ids.map((id, index) => {
-      const value = values[index];
-      const bytes = value instanceof ArrayBuffer
-        ? new Uint8Array(value)
-        : ArrayBuffer.isView(value) ? new Uint8Array(value.buffer, value.byteOffset, value.byteLength) : null;
-      return { id, title: bytes ? titleFromCacheText(decoder.decode(bytes), known, { sorted: true }) : null };
+      const bytes = toUint8ArrayView(values[index]);
+      return { id, title: bytes ? resolvedMatcher.matchBytes(bytes) : null };
     });
   }
 
   async function staleThreadTitles(ids) {
     if (!ids.length) return [];
-    const known = getPreparedCandidateTitles();
-    return withThreadCache(THREAD_CACHE_DB, (db) => readStaleThreadTitles(db, ids, known, { prepared: true }));
+    const matcher = getCandidateTitleMatcher();
+    if (!matcher.titles.length) {
+      return ids.map((id) => ({ id, title: null }));
+    }
+    return withThreadCache(
+      THREAD_CACHE_DB,
+      (db) => readStaleThreadTitles(db, ids, matcher.titles, { prepared: true, matcher }),
+    );
   }
 
   const STALE_PURGE_PREVIEW_LIMIT = 12;
 
   async function purgeStaleThreads() {
-    const server = threadListFromPages([...threadPages.values()]);
+    const server = threadListFromPages(threadPages);
     if (!server || !staleThreadIds.length || chatActionDepth > 0) return;
     const ids = [...staleThreadIds];
     const previewIds = ids.slice(0, STALE_PURGE_PREVIEW_LIMIT);
