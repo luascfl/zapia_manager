@@ -108,6 +108,7 @@
       'menu.deleteTooltip': 'Excluir conversa',
       'rowAction.renaming': 'Renomeando "{title}"…',
       'rowAction.prefixing': 'Prefixando "{title}"…',
+      'rowAction.removingPrefix': 'Removendo prefixo de "{title}"…',
       'rowAction.deleting': 'Excluindo "{title}"…',
       'rowAction.opening': 'Abrindo "{title}"…',
       'rowAction.openingGeneric': 'Abrindo conversa…',
@@ -416,6 +417,7 @@
       'menu.deleteTooltip': 'Delete chat',
       'rowAction.renaming': 'Renaming "{title}"…',
       'rowAction.prefixing': 'Prefixing "{title}"…',
+      'rowAction.removingPrefix': 'Removing prefix from "{title}"…',
       'rowAction.deleting': 'Deleting "{title}"…',
       'rowAction.opening': 'Opening "{title}"…',
       'rowAction.openingGeneric': 'Opening chat…',
@@ -7468,10 +7470,18 @@
         event.preventDefault();
         const { kind, value } = chatIdButton?.dataset ?? {};
         if (!value) return;
+        const currentTitle = currentChatHeaderTitle()
+          || knownChats.find((chat) => chat.id === activeCatalogueId)?.title
+          || '';
         try {
           await runChatAction(() => applyRename(null, (current) => (kind === 'title'
             ? withSuggestedTitle(current, value)
-            : withChatId(current, value))));
+            : withChatId(current, value))), {
+            chatId: activeCatalogueId,
+            label: currentTitle
+              ? t('rowAction.renaming', { title: currentTitle })
+              : t('rowAction.working'),
+          });
         } catch (error) {
           reportActionError(error, 'Apply rename suggestion failed');
         }
@@ -7870,11 +7880,10 @@
 
   async function runCurrentChatShortcut(action) {
     try {
-      let currentTitle = '';
+      const currentTitle = currentChatHeaderTitle()
+        || knownChats.find((chat) => chat.id === activeCatalogueId)?.title
+        || '';
       if (action === 'delete') {
-        currentTitle = currentChatHeaderTitle()
-          || knownChats.find((chat) => chat.id === activeCatalogueId)?.title
-          || '';
         if (selectedChatIds.size > 0) {
           const targetLabel = currentTitle ? `"${currentTitle}"` : t('shortcut.deleteCurrentTargetFallback');
           const count = selectedChatIds.size;
@@ -7896,6 +7905,16 @@
           if (!confirmed) return;
         }
       }
+      let actionLabel = t('rowAction.working');
+      if (action === 'prefix-check' || action === 'prefix-yellow') {
+        actionLabel = currentTitle
+          ? t('rowAction.prefixing', { title: currentTitle })
+          : t('rowAction.working');
+      } else if (action === 'delete') {
+        actionLabel = currentTitle
+          ? t('rowAction.deleting', { title: currentTitle })
+          : t('rowAction.working');
+      }
       await runChatAction(async () => {
         if (action === 'prefix-check') {
           await applyPrefix(
@@ -7910,7 +7929,7 @@
         } else if (action === 'delete') {
           await deleteChat(null, currentTitle);
         }
-      });
+      }, { chatId: activeCatalogueId, label: actionLabel });
     } catch (error) {
       reportActionError(error, 'Shortcut action failed');
     }
@@ -8950,7 +8969,7 @@
 
     chatActionDepth += 1;
     activeRowAction = chatId || label
-      ? { chatId, label: label || 'Working…', rowLabel: 'Working…' }
+      ? { chatId, label: label || t('rowAction.working'), rowLabel: null }
       : null;
     const actionCursors = new Set();
     const previousActionCursors = activeActionCursors;
@@ -9454,7 +9473,11 @@
         const row = await findChatRow(chat.id);
         await deleteChat(row);
         toast(t('recovery.deleted', { title: chat.title }), 'info');
-      }, { refresh: true });
+      }, {
+        refresh: true,
+        chatId: chat.id,
+        label: chat.title ? t('rowAction.deleting', { title: chat.title }) : t('rowAction.working'),
+      });
     } catch (deleteError) {
       recordUnavailableChatFailure(deleteError, chat);
     }
@@ -9709,7 +9732,7 @@
       closeRowMenu({ restoreFocus: false });
       await runChatAction(async () => {
         await rediscoverAndRemovePrefix(chat.id);
-      });
+      }, { chatId: chat.id, label: t('rowAction.removingPrefix', { title: chat.title }) });
     }, { role: 'menuitem', tabIndex: -1 });
     if (!hasManagedPrefix(chat.title)) {
       removePrefixItem.disabled = true;
@@ -10781,7 +10804,8 @@
       location.href,
       activeCatalogueId ?? '',
       activeRowAction?.chatId ?? '',
-      activeRowAction?.kind ?? '',
+      activeRowAction?.label ?? '',
+      activeRowAction?.rowLabel ?? '',
       chatScanRunning ? '1' : '0',
       scanFoundCount,
       batchProgress,
