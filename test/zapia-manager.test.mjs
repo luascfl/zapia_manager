@@ -1658,7 +1658,7 @@ test('computeControlLocks keeps search, filters, and view options enabled during
   assert.equal(duringScan.refreshLocked, true);
   assert.equal(duringScan.mutatingLocked, true);
   assert.equal(duringScan.rowActionLocked, true);
-  assert.equal(duringScan.copyLocked, false);
+  assert.equal(duringScan.copyLocked, true);
 
   const duringCopy = manager.computeControlLocks({
     chatScanRunning: false,
@@ -1764,7 +1764,18 @@ function createMockIdbDatabase(
         err.name = 'InvalidStateError';
         throw err;
       }
-      const txLog = { storeName: name, mode, gets: [], puts: [], deletes: [], maxConcurrentGets: 0 };
+      const txLog = {
+        storeName: name,
+        mode,
+        gets: [],
+        puts: [],
+        deletes: [],
+        maxConcurrentGets: 0,
+        getAllKeysCount: 0,
+        getAllCount: 0,
+        cursorScans: 0,
+        cursorRecordsRead: 0,
+      };
       transactions.push(txLog);
       let pendingGets = 0;
       const tx = {
@@ -1776,6 +1787,7 @@ function createMockIdbDatabase(
           assert.equal(requestedStore, storeName);
           return {
             getAllKeys() {
+              txLog.getAllKeysCount += 1;
               const req = { result: null, error: null, onsuccess: null, onerror: null };
               queueMicrotask(() => {
                 req.result = [...data.keys()];
@@ -1784,10 +1796,40 @@ function createMockIdbDatabase(
               return req;
             },
             getAll() {
+              txLog.getAllCount += 1;
               const req = { result: null, error: null, onsuccess: null, onerror: null };
               queueMicrotask(() => {
                 req.result = [...data.values()];
                 req.onsuccess?.();
+              });
+              return req;
+            },
+            openCursor() {
+              txLog.cursorScans += 1;
+              const req = { result: null, error: null, onsuccess: null, onerror: null };
+              const entries = [...data.entries()];
+              queueMicrotask(() => {
+                let index = 0;
+                let continued = true;
+                while (continued) {
+                  continued = false;
+                  if (index >= entries.length) {
+                    req.result = null;
+                    req.onsuccess?.({ target: req });
+                    break;
+                  }
+                  const [key, value] = entries[index];
+                  index += 1;
+                  txLog.cursorRecordsRead += 1;
+                  req.result = {
+                    key,
+                    value,
+                    continue() {
+                      continued = true;
+                    },
+                  };
+                  req.onsuccess?.({ target: req });
+                }
               });
               return req;
             },
@@ -6826,6 +6868,33 @@ function createThreadSyncSimHarness({
                     queueMicrotask(() => r.onsuccess?.());
                     return r;
                   },
+                  get(key) {
+                    const idx = keys.indexOf(key);
+                    const r = { onsuccess: null, onerror: null, result: idx >= 0 ? values[idx] : undefined };
+                    queueMicrotask(() => r.onsuccess?.());
+                    return r;
+                  },
+                  openCursor() {
+                    const r = { onsuccess: null, onerror: null, result: null };
+                    queueMicrotask(() => {
+                      let index = 0;
+                      let continued = true;
+                      while (continued) {
+                        continued = false;
+                        if (index >= keys.length) {
+                          r.result = null;
+                          r.onsuccess?.({ target: r });
+                          break;
+                        }
+                        const key = keys[index];
+                        const value = values[index];
+                        index += 1;
+                        r.result = { key, value, continue() { continued = true; } };
+                        r.onsuccess?.({ target: r });
+                      }
+                    });
+                    return r;
+                  },
                 };
               },
             };
@@ -7139,6 +7208,11 @@ test('batched page ingestion updates versions, titleIndexCache, and scheduleStal
     const unreadBefore = sim.api.getUnreadVersion();
     sim.resetStats();
     sim.scheduledTimeouts.length = 0;
+
+    // Mutate unread counts across multiple pages so the crawl exercises batched unreadVersion bumping.
+    nativePage0.threads[0].unread_count = 4;
+    const serverPagesList = [...sim.getServerPages().values()];
+    serverPagesList[serverPagesList.length - 1].threads[0].unread_count = 2;
 
     // Run 5-page self-initiated crawl
     const crawl = sim.api.fetchThreadChain({ incremental: false });
@@ -10778,6 +10852,7 @@ test('adaptive pending-reply polling cuts 2000-record full scans to <=4/min, cle
   const idbStats = {
     replyGetAllKeys: 0,
     replyGetAll: 0,
+    replyCursorScans: 0,
     replyGets: 0,
     replyEntriesScanned: 0,
   };
@@ -10821,6 +10896,29 @@ test('adaptive pending-reply polling cuts 2000-record full scans to <=4/min, cle
                     idbStats.replyEntriesScanned += replyRecords.size;
                     const r = { onsuccess: null, onerror: null, result: [...replyRecords.values()] };
                     queueMicrotask(() => r.onsuccess?.());
+                    return r;
+                  },
+                  openCursor() {
+                    idbStats.replyCursorScans += 1;
+                    const r = { onsuccess: null, onerror: null, result: null };
+                    const entries = [...replyRecords.entries()];
+                    queueMicrotask(() => {
+                      let index = 0;
+                      let continued = true;
+                      while (continued) {
+                        continued = false;
+                        if (index >= entries.length) {
+                          r.result = null;
+                          r.onsuccess?.({ target: r });
+                          break;
+                        }
+                        const [key, value] = entries[index];
+                        index += 1;
+                        idbStats.replyEntriesScanned += 1;
+                        r.result = { key, value, continue() { continued = true; } };
+                        r.onsuccess?.({ target: r });
+                      }
+                    });
                     return r;
                   },
                   get(key) {
@@ -10893,71 +10991,71 @@ test('adaptive pending-reply polling cuts 2000-record full scans to <=4/min, cle
     await harness.timers.advanceAsync(60_000);
 
     assert.deepEqual([...api.getPendingThreadIds()].sort(), ['thread-0', 'thread-1']);
-    assert.ok(
-      idbStats.replyGetAllKeys <= 4,
-      `expected <= 4 full getAllKeys scans per minute, got ${idbStats.replyGetAllKeys}`,
+    assert.equal(idbStats.replyGetAllKeys, 0, 'full scans must use openCursor instead of getAllKeys');
+    assert.equal(idbStats.replyGetAll, 0, 'full scans must use openCursor instead of getAll');
+    assert.equal(
+      idbStats.replyCursorScans,
+      1,
+      `expected only 1 startup cursor scan per minute, got ${idbStats.replyCursorScans}`,
     );
     assert.ok(
-      idbStats.replyGetAll <= 4,
-      `expected <= 4 full getAll scans per minute, got ${idbStats.replyGetAll}`,
-    );
-    assert.ok(
-      idbStats.replyGets >= 40 && idbStats.replyGets <= 60,
+      idbStats.replyGets >= 50 && idbStats.replyGets <= 62,
       `expected targeted store.get calls scaling with 2 pending IDs, got ${idbStats.replyGets}`,
     );
     assert.ok(
-      idbStats.replyEntriesScanned < 18_000,
-      `expected >85% reduction from 120,000 entries/min, got ${idbStats.replyEntriesScanned}`,
+      idbStats.replyEntriesScanned < 2_200,
+      `expected >98% reduction from 120,000 entries/min, got ${idbStats.replyEntriesScanned}`,
     );
 
     // Complete thread-0: targeted store.get clears it within 2 seconds without a full scan.
-    const fullScansBeforeComplete = idbStats.replyGetAllKeys;
+    const fullScansBeforeComplete = idbStats.replyCursorScans;
     const getsBeforeComplete = idbStats.replyGets;
     replyRecords.set('thread-0', JSON.stringify({ status: 'completed' }));
     await harness.timers.advanceAsync(2_000);
     assert.deepEqual([...api.getPendingThreadIds()], ['thread-1']);
-    assert.equal(idbStats.replyGetAllKeys, fullScansBeforeComplete);
+    assert.equal(idbStats.replyCursorScans, fullScansBeforeComplete);
     assert.equal(idbStats.replyGets, getsBeforeComplete + 2);
 
-    // Complete thread-1: clears within 2 seconds, then idle ticks do zero IDB reads until backoff.
+    // Complete thread-1: clears within 2 seconds, then idle ticks (>20s) do zero IDB reads.
     replyRecords.set('thread-1', JSON.stringify({ status: 'completed' }));
     await harness.timers.advanceAsync(2_000);
     assert.deepEqual([...api.getPendingThreadIds()], []);
 
-    const fullScansAtIdle = idbStats.replyGetAllKeys;
+    const fullScansAtIdle = idbStats.replyCursorScans;
     const getsAtIdle = idbStats.replyGets;
-    await harness.timers.advanceAsync(10_000);
-    assert.equal(idbStats.replyGetAllKeys, fullScansAtIdle);
-    assert.equal(idbStats.replyGets, getsAtIdle);
-
-    // A reply started in another tab appears within one idle backoff interval (<= 20s).
     replyRecords.set('thread-500', JSON.stringify({ status: 'pending' }));
-    await harness.timers.advanceAsync(10_000);
-    assert.deepEqual([...api.getPendingThreadIds()], ['thread-500']);
+    await harness.timers.advanceAsync(26_000);
+    assert.equal(idbStats.replyCursorScans, fullScansAtIdle, 'idle polling >20s must perform 0 full scans');
+    assert.equal(idbStats.replyGets, getsAtIdle, 'idle polling with 0 pending threads must perform 0 point gets');
+    assert.deepEqual([...api.getPendingThreadIds()], []);
 
-    // Observed chat network activity triggers full discovery on the next 2s poll.
+    // Observed mutating request with thread ID uses targeted store.get on the next 2s poll (0 full scans).
     replyRecords.set('thread-600', JSON.stringify({ status: 'pending' }));
     await harness.sandbox.fetch('https://app.zapia.com/api/v1/threads/thread-600/messages', { method: 'POST' });
     await harness.timers.advanceAsync(2_000);
-    assert.deepEqual([...api.getPendingThreadIds()].sort(), ['thread-500', 'thread-600']);
+    assert.deepEqual([...api.getPendingThreadIds()], ['thread-600']);
+    assert.equal(idbStats.replyCursorScans, fullScansAtIdle, 'targeted write must not trigger a full scan');
+    assert.equal(idbStats.replyGets, getsAtIdle + 1, 'targeted write must check candidate ID via 1 store.get');
 
-    // While hidden, zero polls run; returning to visible triggers exactly 1 deduplicated full scan.
-    const scansBeforeHide = idbStats.replyGetAllKeys;
+    // While hidden, zero polls run; returning to visible triggers exactly 1 deduplicated full scan
+    // and reconciles thread-500 started in another tab.
+    const scansBeforeHide = idbStats.replyCursorScans;
     const getsBeforeHide = idbStats.replyGets;
     harness.document.hidden = true;
     harness.document.dispatchEvent({ type: 'visibilitychange' });
     await harness.timers.advanceAsync(30_000);
-    assert.equal(idbStats.replyGetAllKeys, scansBeforeHide);
+    assert.equal(idbStats.replyCursorScans, scansBeforeHide);
     assert.equal(idbStats.replyGets, getsBeforeHide);
 
     harness.document.hidden = false;
     harness.document.dispatchEvent({ type: 'visibilitychange' });
     await harness.timers.advanceAsync(0);
     assert.equal(
-      idbStats.replyGetAllKeys,
+      idbStats.replyCursorScans,
       scansBeforeHide + 1,
       'visibilitychange must trigger exactly 1 deduplicated full scan',
     );
+    assert.deepEqual([...api.getPendingThreadIds()].sort(), ['thread-500', 'thread-600']);
   } finally {
     harness.dispose();
   }
@@ -11021,6 +11119,27 @@ test('memoized titleKeysForUnlabeled decodes each unlabeled blob once per catalo
                     getAll() {
                       const r = { onsuccess: null, onerror: null, result: [...replyRecords.values()] };
                       queueMicrotask(() => r.onsuccess?.());
+                      return r;
+                    },
+                    openCursor() {
+                      const r = { onsuccess: null, onerror: null, result: null };
+                      const entries = [...replyRecords.entries()];
+                      queueMicrotask(() => {
+                        let index = 0;
+                        let continued = true;
+                        while (continued) {
+                          continued = false;
+                          if (index >= entries.length) {
+                            r.result = null;
+                            r.onsuccess?.({ target: r });
+                            break;
+                          }
+                          const [key, value] = entries[index];
+                          index += 1;
+                          r.result = { key, value, continue() { continued = true; } };
+                          r.onsuccess?.({ target: r });
+                        }
+                      });
                       return r;
                     },
                     get(key) {
@@ -11485,9 +11604,11 @@ test('Settings dialog hidden-chat restore falls back in memory, removes row, shi
       const alertNode = dialog.querySelector('.zapia-manager-dialog-alert');
       assert.equal(alertNode?.textContent.trim() ?? '', '', 'error alert should remain empty for session-only fallback');
 
-      const warnToasts = [...env.doc.querySelectorAll('.zapia-manager-toast.zapia-manager-toast-warning')];
-      assert.equal(warnToasts.length, 1);
-      assert.match(warnToasts[0].textContent, /Restored "Alpha" for this session only because browser storage is full\./);
+      const actionsNode = dialog.querySelector('[data-zapia-manager-live-actions]');
+      assert.ok(actionsNode, 'modal live actions container should exist');
+      assert.equal(actionsNode.hidden, false);
+      assert.equal(actionsNode.querySelectorAll('.zapia-manager-toast-action').length, 1);
+      assert.equal(env.doc.querySelectorAll('.zapia-manager-toast.zapia-manager-toast-warning').length, 0, 'actionable warning must route into open modal dialog instead of behind it');
     } finally {
       env.sandbox.localStorage.setItem = origSetItem;
     }
@@ -13390,9 +13511,15 @@ test('fetchRecentAssistantTexts and fetchThreadMessages bypass observedFetch via
     assert.equal(discoveryCalls, 0);
     assert.equal(api.getPendingFullScanRequested(), false);
 
-    // External host fetch through window.fetch still triggers observedFetch & pending discovery
+    // External read-only GET through window.fetch must not trigger pending discovery
     await harness.window.fetch('https://api.zapia.com/api/v1/threads/thread-0/messages?limit=12');
-    assert.ok(discoveryCalls >= 2, `expected observedFetch to trigger discovery on dispatch and resolve, got ${discoveryCalls}`);
+    assert.equal(discoveryCalls, 0, 'read-only GET must not trigger full-scan discovery');
+    assert.equal(api.getPendingFullScanRequested(), false);
+
+    // External unaddressed mutating POST through window.fetch triggers pending discovery once after settlement
+    harness.location.href = 'https://app.zapia.com/chat';
+    await harness.window.fetch('https://api.zapia.com/api/v1/messages', { method: 'POST' });
+    assert.equal(discoveryCalls, 1, `expected unaddressed POST to trigger discovery once after settlement, got ${discoveryCalls}`);
     assert.equal(api.getPendingFullScanRequested(), true);
 
     // Fallback safety: when rawFetch is null, internal helpers fall back to window.fetch cleanly
@@ -13463,6 +13590,28 @@ test('requestTitleSuggestion collapses 15s streaming and 6s scroll bursts to <=1
                     stats.replyRecordsRead += replyRecords.size;
                     const r = { onsuccess: null, onerror: null, result: [...replyRecords.values()] };
                     queueMicrotask(() => r.onsuccess?.());
+                    return r;
+                  },
+                  openCursor() {
+                    const r = { onsuccess: null, onerror: null, result: null };
+                    const entries = [...replyRecords.entries()];
+                    queueMicrotask(() => {
+                      let index = 0;
+                      let continued = true;
+                      while (continued) {
+                        continued = false;
+                        if (index >= entries.length) {
+                          r.result = null;
+                          r.onsuccess?.({ target: r });
+                          break;
+                        }
+                        const [key, value] = entries[index];
+                        index += 1;
+                        stats.replyRecordsRead += 1;
+                        r.result = { key, value, continue() { continued = true; } };
+                        r.onsuccess?.({ target: r });
+                      }
+                    });
                     return r;
                   },
                   get(key) {
@@ -15027,12 +15176,13 @@ test('unhideChat routes through applyPreferenceUpdate for Settings restore, Retr
     const statusNode = dialog.querySelector('.zapia-manager-dialog-status');
     assert.match(statusNode.textContent, /Restored "Alpha Chat" for this session only because browser storage is full\./);
 
-    const warnToast = env.doc.querySelector('.zapia-manager-toast.zapia-manager-toast-warning');
-    assert.ok(warnToast, 'session-only restore warning toast must appear');
-    assert.match(warnToast.textContent, /Restored "Alpha Chat" for this session only because browser storage is full\./);
-    const clearBackupAction = [...warnToast.querySelectorAll('.zapia-manager-toast-action')]
+    assert.equal(env.doc.querySelector('.zapia-manager-toast.zapia-manager-toast-warning'), null, 'actionable warning toast must route into open Settings dialog instead of toastContainer');
+    const actionsNode = dialog.querySelector('[data-zapia-manager-live-actions]');
+    assert.ok(actionsNode, 'modal live actions container must exist');
+    assert.equal(actionsNode.hidden, false);
+    const clearBackupAction = [...actionsNode.querySelectorAll('.zapia-manager-toast-action')]
       .find((b) => b.textContent === 'Clear backup & retry');
-    assert.ok(clearBackupAction, 'warning toast must expose Clear backup & retry action when backup exists');
+    assert.ok(clearBackupAction, 'modal warning must expose Clear backup & retry action when backup exists');
 
     // Close settings dialog before continuing.
     dialog.close();
@@ -16073,6 +16223,468 @@ test('syncRowWorkingState skips t("rowAction.working") when isWorking is false a
   }
 });
 
+test('readPendingThreadIdsFromDb scans threadreplystatusbox in a single openCursor pass reading each record once', async () => {
+  const entries = new Map([
+    ['t1', JSON.stringify({ status: 'pending' })],
+    ['t2', JSON.stringify(JSON.stringify({ status: 'pending', statusText: 'Analisando' }))],
+    ['t3', JSON.stringify({ status: 'completed' })],
+    ['t4', 'not-valid-json-pending'],
+    ['t5', null],
+  ]);
+  const db = createMockIdbDatabase(entries);
+
+  const pending = await manager.readPendingThreadIdsFromDb(db);
+  assert.deepEqual([...pending].sort(), ['t1', 't2']);
+  assert.equal(db._transactions.length, 1);
+  assert.equal(db._transactions[0].mode, 'readonly');
+  assert.equal(db._transactions[0].getAllKeysCount, 0, 'must not call getAllKeys()');
+  assert.equal(db._transactions[0].getAllCount, 0, 'must not call getAll()');
+  assert.equal(db._transactions[0].cursorScans, 1, 'must open exactly 1 cursor');
+  assert.equal(db._transactions[0].cursorRecordsRead, entries.size, 'must read each record at most once');
+
+  // Empty store resolves to an empty Set in 1 cursor pass with 0 records read.
+  const emptyDb = createMockIdbDatabase(new Map());
+  const emptyPending = await manager.readPendingThreadIdsFromDb(emptyDb);
+  assert.deepEqual([...emptyPending], []);
+  assert.equal(emptyDb._transactions[0].cursorScans, 1);
+  assert.equal(emptyDb._transactions[0].cursorRecordsRead, 0);
+});
+
+test('isThreadOrChatActivityRequest and extractPendingCandidateThreadIds restrict triggers to writes and extract target IDs', () => {
+  // Read-only GET, HEAD, and OPTIONS requests never trigger pending discovery.
+  assert.equal(manager.isThreadOrChatActivityRequest('https://app.zapia.com/api/v1/threads?limit=50'), false);
+  assert.equal(manager.isThreadOrChatActivityRequest('https://app.zapia.com/api/v1/threads/t1/messages?limit=12', { method: 'GET' }), false);
+  assert.equal(manager.isThreadOrChatActivityRequest('https://app.zapia.com/api/v1/chats/t1', { method: 'HEAD' }), false);
+  assert.equal(manager.isThreadOrChatActivityRequest('https://app.zapia.com/api/v1/messages', { method: 'OPTIONS' }), false);
+  assert.equal(manager.isThreadOrChatActivityRequest('https://app.zapia.com/static/app.js', { method: 'POST' }), false);
+
+  // Mutating API requests trigger pending discovery.
+  assert.equal(manager.isThreadOrChatActivityRequest('https://app.zapia.com/api/v1/threads/t1/messages', { method: 'POST' }), true);
+  assert.equal(manager.isThreadOrChatActivityRequest('https://app.zapia.com/api/v1/threads/t1/label', { method: 'PATCH' }), true);
+  assert.equal(manager.isThreadOrChatActivityRequest('https://app.zapia.com/api/v1/messages', { method: 'POST' }), true);
+  assert.equal(manager.isThreadOrChatActivityRequest({ url: 'https://app.zapia.com/api/v1/chats/t2', method: 'DELETE' }), true);
+
+  // Candidate ID extraction from path (URL-decoded), query params, JSON body, and active route fallback.
+  assert.deepEqual(
+    manager.extractPendingCandidateThreadIds(
+      'https://app.zapia.com/api/v1/threads/ape%40abc-123/messages',
+      { method: 'POST' },
+      'https://app.zapia.com/chat?pulsusNumber=other-thread',
+    ),
+    ['ape@abc-123'],
+  );
+  assert.deepEqual(
+    manager.extractPendingCandidateThreadIds(
+      'https://app.zapia.com/api/v1/messages?thread_id=thread-q1',
+      { method: 'POST' },
+      'https://app.zapia.com/chat',
+    ),
+    ['thread-q1'],
+  );
+  assert.deepEqual(
+    manager.extractPendingCandidateThreadIds(
+      'https://app.zapia.com/api/v1/messages',
+      { method: 'POST', body: JSON.stringify({ threadId: 'thread-body-1' }) },
+      'https://app.zapia.com/chat',
+    ),
+    ['thread-body-1'],
+  );
+  assert.deepEqual(
+    manager.extractPendingCandidateThreadIds(
+      'https://app.zapia.com/api/v1/messages',
+      { method: 'POST', body: JSON.stringify({ content: 'hello' }) },
+      'https://app.zapia.com/chat?pulsusNumber=thread-route-1',
+    ),
+    ['thread-route-1'],
+  );
+  // Non-thread path segment ('new') falls back to route or empty (unaddressed write).
+  assert.deepEqual(
+    manager.extractPendingCandidateThreadIds(
+      'https://app.zapia.com/api/v1/threads/new',
+      { method: 'POST' },
+      'https://app.zapia.com/chat',
+    ),
+    [],
+  );
+});
+
+test('pending-reply regression: GET browsing and >20s idle do 0 full scans; targeted writes, unaddressed writes, and visibilitychange work', async () => {
+  const startTime = 1_700_000_000_000;
+  const replyRecords = new Map();
+  for (let i = 0; i < 1000; i += 1) {
+    replyRecords.set(`thread-${i}`, JSON.stringify({ status: 'completed' }));
+  }
+
+  const stats = {
+    cursorScans: 0,
+    getAllKeys: 0,
+    getAll: 0,
+    gets: 0,
+    recordsRead: 0,
+    discoveryCalls: 0,
+  };
+
+  const makeMockIdb = () => ({
+    open(name) {
+      const req = {
+        onsuccess: null,
+        onerror: null,
+        onupgradeneeded: null,
+        result: {
+          objectStoreNames: { contains: () => true },
+          close() {},
+          transaction() {
+            return {
+              objectStore() {
+                if (name !== 'threadreplystatusbox') {
+                  return {
+                    getAllKeys() {
+                      const r = { onsuccess: null, onerror: null, result: [] };
+                      queueMicrotask(() => r.onsuccess?.());
+                      return r;
+                    },
+                    get() {
+                      const r = { onsuccess: null, onerror: null, result: undefined };
+                      queueMicrotask(() => r.onsuccess?.());
+                      return r;
+                    },
+                  };
+                }
+                return {
+                  getAllKeys() {
+                    stats.getAllKeys += 1;
+                    stats.recordsRead += replyRecords.size;
+                    const r = { onsuccess: null, onerror: null, result: [...replyRecords.keys()] };
+                    queueMicrotask(() => r.onsuccess?.());
+                    return r;
+                  },
+                  getAll() {
+                    stats.getAll += 1;
+                    stats.recordsRead += replyRecords.size;
+                    const r = { onsuccess: null, onerror: null, result: [...replyRecords.values()] };
+                    queueMicrotask(() => r.onsuccess?.());
+                    return r;
+                  },
+                  openCursor() {
+                    stats.cursorScans += 1;
+                    const r = { onsuccess: null, onerror: null, result: null };
+                    const entries = [...replyRecords.entries()];
+                    queueMicrotask(() => {
+                      let index = 0;
+                      let continued = true;
+                      while (continued) {
+                        continued = false;
+                        if (index >= entries.length) {
+                          r.result = null;
+                          r.onsuccess?.({ target: r });
+                          break;
+                        }
+                        const [key, value] = entries[index];
+                        index += 1;
+                        stats.recordsRead += 1;
+                        r.result = { key, value, continue() { continued = true; } };
+                        r.onsuccess?.({ target: r });
+                      }
+                    });
+                    return r;
+                  },
+                  get(key) {
+                    stats.gets += 1;
+                    stats.recordsRead += 1;
+                    const r = { onsuccess: null, onerror: null, result: replyRecords.get(key) };
+                    queueMicrotask(() => r.onsuccess?.());
+                    return r;
+                  },
+                };
+              },
+            };
+          },
+        },
+      };
+      queueMicrotask(() => req.onsuccess?.());
+      return req;
+    },
+  });
+
+  const harness = createUserscriptVmHarness({
+    vmMode: 'createContext',
+    url: 'https://app.zapia.com/chat?pulsusNumber=thread-10',
+    alwaysConnected: true,
+    disableQueries: true,
+    virtualTimers: { startTime },
+    dateMode: 'virtual',
+    fetch: () => Promise.resolve({
+      ok: true,
+      status: 200,
+      clone() { return this; },
+      async json() { return { threads: [], threads_pinned: [], has_more: false, next_cursor: null }; },
+    }),
+    sandboxOverrides: {
+      indexedDB: makeMockIdb(),
+      requestAnimationFrame: () => 1,
+      cancelAnimationFrame: () => {},
+    },
+    transformSource: (source) => source
+      .replace(
+        'function markPendingDiscoveryNeeded() {',
+        'function markPendingDiscoveryNeeded() { window.__testOnDiscovery?.();',
+      )
+      .replace(
+        'installThreadListObserver();',
+        `window.__testPendingReg = {
+          getPendingThreadIds: () => [...pendingThreadIds],
+          recordThreadsPages,
+        };
+        installThreadListObserver();`,
+      ),
+  });
+
+  try {
+    harness.sandbox.__testOnDiscovery = () => { stats.discoveryCalls += 1; };
+    const api = harness.sandbox.__testPendingReg;
+    api.recordThreadsPages([
+      {
+        request: { before: null, unreadOnly: false },
+        body: {
+          threads: [
+            { id: 'thread-10', label: 'Chat 10', unread_count: 0 },
+            { id: 'thread-20', label: 'Chat 20', unread_count: 0 },
+            { id: 'thread-30', label: 'Chat 30', unread_count: 0 },
+            { id: 'thread-40', label: 'Chat 40', unread_count: 0 },
+          ],
+          threads_pinned: [],
+          has_more: false,
+          next_cursor: null,
+        },
+      },
+    ]);
+
+    // Startup performs exactly 1 single-pass cursor scan (1,000 records, 0 getAllKeys/getAll).
+    await harness.timers.advanceAsync(0);
+    assert.equal(stats.cursorScans, 1);
+    assert.equal(stats.getAllKeys, 0);
+    assert.equal(stats.getAll, 0);
+    assert.equal(stats.recordsRead, 1000);
+
+    // Reset counters after startup.
+    stats.cursorScans = 0;
+    stats.gets = 0;
+    stats.recordsRead = 0;
+    stats.discoveryCalls = 0;
+
+    // 1. Read-only GET browsing (threads, chats, messages) triggers 0 full scans and 0 IDB reads.
+    for (let i = 0; i < 10; i += 1) {
+      await harness.sandbox.fetch(`https://app.zapia.com/api/v1/threads/thread-${i}/messages?limit=20`);
+      await harness.sandbox.fetch(`https://app.zapia.com/api/v1/chats/thread-${i}`);
+      await harness.sandbox.fetch('https://app.zapia.com/api/v1/threads?limit=50');
+    }
+    await harness.timers.advanceAsync(4_000);
+    assert.equal(stats.cursorScans, 0, 'GET browsing must invoke 0 full scans');
+    assert.equal(stats.gets, 0, 'GET browsing must invoke 0 point gets');
+    assert.equal(stats.discoveryCalls, 0);
+
+    // 2. Staying idle for 60s (>20s) with 0 pending threads invokes 0 full scans and 0 IDB reads.
+    await harness.timers.advanceAsync(60_000);
+    assert.equal(stats.cursorScans, 0, 'idle >20s with 0 pending must invoke 0 full scans');
+    assert.equal(stats.gets, 0);
+    assert.equal(stats.recordsRead, 0);
+
+    // 3. Mutating write with explicit thread ID uses targeted store.get within one 2s poll, then tracks until cleared.
+    replyRecords.set('thread-20', JSON.stringify({ status: 'pending' }));
+    await harness.sandbox.fetch('https://app.zapia.com/api/v1/threads/thread-20/messages', { method: 'POST' });
+    await harness.timers.advanceAsync(2_000);
+    assert.deepEqual([...api.getPendingThreadIds()], ['thread-20']);
+    assert.equal(stats.cursorScans, 0, 'targeted write must not invoke a full scan');
+    assert.equal(stats.gets, 1);
+
+    // Clears promptly via 2s targeted polling.
+    replyRecords.set('thread-20', JSON.stringify({ status: 'completed' }));
+    await harness.timers.advanceAsync(2_000);
+    assert.deepEqual([...api.getPendingThreadIds()], []);
+    assert.equal(stats.cursorScans, 0);
+    assert.equal(stats.gets, 2);
+
+    // 4. Mutating write without thread ID in URL falls back to active pulsusNumber route param (thread-10).
+    replyRecords.set('thread-10', JSON.stringify({ status: 'pending' }));
+    await harness.sandbox.fetch('https://app.zapia.com/api/v1/messages', { method: 'POST' });
+    await harness.timers.advanceAsync(2_000);
+    assert.deepEqual([...api.getPendingThreadIds()], ['thread-10']);
+    assert.equal(stats.cursorScans, 0, 'route pulsusNumber fallback must use targeted lookup without full scan');
+    replyRecords.set('thread-10', JSON.stringify({ status: 'completed' }));
+    await harness.timers.advanceAsync(2_000);
+    assert.deepEqual([...api.getPendingThreadIds()], []);
+
+    // 5. Unaddressed mutating write (no thread ID in request or route) triggers exactly 1 coalesced full scan.
+    harness.location.href = 'https://app.zapia.com/chat';
+    replyRecords.set('thread-30', JSON.stringify({ status: 'pending' }));
+    const scansBeforeUnaddressed = stats.cursorScans;
+    await harness.sandbox.fetch('https://app.zapia.com/api/v1/messages', { method: 'POST' });
+    await harness.sandbox.fetch('https://app.zapia.com/api/v1/messages', { method: 'POST' });
+    assert.equal(stats.discoveryCalls, 2, 'each settled unaddressed write flags discovery once, not twice');
+    await harness.timers.advanceAsync(2_000);
+    assert.equal(stats.cursorScans, scansBeforeUnaddressed + 1, 'multiple unaddressed writes coalesce to 1 full scan');
+    assert.deepEqual([...api.getPendingThreadIds()], ['thread-30']);
+
+    // 6. Returning to tab via visibilitychange reconciles replies created in another tab.
+    replyRecords.set('thread-40', JSON.stringify({ status: 'pending' }));
+    harness.document.hidden = true;
+    harness.document.dispatchEvent({ type: 'visibilitychange' });
+    harness.document.hidden = false;
+    harness.document.dispatchEvent({ type: 'visibilitychange' });
+    await harness.timers.advanceAsync(0);
+    assert.deepEqual([...api.getPendingThreadIds()].sort(), ['thread-30', 'thread-40']);
+  } finally {
+    harness.dispose();
+  }
+});
+
+test('benchmark: 1,000-record mock store cuts steady-state IDB reads by >95% across idle polling and read-only browsing', async () => {
+  const STORE_SIZE = 1000;
+  const IDLE_MS = 60_000;
+  const BROWSE_GET_COUNT = 20;
+
+  // Legacy baseline calculation (before this change):
+  // - Every full scan called getAllKeys() + getAll() = 2 * STORE_SIZE record reads.
+  // - 60s of idle polling at 20s idle full-scan interval = 3 idle full scans (6,000 reads).
+  // - 20 read-only GET requests, each calling markPendingDiscoveryNeeded() on start & resolve
+  //   spaced across poll ticks = at least 20 full scans (40,000 reads).
+  const legacyReadsPerFullScan = 2 * STORE_SIZE;
+  const legacyIdleFullScans = Math.floor(IDLE_MS / 20_000);
+  const legacyBrowseFullScans = BROWSE_GET_COUNT;
+  const legacySteadyStateReads = (legacyIdleFullScans + legacyBrowseFullScans) * legacyReadsPerFullScan;
+
+  const startTime = 1_700_000_000_000;
+  const replyRecords = new Map();
+  for (let i = 0; i < STORE_SIZE; i += 1) {
+    replyRecords.set(`thread-${i}`, JSON.stringify({ status: 'completed' }));
+  }
+
+  const afterStats = {
+    startupRecordsRead: 0,
+    steadyStateCursorScans: 0,
+    steadyStateGets: 0,
+    steadyStateRecordsRead: 0,
+  };
+  let phase = 'startup';
+
+  const makeMockIdb = () => ({
+    open(name) {
+      const req = {
+        onsuccess: null,
+        onerror: null,
+        onupgradeneeded: null,
+        result: {
+          objectStoreNames: { contains: () => true },
+          close() {},
+          transaction() {
+            return {
+              objectStore() {
+                if (name !== 'threadreplystatusbox') {
+                  return {
+                    getAllKeys() {
+                      const r = { onsuccess: null, onerror: null, result: [] };
+                      queueMicrotask(() => r.onsuccess?.());
+                      return r;
+                    },
+                    get() {
+                      const r = { onsuccess: null, onerror: null, result: undefined };
+                      queueMicrotask(() => r.onsuccess?.());
+                      return r;
+                    },
+                  };
+                }
+                return {
+                  openCursor() {
+                    if (phase === 'steady') afterStats.steadyStateCursorScans += 1;
+                    const r = { onsuccess: null, onerror: null, result: null };
+                    const entries = [...replyRecords.entries()];
+                    queueMicrotask(() => {
+                      let index = 0;
+                      let continued = true;
+                      while (continued) {
+                        continued = false;
+                        if (index >= entries.length) {
+                          r.result = null;
+                          r.onsuccess?.({ target: r });
+                          break;
+                        }
+                        const [key, value] = entries[index];
+                        index += 1;
+                        if (phase === 'startup') afterStats.startupRecordsRead += 1;
+                        else afterStats.steadyStateRecordsRead += 1;
+                        r.result = { key, value, continue() { continued = true; } };
+                        r.onsuccess?.({ target: r });
+                      }
+                    });
+                    return r;
+                  },
+                  get(key) {
+                    if (phase === 'steady') {
+                      afterStats.steadyStateGets += 1;
+                      afterStats.steadyStateRecordsRead += 1;
+                    }
+                    const r = { onsuccess: null, onerror: null, result: replyRecords.get(key) };
+                    queueMicrotask(() => r.onsuccess?.());
+                    return r;
+                  },
+                };
+              },
+            };
+          },
+        },
+      };
+      queueMicrotask(() => req.onsuccess?.());
+      return req;
+    },
+  });
+
+  const harness = createUserscriptVmHarness({
+    vmMode: 'createContext',
+    url: 'https://app.zapia.com/chat?pulsusNumber=thread-0',
+    alwaysConnected: true,
+    disableQueries: true,
+    virtualTimers: { startTime },
+    dateMode: 'virtual',
+    fetch: () => Promise.resolve({
+      ok: true,
+      status: 200,
+      clone() { return this; },
+      async json() { return { threads: [], threads_pinned: [], has_more: false, next_cursor: null }; },
+    }),
+    sandboxOverrides: {
+      indexedDB: makeMockIdb(),
+      requestAnimationFrame: () => 1,
+      cancelAnimationFrame: () => {},
+    },
+  });
+
+  try {
+    // Startup full scan: 1,000 reads (down 50% from legacy 2,000 reads).
+    await harness.timers.advanceAsync(0);
+    assert.equal(afterStats.startupRecordsRead, STORE_SIZE);
+    assert.equal(afterStats.startupRecordsRead, legacyReadsPerFullScan / 2);
+
+    // Steady state: 20 read-only GET browsing requests + 60s idle polling.
+    phase = 'steady';
+    for (let i = 0; i < BROWSE_GET_COUNT; i += 1) {
+      await harness.sandbox.fetch(`https://app.zapia.com/api/v1/threads/thread-${i}/messages?limit=20`);
+      await harness.timers.advanceAsync(2_000);
+    }
+    await harness.timers.advanceAsync(IDLE_MS);
+
+    const reductionRatio = 1 - (afterStats.steadyStateRecordsRead / legacySteadyStateReads);
+    assert.equal(afterStats.steadyStateCursorScans, 0, '0 steady-state full scans during idle + GET browsing');
+    assert.equal(afterStats.steadyStateGets, 0, '0 steady-state point gets with 0 pending threads');
+    assert.equal(afterStats.steadyStateRecordsRead, 0);
+    assert.ok(
+      reductionRatio > 0.95,
+      `expected >95% steady-state read reduction (before=${legacySteadyStateReads}, after=${afterStats.steadyStateRecordsRead})`,
+    );
+  } finally {
+    harness.dispose();
+  }
+});
+
 test('runChatAction localizes row working badge and fallback banner in pt-BR and en, including mid-action locale switch', async () => {
   const chats = [
     { id: 'c1', threadId: 't1', title: 'Planejamento', pinned: false },
@@ -16935,6 +17547,273 @@ test('classifyMutationBatch short-circuits remaining mutations once all required
   }
 });
 
+test('identical has_unread=true polls skip unreadVersion bumps, catalogue rebuilds, IDB scans, and panel renders while real changes update badges', async () => {
+  const chats = [
+    { id: 'chat-a', threadId: 'thread-a', title: 'Alpha Chat', pinned: false, unread: 0, pending: false },
+    { id: 'chat-b', threadId: 'thread-b', title: 'Beta Chat', pinned: false, unread: 0, pending: false },
+  ];
+  const counts = {
+    baseCatalogueRebuilds: 0,
+    reconcileRowsCalls: 0,
+    renderPanelCalls: 0,
+    readThreadCacheKeysCalls: 0,
+    threadListFromPagesCalls: 0,
+    idbGetAllKeysCalls: 0,
+  };
+  const resetCounts = () => {
+    for (const key of Object.keys(counts)) counts[key] = 0;
+  };
+
+  const makeMockIdb = (keys = ['thread-a', 'thread-b']) => ({
+    open(dbName) {
+      const req = {};
+      queueMicrotask(() => {
+        req.result = {
+          objectStoreNames: { contains: () => true },
+          transaction(storeName) {
+            return {
+              objectStore() {
+                return {
+                  getAllKeys() {
+                    if (dbName === 'basechatsbox' || storeName === 'basechatsbox') {
+                      counts.idbGetAllKeysCalls += 1;
+                    }
+                    const keyReq = {};
+                    queueMicrotask(() => {
+                      keyReq.result = keys.slice();
+                      keyReq.onsuccess?.();
+                    });
+                    return keyReq;
+                  },
+                };
+              },
+            };
+          },
+          close() {},
+        };
+        req.onsuccess?.();
+      });
+      return req;
+    },
+  });
+
+  const env = bootUserscriptHarness(chats, {
+    indexedDB: makeMockIdb(['thread-a', 'thread-b']),
+    transformSource: (src) => src
+      .replace(
+        'const mapped = knownChats',
+        'globalThis.__unreadProbe?.onBaseCatalogueRebuild(); const mapped = knownChats',
+      )
+      .replace(
+        'function reconcileChatListRows(listEl, chats, viewState) {',
+        'function reconcileChatListRows(listEl, chats, viewState) { globalThis.__unreadProbe?.onReconcileRows();',
+      )
+      .replace(
+        'function renderManagerPanel(precomputedChats = null, options = {}) {',
+        'function renderManagerPanel(precomputedChats = null, options = {}) { globalThis.__unreadProbe?.onRenderPanel();',
+      )
+      .replace(
+        'async function readThreadCacheKeys() {',
+        'async function readThreadCacheKeys() { globalThis.__unreadProbe?.onReadThreadCacheKeys();',
+      )
+      .replace(
+        'function threadListFromPages(pages) {',
+        'function threadListFromPages(pages) { globalThis.__unreadProbe?.onThreadListFromPages();',
+      )
+      .replace(
+        'dispose: disposeRuntime,',
+        `dispose: disposeRuntime,
+        __unreadGateApi: () => ({
+          recordThreadsPage,
+          scheduleStaleCheck,
+          refreshStaleThreads,
+          reconcileCatalogue,
+          renderManagerPanel,
+          shouldRenderManagerPanel,
+          baseCatalogueChats,
+          getUnreadVersion: () => unreadVersion,
+          getThreadsVersion: () => threadsVersion,
+          getUnreadByThreadId: () => unreadByThreadId,
+          getStaleCheckScheduled: () => staleCheckScheduled,
+          getStaleThreadIds: () => staleThreadIds,
+          setActiveFilters: (filters) => { activeFilters = new Set(filters); filtersVersion += 1; },
+        }),`,
+      ),
+  });
+  env.sandbox.__unreadProbe = {
+    onBaseCatalogueRebuild: () => { counts.baseCatalogueRebuilds += 1; },
+    onReconcileRows: () => { counts.reconcileRowsCalls += 1; },
+    onRenderPanel: () => { counts.renderPanelCalls += 1; },
+    onReadThreadCacheKeys: () => { counts.readThreadCacheKeysCalls += 1; },
+    onThreadListFromPages: () => { counts.threadListFromPagesCalls += 1; },
+  };
+
+  const flushMicrotasks = async (turns = 8) => {
+    for (let i = 0; i < turns; i += 1) await Promise.resolve();
+  };
+
+  try {
+    const api = env.sandbox.__zapiaManager.__unreadGateApi();
+
+    // Seed a complete non-unreadOnly page chain with thread-a having 2 unread messages.
+    api.recordThreadsPage(
+      { before: null, unreadOnly: false },
+      {
+        threads: [
+          { id: 'thread-a', label: 'Alpha Chat', unread_count: 2, created_at: '2026-01-01T00:00:00Z' },
+          { id: 'thread-b', label: 'Beta Chat', unread_count: 0, created_at: '2026-01-01T00:00:00Z' },
+        ],
+        threads_pinned: [],
+        has_more: false,
+        next_cursor: null,
+      },
+    );
+    env.advanceTimers(1100);
+    await flushMicrotasks();
+    api.renderManagerPanel();
+    assert.equal(api.shouldRenderManagerPanel(), false, 'panel should be clean after render');
+
+    const unreadVersionBefore = api.getUnreadVersion();
+    const threadsVersionBefore = api.getThreadsVersion();
+    resetCounts();
+
+    // Repeat 5 identical has_unread=true polls with matching counts.
+    for (let i = 0; i < 5; i += 1) {
+      api.recordThreadsPage(
+        { before: null, unreadOnly: true },
+        {
+          threads: [{ id: 'thread-a', label: 'Alpha Chat', unread_count: 2 }],
+          threads_pinned: [],
+          has_more: false,
+          next_cursor: null,
+        },
+      );
+      env.advanceTimers(1100);
+      await flushMicrotasks();
+      if (api.shouldRenderManagerPanel()) api.renderManagerPanel();
+      api.baseCatalogueChats();
+    }
+
+    assert.equal(api.getUnreadVersion(), unreadVersionBefore, 'identical unread polls must not increment unreadVersion');
+    assert.equal(api.getThreadsVersion(), threadsVersionBefore, 'identical unread polls must not increment threadsVersion');
+    assert.equal(api.getStaleCheckScheduled(), false, 'identical unread polls must not schedule a stale check');
+    assert.equal(counts.baseCatalogueRebuilds, 0, 'identical unread polls must cause 0 baseCatalogueChats rebuilds');
+    assert.equal(counts.reconcileRowsCalls, 0, 'identical unread polls must cause 0 reconcileChatListRows runs');
+    assert.equal(counts.readThreadCacheKeysCalls, 0, 'identical unread polls must cause 0 readThreadCacheKeys calls');
+    assert.equal(counts.idbGetAllKeysCalls, 0, 'identical unread polls must cause 0 IndexedDB getAllKeys scans');
+    assert.equal(counts.renderPanelCalls, 0, 'identical unread polls must cause 0 renderManagerPanel calls');
+
+    // A changed unread count must bump unreadVersion by 1 and update the rendered badge.
+    api.recordThreadsPage(
+      { before: null, unreadOnly: true },
+      {
+        threads: [{ id: 'thread-a', label: 'Alpha Chat', unread_count: 5 }],
+        threads_pinned: [],
+        has_more: false,
+        next_cursor: null,
+      },
+    );
+    assert.equal(api.getUnreadVersion(), unreadVersionBefore + 1, 'changed unread count must increment unreadVersion by 1');
+    assert.equal(api.getStaleCheckScheduled(), false, 'unreadOnly update with complete chain must not schedule stale check');
+    assert.equal(api.shouldRenderManagerPanel(), true, 'panel render input key must invalidate on unreadVersion bump');
+    api.renderManagerPanel();
+    const panel = env.doc.querySelector('[data-zapia-manager-panel]');
+    const rowA = [...panel.querySelectorAll('.zapia-manager-chat-option')]
+      .find((row) => row.querySelector('.zapia-manager-chat-title')?.textContent === 'Alpha Chat');
+    assert.ok(rowA, 'Alpha Chat row should exist in panel');
+    const badgeAfterIncrease = rowA.querySelector('.zapia-manager-unread span[aria-hidden="true"]');
+    assert.ok(badgeAfterIncrease, 'row badge should render when unread count > 0');
+    assert.equal(badgeAfterIncrease.textContent, '5');
+
+    // A complete unreadOnly poll omitting thread-a clears its unread count and increments unreadVersion by 1.
+    const versionBeforeClear = api.getUnreadVersion();
+    api.recordThreadsPage(
+      { before: null, unreadOnly: true },
+      {
+        threads: [],
+        threads_pinned: [],
+        has_more: false,
+        next_cursor: null,
+      },
+    );
+    assert.equal(api.getUnreadVersion(), versionBeforeClear + 1, 'newly cleared unread thread must increment unreadVersion by 1');
+    assert.equal(api.getUnreadByThreadId().get('thread-a'), 0);
+    api.renderManagerPanel();
+    const badgeAfterClear = rowA.querySelector('.zapia-manager-unread');
+    assert.equal(badgeAfterClear, null, 'row badge should be removed once unread count clears to 0');
+
+    // A non-unreadOnly page update updates threadPages, increments threadsVersion, and schedules stale check.
+    const threadsBeforeFull = api.getThreadsVersion();
+    const unreadBeforeFull = api.getUnreadVersion();
+    resetCounts();
+    api.recordThreadsPage(
+      { before: null, unreadOnly: false },
+      {
+        threads: [
+          { id: 'thread-a', label: 'Alpha Chat', unread_count: 0, created_at: '2026-01-01T00:00:00Z' },
+          { id: 'thread-b', label: 'Beta Chat', unread_count: 0, created_at: '2026-01-01T00:00:00Z' },
+        ],
+        threads_pinned: [],
+        has_more: false,
+        next_cursor: null,
+      },
+    );
+    assert.equal(api.getThreadsVersion(), threadsBeforeFull + 1, 'unreadOnly: false must increment threadsVersion');
+    assert.equal(api.getUnreadVersion(), unreadBeforeFull, 'unchanged counts on full page must not bump unreadVersion');
+    assert.equal(api.getStaleCheckScheduled(), true, 'unreadOnly: false must schedule stale check');
+
+    // Settle reconcileCatalogue and render once so lastPanelRenderKey matches current state
+    // before the scheduled stale check fires.
+    api.reconcileCatalogue();
+    api.renderManagerPanel();
+    assert.equal(api.shouldRenderManagerPanel(), false);
+    resetCounts();
+
+    // Let scheduleStaleCheck fire: threadListFromPages should be computed once (reused by refreshStaleThreads),
+    // and with unchanged staleThreadIds + matching panel inputs, renderManagerPanel must be skipped.
+    env.advanceTimers(1100);
+    await flushMicrotasks();
+    assert.equal(counts.readThreadCacheKeysCalls, 1, 'stale check should scan thread cache keys once');
+    assert.equal(counts.threadListFromPagesCalls, 1, 'scheduleStaleCheck and refreshStaleThreads must reuse threadListFromPages result');
+    assert.equal(counts.renderPanelCalls, 0, 'unchanged stale check with matching panel inputs must skip renderManagerPanel');
+  } finally {
+    env.sandbox.__zapiaManager.dispose();
+  }
+});
+
+test('unreadOnly poll still schedules stale check when threadPages has not yet formed a complete chain', () => {
+  const chats = [
+    { id: 'chat-a', threadId: 'thread-a', title: 'Alpha Chat', pinned: false, unread: 0, pending: false },
+  ];
+  const env = bootUserscriptHarness(chats, {
+    transformSource: (src) => src.replace(
+      'dispose: disposeRuntime,',
+      `dispose: disposeRuntime,
+      __incompleteApi: () => ({
+        recordThreadsPage,
+        getStaleCheckScheduled: () => staleCheckScheduled,
+        getUnreadVersion: () => unreadVersion,
+      }),`,
+    ),
+  });
+  try {
+    const api = env.sandbox.__zapiaManager.__incompleteApi();
+    assert.equal(api.getStaleCheckScheduled(), false);
+    api.recordThreadsPage(
+      { before: null, unreadOnly: true },
+      {
+        threads: [],
+        threads_pinned: [],
+        has_more: false,
+        next_cursor: null,
+      },
+    );
+    assert.equal(api.getStaleCheckScheduled(), true, 'incomplete thread chain must still schedule stale check on unreadOnly poll');
+  } finally {
+    env.sandbox.__zapiaManager.dispose();
+  }
+});
+
 test('updateBatchProgress and renderManagerPanel keep summary.textContent and lastLocksKey consistent across lock and progress changes', () => {
   const chats = [
     { id: 'c1', threadId: 't1', title: 'Alpha Project', pinned: false },
@@ -17022,7 +17901,7 @@ test('updateBatchProgress and renderManagerPanel keep summary.textContent and la
     api.setChatScanRunning(true);
     assert.equal(api.shouldRenderManagerPanel(), true);
     api.renderManagerPanel();
-    assert.equal(shell.lastLocksKey, 'true|true|true|false|false|false');
+    assert.equal(shell.lastLocksKey, 'true|true|true|true|false|false');
     assert.equal(shell.settingsBtn.disabled, true);
     assert.equal(shell.summary.textContent, 'Loading…');
     assert.equal(shell.lastSummaryText, 'Loading…');
@@ -17037,6 +17916,323 @@ test('updateBatchProgress and renderManagerPanel keep summary.textContent and la
     assert.equal(shell.settingsBtn.disabled, false);
     assert.equal(shell.summary.textContent, '2 of 3');
     assert.equal(api.shouldRenderManagerPanel(), false);
+  } finally {
+    env.sandbox.__zapiaManager.dispose();
+  }
+});
+
+test('copySelectedChatsContext guards against concurrent scans and row actions while locking copyContextBtn during scans', async () => {
+  const chats = [
+    { id: 'chat-0', threadId: 'thread-0', title: 'Alpha', pinned: false },
+    { id: 'chat-1', threadId: 'thread-1', title: 'Beta', pinned: false },
+  ];
+  let messageFetches = 0;
+  let resolveScanFetch = null;
+  let scanBlocked = false;
+
+  const env = bootUserscriptHarness(chats, {
+    transformSource: (src) => src.replace(
+      'dispose: disposeRuntime,',
+      `dispose: disposeRuntime,
+      __copyGuardApi: () => ({
+        copySelectedChatsContext,
+        runChatAction,
+      }),`,
+    ),
+    fetchImpl: async (url) => {
+      const urlStr = String(url);
+      if (urlStr.includes('/messages')) {
+        messageFetches += 1;
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({ messages: [{ role: 'user', content: 'hi' }], has_more: false }),
+          clone() { return this; },
+        };
+      }
+      if (scanBlocked && urlStr.includes('/threads')) {
+        await new Promise((resolve) => { resolveScanFetch = resolve; });
+      }
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({ threads: [], threads_pinned: [], has_more: false }),
+        clone() { return this; },
+      };
+    },
+  });
+
+  try {
+    await env.sandbox.fetch('https://app.zapia.com/api/v1/threads?contact_number=1&device_id=2&user_email=a@b.c&auth_token=tok');
+    const panel = env.doc.querySelector('[data-zapia-manager-panel]');
+    const cb = panel.querySelector('.zapia-manager-chat-option input[type="checkbox"]');
+    cb.checked = true;
+    cb.dispatchEvent({ type: 'click', bubbles: true });
+
+    const copyBtn = panel.querySelector('.zapia-manager-copy-context');
+    const refreshBtn = panel.querySelector('.zapia-manager-refresh');
+    const api = env.sandbox.__zapiaManager.__copyGuardApi();
+
+    // 1. Start a manual refresh scan and verify copyContextBtn is locked and copySelectedChatsContext returns early.
+    scanBlocked = true;
+    refreshBtn.dispatchEvent({ type: 'click', bubbles: true });
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    assert.equal(copyBtn.disabled, true, 'copyContextBtn must be disabled while chatScanRunning is true');
+
+    await api.copySelectedChatsContext();
+    assert.equal(messageFetches, 0, 'copySelectedChatsContext must return early while chatScanRunning is true');
+
+    scanBlocked = false;
+    resolveScanFetch?.();
+    await new Promise((resolve) => setTimeout(resolve, 25));
+    assert.equal(copyBtn.disabled, false, 'copyContextBtn must unlock after scan completes');
+
+    // 2. Start a row action (chatActionDepth > 0) and verify copySelectedChatsContext returns early.
+    let resolveRowAction = null;
+    const actionPromise = api.runChatAction(
+      () => new Promise((resolve) => { resolveRowAction = resolve; }),
+      { refresh: false, chatId: 'chat-0', label: 'Working…' },
+    );
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    assert.equal(copyBtn.disabled, true, 'copyContextBtn must be disabled while chatActionDepth > 0');
+
+    await api.copySelectedChatsContext();
+    assert.equal(messageFetches, 0, 'copySelectedChatsContext must return early while chatActionDepth > 0');
+
+    resolveRowAction?.();
+    await actionPromise;
+    assert.equal(copyBtn.disabled, false, 'copyContextBtn must unlock after row action completes');
+  } finally {
+    env.sandbox.__zapiaManager.dispose();
+  }
+});
+
+test('copySelectedChatsContext immediately locks panel controls on batch and single-row copy start and unlocks on exit', async () => {
+  const chats = [
+    { id: 'chat-0', threadId: 'thread-0', title: 'Alpha', pinned: false },
+    { id: 'chat-1', threadId: 'thread-1', title: 'Beta', pinned: false },
+    { id: 'chat-2', threadId: 'thread-2', title: 'Gamma', pinned: false },
+  ];
+  const pendingResolvers = [];
+
+  const env = bootUserscriptHarness(chats, {
+    fetchImpl: async (url) => {
+      const urlStr = String(url);
+      if (urlStr.includes('/messages')) {
+        await new Promise((resolve) => { pendingResolvers.push(resolve); });
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({ messages: [{ role: 'user', content: 'hello' }], has_more: false }),
+          clone() { return this; },
+        };
+      }
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({ threads: [], threads_pinned: [], has_more: false }),
+        clone() { return this; },
+      };
+    },
+  });
+
+  try {
+    await env.sandbox.fetch('https://app.zapia.com/api/v1/threads?contact_number=1&device_id=2&user_email=a@b.c&auth_token=tok');
+    const panel = env.doc.querySelector('[data-zapia-manager-panel]');
+    const settingsBtn = panel.querySelector('.zapia-manager-settings-trigger');
+    const refreshBtn = panel.querySelector('.zapia-manager-refresh');
+    const searchInput = panel.querySelector('.zapia-manager-search-input');
+    const selectAllCheckbox = panel.querySelector('.zapia-manager-select-all input[type="checkbox"]');
+    const rowCheckboxes = () => [...panel.querySelectorAll('.zapia-manager-chat-option input[type="checkbox"]')];
+    const rowOpenButtons = () => [...panel.querySelectorAll('.zapia-manager-chat-title')];
+    const rowMenuButtons = () => [...panel.querySelectorAll('.zapia-manager-chat-menu')];
+
+    // 1. Batch copy: select two chats and click Copy context.
+    rowCheckboxes()[0].checked = true;
+    rowCheckboxes()[0].dispatchEvent({ type: 'click', bubbles: true });
+    rowCheckboxes()[1].checked = true;
+    rowCheckboxes()[1].dispatchEvent({ type: 'click', bubbles: true });
+
+    const copyBtn = panel.querySelector('.zapia-manager-copy-context');
+    const batchActionButtons = () => [...panel.querySelectorAll('.zapia-manager-panel-actions button')];
+    assert.ok(batchActionButtons().length >= 5, 'expected batch action buttons');
+    copyBtn.dispatchEvent({ type: 'click', bubbles: true });
+
+    // Immediately locked before any syncLoop tick.
+    assert.equal(copyBtn.disabled, true);
+    assert.equal(batchActionButtons().every((el) => el.disabled), true);
+    assert.equal(settingsBtn.disabled, true);
+    assert.equal(refreshBtn.disabled, true);
+    assert.equal(selectAllCheckbox.disabled, true);
+    assert.equal(rowCheckboxes().every((el) => el.disabled), true);
+    assert.equal(rowOpenButtons().every((el) => el.disabled), true);
+    assert.equal(rowMenuButtons().every((el) => el.disabled), true);
+    assert.equal(searchInput.disabled, false, 'search input must remain enabled during copy');
+
+    while (pendingResolvers.length) pendingResolvers.shift()();
+    await new Promise((resolve) => setTimeout(resolve, 25));
+
+    // Immediately unlocked on exit.
+    assert.equal(copyBtn.disabled, false);
+    assert.equal(batchActionButtons().every((el) => !el.disabled), true);
+    assert.equal(settingsBtn.disabled, false);
+    assert.equal(refreshBtn.disabled, false);
+    assert.equal(selectAllCheckbox.disabled, false);
+    assert.equal(rowCheckboxes().every((el) => !el.disabled), true);
+    assert.equal(rowOpenButtons().every((el) => !el.disabled), true);
+    assert.equal(rowMenuButtons().every((el) => !el.disabled), true);
+
+    // 2. Single-row copy from openRowMenu with no selected chats.
+    const clearBtn = panel.querySelector('[data-focus-key="batch:clear"]');
+    assert.ok(clearBtn, 'expected Clear button in batch actions');
+    clearBtn.dispatchEvent({ type: 'click', bubbles: true });
+    assert.equal(panel.querySelector('.zapia-manager-copy-context'), null, 'copyContextBtn stays hidden with no selection');
+
+    rowMenuButtons()[0].dispatchEvent({ type: 'click', bubbles: true });
+    const menuItems = [...env.doc.querySelectorAll('[role="menuitem"]')];
+    const copyMenuItem = menuItems.find((item) => item.textContent === 'Copy context');
+    assert.ok(copyMenuItem, 'expected Copy context item in row menu');
+
+    copyMenuItem.dispatchEvent({ type: 'click', bubbles: true });
+
+    // Immediately locked even though copyContextBtn stays hidden.
+    assert.equal(panel.querySelector('.zapia-manager-copy-context'), null, 'copyContextBtn must remain hidden on single-row copy');
+    assert.equal(settingsBtn.disabled, true);
+    assert.equal(refreshBtn.disabled, true);
+    assert.equal(selectAllCheckbox.disabled, true);
+    assert.equal(rowCheckboxes().every((el) => el.disabled), true);
+    assert.equal(rowOpenButtons().every((el) => el.disabled), true);
+    assert.equal(rowMenuButtons().every((el) => el.disabled), true);
+    assert.equal(searchInput.disabled, false);
+
+    while (pendingResolvers.length) pendingResolvers.shift()();
+    await new Promise((resolve) => setTimeout(resolve, 25));
+
+    assert.equal(settingsBtn.disabled, false);
+    assert.equal(refreshBtn.disabled, false);
+    assert.equal(selectAllCheckbox.disabled, false);
+    assert.equal(rowCheckboxes().every((el) => !el.disabled), true);
+    assert.equal(rowOpenButtons().every((el) => !el.disabled), true);
+    assert.equal(rowMenuButtons().every((el) => !el.disabled), true);
+  } finally {
+    env.sandbox.__zapiaManager.dispose();
+  }
+});
+
+test('copySelectedChatsContext routes actionable failure toasts into open showContextDialog, copies diagnostic in dialog container, and closes dialog on Retry failed', async () => {
+  const chats = [
+    { id: 'chat-0', threadId: 'thread-0', title: 'Alpha', pinned: false },
+    { id: 'chat-1', threadId: 'thread-1', title: 'Beta', pinned: false },
+  ];
+  let failBeta = true;
+  let clipboardRejects = true;
+  const fetchedThreads = [];
+  const clipboardWrites = [];
+  const execCopyParents = [];
+  const execCopiedValues = [];
+
+  const env = bootUserscriptHarness(chats, {
+    fetchImpl: async (url) => {
+      const urlStr = String(url);
+      if (urlStr.includes('/messages')) {
+        const match = urlStr.match(/\/threads\/([^/]+)\/messages/);
+        const threadId = match[1];
+        fetchedThreads.push(threadId);
+        if (threadId === 'thread-1' && failBeta) {
+          return { ok: false, status: 500, json: async () => ({}), clone() { return this; } };
+        }
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            messages: [{ message_id: `m-${threadId}`, sequence: 1, role: 'user', message_type: 'TEXT', content: `Body ${threadId}` }],
+            has_more: false,
+          }),
+          clone() { return this; },
+        };
+      }
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({ threads: [], threads_pinned: [], has_more: false }),
+        clone() { return this; },
+      };
+    },
+  });
+
+  try {
+    env.sandbox.navigator.clipboard.writeText = async (text) => {
+      if (clipboardRejects) throw new Error('Clipboard blocked');
+      clipboardWrites.push(text);
+    };
+    env.doc.execCommand = (cmd) => {
+      if (cmd !== 'copy') return false;
+      const openDialog = env.doc.querySelector('dialog[open].zapia-manager-context-dialog');
+      const hiddenTextarea = openDialog?.querySelector('textarea[aria-hidden="true"]') ?? null;
+      execCopyParents.push(hiddenTextarea?.parentNode ?? null);
+      if (hiddenTextarea) execCopiedValues.push(hiddenTextarea.value);
+      return Boolean(hiddenTextarea);
+    };
+
+    await env.sandbox.fetch('https://app.zapia.com/api/v1/threads?contact_number=1&device_id=2&user_email=a@b.c&auth_token=tok');
+    const panel = env.doc.querySelector('[data-zapia-manager-panel]');
+    for (const cb of panel.querySelectorAll('.zapia-manager-chat-option input[type="checkbox"]')) {
+      cb.checked = true;
+      cb.dispatchEvent({ type: 'click', bubbles: true });
+    }
+
+    const copyBtn = panel.querySelector('.zapia-manager-copy-context');
+    copyBtn.dispatchEvent({ type: 'click', bubbles: true });
+    await new Promise((resolve) => setTimeout(resolve, 40));
+
+    // Context dialog is open and hosts the actionable warning toast instead of toastContainer.
+    const contextDialog = env.doc.querySelector('dialog[open].zapia-manager-context-dialog');
+    assert.ok(contextDialog, 'expected showContextDialog to open when clipboard write fails');
+    assert.equal(env.doc.querySelector('.zapia-manager-toast-container .zapia-manager-toast-warning'), null, 'actionable toast must not render behind modal in toastContainer');
+
+    const statusNode = contextDialog.querySelector('[data-zapia-manager-live-status]');
+    const actionsNode = contextDialog.querySelector('[data-zapia-manager-live-actions]');
+    assert.match(statusNode.textContent, /Prepared 1 chat, 1 message/);
+    assert.match(statusNode.textContent, /"Beta"/);
+    assert.equal(actionsNode.hidden, false);
+    const modalActions = actionsNode.querySelectorAll('.zapia-manager-toast-action');
+    assert.equal(modalActions.length, 2);
+    assert.equal(modalActions[0].textContent, 'Retry failed');
+    assert.equal(modalActions[1].textContent, 'Copy diagnostic');
+
+    // Click Copy diagnostic inside the open modal dialog: uses openDialog as container and clears stale inline buttons.
+    modalActions[1].dispatchEvent({ type: 'click', bubbles: true, preventDefault() {}, stopPropagation() {} });
+    await new Promise((resolve) => setTimeout(resolve, 25));
+
+    assert.equal(execCopyParents.length, 1);
+    assert.equal(execCopyParents[0], contextDialog, 'writeClipboardText fallback textarea must mount inside open dialog');
+    const diagnostic = JSON.parse(execCopiedValues[0]);
+    assert.deepEqual(diagnostic.counts, { selected: 2, copied: 1, failed: 1, missing: 0, messages: 1 });
+    assert.match(statusNode.textContent, /Copied diagnostic report to clipboard\./);
+    assert.equal(actionsNode.children.length, 0, 'follow-up status must clear stale inline action buttons');
+    assert.equal(actionsNode.hidden, true);
+
+    // Close dialog, trigger another partial failure with clipboard blocked, then click Retry failed inside modal.
+    contextDialog.close();
+    fetchedThreads.length = 0;
+    copyBtn.dispatchEvent({ type: 'click', bubbles: true });
+    await new Promise((resolve) => setTimeout(resolve, 40));
+
+    const secondDialog = env.doc.querySelector('dialog[open].zapia-manager-context-dialog');
+    assert.ok(secondDialog);
+    const retryBtn = secondDialog.querySelector('[data-zapia-manager-live-actions] .zapia-manager-toast-action');
+    assert.equal(retryBtn.textContent, 'Retry failed');
+
+    failBeta = false;
+    clipboardRejects = false;
+    fetchedThreads.length = 0;
+    retryBtn.dispatchEvent({ type: 'click', bubbles: true, preventDefault() {}, stopPropagation() {} });
+    await new Promise((resolve) => setTimeout(resolve, 40));
+
+    assert.equal(env.doc.querySelector('dialog[open].zapia-manager-context-dialog'), null, 'Retry failed must close open context dialog');
+    assert.deepEqual(fetchedThreads, ['thread-1'], 'Retry failed must retry only failed chats');
+    assert.equal(clipboardWrites.length, 1);
+    assert.match(clipboardWrites[0], /# Beta[\s\S]*Body thread-1/);
   } finally {
     env.sandbox.__zapiaManager.dispose();
   }

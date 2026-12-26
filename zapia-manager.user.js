@@ -1089,8 +1089,9 @@
   const BASE64_PATTERN = /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/;
   const REPLY_STATUS_DB = 'threadreplystatusbox';
   const PENDING_POLL_INTERVAL_MS = 2000;
-  const PENDING_FULL_SCAN_IDLE_MS = 20_000;
   const UNLABELED_TITLE_MISS_TTL_MS = 10_000;
+  const NON_THREAD_PATH_SEGMENTS = new Set(['new', 'create', 'search', 'list']);
+  const THREAD_ID_PARAM_KEYS = ['thread_id', 'threadId', 'chat_id', 'chatId', 'pulsusNumber', 'pulsus_number'];
   const UTF8_DECODER = typeof TextDecoder === 'function' ? new TextDecoder('utf-8') : null;
   const UTF8_ENCODER = typeof TextEncoder === 'function' ? new TextEncoder() : null;
   // U+FFFD or unpaired UTF-16 surrogates cannot be matched on raw UTF-8 bytes
@@ -2559,12 +2560,17 @@
     if (!container) return;
     const statusNode = container.querySelector('[data-zapia-manager-live-status]');
     const alertNode = container.querySelector('[data-zapia-manager-live-alert]');
+    const actionsNode = container.querySelector('[data-zapia-manager-live-actions]');
     if (statusNode) {
       statusNode.textContent = '';
       statusNode.classList?.remove('zapia-manager-toast-warning');
     }
     if (alertNode) {
       alertNode.textContent = '';
+    }
+    if (actionsNode) {
+      actionsNode.replaceChildren();
+      actionsNode.hidden = true;
     }
   }
 
@@ -2573,11 +2579,17 @@
     const text = String(message ?? '');
     const statusNode = container.querySelector('[data-zapia-manager-live-status]');
     const alertNode = container.querySelector('[data-zapia-manager-live-alert]');
+    const actionsNode = container.querySelector('[data-zapia-manager-live-actions]');
     if (!statusNode && !alertNode) return false;
 
     if (!text) {
       clearLiveRegion(container);
       return true;
+    }
+
+    if (actionsNode) {
+      actionsNode.replaceChildren();
+      actionsNode.hidden = true;
     }
 
     if (kind === 'error') {
@@ -2658,7 +2670,12 @@
     alertNode.setAttribute('aria-atomic', 'true');
     alertNode.dataset.zapiaManagerLiveAlert = 'true';
 
-    feedback.append(statusNode, alertNode);
+    const actionsNode = doc.createElement('div');
+    actionsNode.className = 'zapia-manager-dialog-feedback-actions zapia-manager-toast-actions';
+    actionsNode.dataset.zapiaManagerLiveActions = 'true';
+    actionsNode.hidden = true;
+
+    feedback.append(statusNode, alertNode, actionsNode);
 
     let trigger = null;
     let shouldRestoreFocus = true;
@@ -2684,6 +2701,7 @@
       statusId,
       alertNode,
       alertId,
+      actionsNode,
       getTrigger() {
         return trigger;
       },
@@ -3504,7 +3522,7 @@
       refreshLocked: Boolean(chatScanRunning || actionRunning || copyRunning),
       mutatingLocked,
       rowActionLocked: mutatingLocked,
-      copyLocked: Boolean(copyRunning || actionRunning),
+      copyLocked: Boolean(chatScanRunning || copyRunning || actionRunning),
     };
   }
 
@@ -4725,6 +4743,8 @@
       .zapia-manager-field-error { color: #f28b82; font-size: 12px; line-height: 1.35; }
       .zapia-manager-field-error:not(:empty) { margin-top: 2px; }
       .zapia-manager-dialog-feedback { margin-top: 10px; font-size: 12px; line-height: 1.4; }
+      .zapia-manager-dialog-feedback-actions { margin-top: 8px; }
+      .zapia-manager-dialog-feedback-actions[hidden] { display: none; }
       .zapia-manager-dialog-status { color: #9be7d8; }
       .zapia-manager-dialog-status.zapia-manager-toast-warning { color: #f0b65a; }
       .zapia-manager-dialog-status:not(:empty) { padding: 6px 8px; border-radius: 5px; background: #163832; border: 1px solid #32bfa6; }
@@ -5047,6 +5067,8 @@
     createThreadCachePool,
     readPendingThreadIdsFromDb,
     readPendingStatusForIdsFromDb,
+    isThreadOrChatActivityRequest,
+    extractPendingCandidateThreadIds,
     readStaleThreadTitles,
     removeStaleThreadsFromCacheWithDb,
     bytesToBase64,
@@ -6839,13 +6861,48 @@
 
   function toast(message, kind = 'info', options = {}) {
     if (lifetime.signal.aborted) return null;
-    const hasActions = (Array.isArray(options?.actions) && options.actions.length > 0) || Boolean(options?.action);
-    if (!hasActions) {
-      const openDialogs = [...document.querySelectorAll('dialog[open].zapia-manager-settings')];
-      const openDialog = openDialogs[openDialogs.length - 1] ?? null;
-      if (openDialog && announceInLiveRegion(openDialog, message, kind)) {
-        return null;
+    const actionList = Array.isArray(options?.actions) ? options.actions : [];
+    const singleAction = options?.action && typeof options.action.onClick === 'function' && options.action.label
+      ? options.action
+      : null;
+    const hasActions = actionList.length > 0 || Boolean(singleAction);
+    const openDialogs = [...document.querySelectorAll('dialog[open].zapia-manager-settings')];
+    const openDialog = openDialogs[openDialogs.length - 1] ?? null;
+    const actionsNode = openDialog?.querySelector('[data-zapia-manager-live-actions]') ?? null;
+    if (openDialog && (!hasActions || actionsNode) && announceInLiveRegion(openDialog, message, kind)) {
+      if (hasActions && actionsNode) {
+        const dismiss = () => clearLiveRegion(openDialog);
+        for (const action of actionList) {
+          if (!action || typeof action.onClick !== 'function') continue;
+          const actionBtn = textButton(
+            action.label,
+            action.title || action.label,
+            async () => {
+              if (action.dismissOnClick) dismiss();
+              await action.onClick({ dismiss, id: null });
+            },
+          );
+          actionBtn.classList.add('zapia-manager-toast-action');
+          if (action.variant === 'warning' || action.tone === 'warning') {
+            actionBtn.classList.add('zapia-manager-toast-action-warning');
+          }
+          actionsNode.append(actionBtn);
+        }
+        if (singleAction) {
+          const actionBtn = textButton(
+            singleAction.label,
+            singleAction.title || singleAction.label,
+            async () => {
+              dismiss();
+              await singleAction.onClick();
+            },
+          );
+          actionBtn.classList.add('zapia-manager-toast-action');
+          actionsNode.append(actionBtn);
+        }
+        actionsNode.hidden = actionsNode.children.length === 0;
       }
+      return null;
     }
     return notificationCenter.notify(message, kind, options);
   }
@@ -8497,14 +8554,14 @@
             focusIfAvailable(save, document);
           }
           if (result && !result.persisted) {
-            managed.announce(
-              result.message || (
-                result.code === 'QUOTA_EXCEEDED'
-                  ? t('storage.sessionOnlyQuota')
-                  : t('storage.sessionOnlyGeneric')
-              ),
-              'warning',
+            const expectedMessage = result.message || (
+              result.code === 'QUOTA_EXCEEDED'
+                ? t('storage.sessionOnlyQuota')
+                : t('storage.sessionOnlyGeneric')
             );
+            if (managed.statusNode.textContent !== expectedMessage) {
+              managed.announce(expectedMessage, 'warning');
+            }
           }
         });
         row.append(label, restore);
@@ -10953,12 +11010,13 @@
       renderManagerPanel();
       return;
     }
-    const copyProgressKey = `${copyProgress ?? ''}|${activeLocale()}|${chatActionDepth > 0 ? 1 : 0}`;
+    const { locks, locksKey } = resolvePanelControlLocks();
+    const copyProgressKey = `${copyProgress ?? ''}|${activeLocale()}|${locksKey}`;
     if (panelShell.lastCopyProgressKey !== copyProgressKey) {
       panelShell.copyContextBtn.textContent = copyProgress
         ? t('panel.copyingContext', { progress: copyProgress })
         : t('panel.copyContext');
-      panelShell.copyContextBtn.disabled = Boolean(copyProgress || chatActionDepth > 0);
+      panelShell.copyContextBtn.disabled = locks.copyLocked;
       panelShell.lastCopyProgressKey = copyProgressKey;
     }
     syncProgressBanner(panelShell);
@@ -11776,6 +11834,7 @@
   let pendingRepliesInFlight = false;
   let lastFullPendingScanAt = 0;
   let pendingFullScanRequested = false;
+  const pendingCandidateThreadIds = new Set();
   let rawFetch = null;
   let activeThreadSync = null;
   let queuedThreadSync = null;
@@ -11792,6 +11851,16 @@
     for (const { id, unread } of received) next.set(id, unread);
     if (openId && next.has(openId)) next.set(openId, 0);
     return next;
+  }
+
+  function didUnreadCountsChange(previous, next) {
+    for (const [id, count] of next) {
+      if ((previous.get(id) ?? 0) !== (count ?? 0)) return true;
+    }
+    for (const [id, count] of previous) {
+      if (!next.has(id) && (count ?? 0) !== 0) return true;
+    }
+    return false;
   }
 
   function syncOpenThreadRead({ deferRender = false } = {}) {
@@ -11813,7 +11882,9 @@
   function requestUrl(input) {
     try {
       const raw = typeof input === 'string' || input instanceof URL ? String(input) : input?.url;
-      return new URL(raw, location.href);
+      if (!raw) return null;
+      const base = typeof location !== 'undefined' && location?.href ? location.href : 'https://app.zapia.com';
+      return new URL(raw, base);
     } catch {
       return null;
     }
@@ -11847,12 +11918,13 @@
 
   function applyThreadsPageEntry(request, body, openId) {
     if (!body || !Array.isArray(body.threads)) {
-      return { recorded: false, updatedPages: false };
+      return { recorded: false, updatedPages: false, unreadChanged: false };
     }
     const received = [...(body.threads_pinned ?? []), ...body.threads]
       .filter((thread) => typeof thread?.id === 'string');
-    unreadByThreadId = mergeUnreadCounts(
-      unreadByThreadId,
+    const previousUnread = unreadByThreadId;
+    const nextUnread = mergeUnreadCounts(
+      previousUnread,
       received.map((thread) => ({
         id: thread.id,
         unread: Number.isFinite(thread.unread_count) ? thread.unread_count : 0,
@@ -11862,6 +11934,8 @@
         openId,
       },
     );
+    const unreadChanged = didUnreadCountsChange(previousUnread, nextUnread);
+    unreadByThreadId = nextUnread;
     if (!request.unreadOnly) {
       const now = Date.now();
       threadPages.set(request.before, {
@@ -11890,9 +11964,9 @@
           };
         }),
       });
-      return { recorded: true, updatedPages: true };
+      return { recorded: true, updatedPages: true, unreadChanged };
     }
-    return { recorded: true, updatedPages: false };
+    return { recorded: true, updatedPages: false, unreadChanged };
   }
 
   function applyOptimisticThreadRename({ threadId = null, previousTitle = null, nextTitle }) {
@@ -11938,18 +12012,22 @@
     const openId = new URL(location.href).searchParams.get('pulsusNumber');
     let recordedAny = false;
     let updatedPages = false;
+    let unreadChanged = false;
     for (const { request, body } of entries) {
       const result = applyThreadsPageEntry(request, body, openId);
       if (result.recorded) recordedAny = true;
       if (result.updatedPages) updatedPages = true;
+      if (result.unreadChanged) unreadChanged = true;
     }
     if (!recordedAny) return false;
-    unreadVersion += 1;
+    if (unreadChanged) unreadVersion += 1;
     if (updatedPages) {
       titleIndexCache = null;
       threadsVersion += 1;
     }
-    scheduleStaleCheck();
+    if (updatedPages || !threadListFromPages(threadPages)) {
+      scheduleStaleCheck();
+    }
     return true;
   }
 
@@ -11977,8 +12055,26 @@
 
   async function readPendingThreadIdsFromDb(db, storeName = THREAD_CACHE_STORE) {
     const store = db.transaction(storeName, 'readonly').objectStore(storeName);
-    const [keys, values] = await Promise.all([idbRequest(store.getAllKeys()), idbRequest(store.getAll())]);
-    return new Set(keys.filter((key, index) => parseReplyStatus(values[index])));
+    return new Promise((resolve, reject) => {
+      const pending = new Set();
+      const request = store.openCursor();
+      request.onsuccess = (event) => {
+        try {
+          const cursor = event?.target?.result ?? request.result;
+          if (!cursor) {
+            resolve(pending);
+            return;
+          }
+          if (parseReplyStatus(cursor.value)) {
+            pending.add(cursor.key);
+          }
+          cursor.continue();
+        } catch (error) {
+          reject(error);
+        }
+      };
+      request.onerror = () => reject(request.error);
+    });
   }
 
   async function readPendingStatusForIdsFromDb(db, ids, storeName = THREAD_CACHE_STORE) {
@@ -12513,32 +12609,106 @@
     };
   }
 
+  function extractRouteThreadId(href = typeof location !== 'undefined' ? location?.href : null) {
+    if (!href) return null;
+    try {
+      const id = new URL(href, 'https://app.zapia.com').searchParams.get('pulsusNumber');
+      const trimmed = typeof id === 'string' ? id.trim() : '';
+      return trimmed || null;
+    } catch {
+      return null;
+    }
+  }
+
   function isThreadOrChatActivityRequest(input, init = null) {
     const url = requestUrl(input);
     if (!url || !/^\/api\/v\d+\//iu.test(url.pathname)) return false;
     const method = String(init?.method ?? input?.method ?? 'GET').toUpperCase();
-    if (method !== 'GET' && method !== 'HEAD') return true;
-    if (!/\/api\/v\d+\/(?:threads|chats?|messages)(?:\/|$)/iu.test(url.pathname)) return false;
-    if (/\/api\/v\d+\/threads$/iu.test(url.pathname) && url.searchParams.get('has_unread') === 'true') {
-      return false;
+    return method !== 'GET' && method !== 'HEAD' && method !== 'OPTIONS';
+  }
+
+  function extractPendingCandidateThreadIds(
+    input,
+    init = null,
+    href = typeof location !== 'undefined' ? location?.href : null,
+  ) {
+    const candidates = new Set();
+    const addCandidate = (value) => {
+      if (typeof value !== 'string') return;
+      const trimmed = value.trim();
+      if (trimmed) candidates.add(trimmed);
+    };
+
+    const url = requestUrl(input);
+    if (url) {
+      const pathMatch = url.pathname.match(/\/api\/v\d+\/(?:threads|chats?)\/([^/]+)/iu);
+      if (pathMatch?.[1]) {
+        let decoded = pathMatch[1];
+        try {
+          decoded = decodeURIComponent(pathMatch[1]);
+        } catch {
+          // Keep raw segment if percent-encoding is malformed.
+        }
+        if (!NON_THREAD_PATH_SEGMENTS.has(decoded.toLowerCase())) {
+          addCandidate(decoded);
+        }
+      }
+      for (const key of THREAD_ID_PARAM_KEYS) {
+        addCandidate(url.searchParams.get(key));
+      }
     }
-    return true;
+
+    const body = init?.body;
+    if (typeof body === 'string') {
+      try {
+        const parsed = JSON.parse(body);
+        if (parsed && typeof parsed === 'object') {
+          for (const key of THREAD_ID_PARAM_KEYS) {
+            addCandidate(parsed[key]);
+          }
+        }
+      } catch {
+        // Ignore non-JSON request payloads.
+      }
+    } else if (typeof URLSearchParams !== 'undefined' && body instanceof URLSearchParams) {
+      for (const key of THREAD_ID_PARAM_KEYS) {
+        addCandidate(body.get(key));
+      }
+    }
+
+    if (candidates.size === 0) {
+      addCandidate(extractRouteThreadId(href));
+    }
+
+    return [...candidates];
   }
 
   function markPendingDiscoveryNeeded() {
     if (!lifetime.signal.aborted) pendingFullScanRequested = true;
   }
 
+  function markPendingCandidatesNeeded(candidateIds) {
+    if (lifetime.signal.aborted) return;
+    let added = false;
+    for (const id of candidateIds ?? []) {
+      if (typeof id === 'string' && id.trim()) {
+        pendingCandidateThreadIds.add(id.trim());
+        added = true;
+      }
+    }
+    if (!added) {
+      markPendingDiscoveryNeeded();
+    }
+  }
+
   async function refreshPendingReplies({ forceFullScan = false } = {}) {
     if (lifetime.signal.aborted) return;
     if (forceFullScan) pendingFullScanRequested = true;
     if (pendingRepliesInFlight || document.hidden) return;
-    const now = Date.now();
     const needsFullScan = forceFullScan
       || pendingFullScanRequested
-      || lastFullPendingScanAt === 0
-      || (now - lastFullPendingScanAt >= PENDING_FULL_SCAN_IDLE_MS);
-    if (!needsFullScan && pendingThreadIds.size === 0) return;
+      || lastFullPendingScanAt === 0;
+    if (!needsFullScan && pendingCandidateThreadIds.size === 0 && pendingThreadIds.size === 0) return;
 
     pendingRepliesInFlight = true;
     try {
@@ -12546,10 +12716,14 @@
       try {
         if (needsFullScan) {
           pendingFullScanRequested = false;
+          pendingCandidateThreadIds.clear();
           next = await readPendingThreadIds();
           lastFullPendingScanAt = Date.now();
         } else {
-          next = await readPendingStatusForIds(pendingThreadIds);
+          const idsToCheck = new Set(pendingThreadIds);
+          for (const id of pendingCandidateThreadIds) idsToCheck.add(id);
+          pendingCandidateThreadIds.clear();
+          next = await readPendingStatusForIds(idsToCheck);
         }
       } catch (error) {
         if (!replyStatusWarned) {
@@ -12589,8 +12763,19 @@
       const promise = originalFetch.apply(this, args);
       captureApiSession(args[0]);
       if (isThreadOrChatActivityRequest(args[0], args[1])) {
-        markPendingDiscoveryNeeded();
-        promise.then(markPendingDiscoveryNeeded, () => {});
+        const dispatchCandidates = extractPendingCandidateThreadIds(args[0], args[1]);
+        promise.then(() => {
+          if (dispatchCandidates.length) {
+            markPendingCandidatesNeeded(dispatchCandidates);
+            return;
+          }
+          const routeThreadIdAtSettle = extractRouteThreadId();
+          if (routeThreadIdAtSettle) {
+            markPendingCandidatesNeeded([routeThreadIdAtSettle]);
+          } else {
+            markPendingDiscoveryNeeded();
+          }
+        }, () => {});
       }
       const request = threadsPageRequest(args[0]);
       if (request) {
@@ -12764,22 +12949,21 @@
     staleCheckScheduled = true;
     later(() => {
       staleCheckScheduled = false;
-      const incomplete = !threadListFromPages(threadPages);
-      (incomplete ? requestThreadChain() : Promise.resolve())
-        .then(() => refreshStaleThreads())
+      const server = threadListFromPages(threadPages);
+      (server ? Promise.resolve() : requestThreadChain())
+        .then(() => refreshStaleThreads(server ?? threadListFromPages(threadPages)))
         .catch((error) => {
           console.warn('[Zapia Manager] stale chat check failed:', error);
         })
         .finally(() => {
           if (lifetime.signal.aborted) return;
           reconcileCatalogue();
-          if (knownChats.length) renderManagerPanel();
+          if (knownChats.length && shouldRenderManagerPanel()) renderManagerPanel();
         });
     }, 1000);
   }
 
-  async function refreshStaleThreads() {
-    const server = threadListFromPages(threadPages);
+  async function refreshStaleThreads(server = threadListFromPages(threadPages)) {
     const ids = server
       ? findStaleThreadIds(await readThreadCacheKeys(), new Set(server.keys()))
       : [];
@@ -13531,7 +13715,7 @@
 
   async function copySelectedChatsContext(explicitChats = null) {
     const chats = Array.isArray(explicitChats) ? explicitChats : selectedChats(knownChats, selectedChatIds);
-    if (copyProgress || copyState || !chats.length) return;
+    if (copyProgress || copyState || chatScanRunning || chatActionDepth > 0 || !chats.length) return;
     if (!apiSession) {
       throw createCodedError(
         'API_SESSION_MISSING',
@@ -13649,7 +13833,7 @@
       try {
         copyProgress = `${completedChats}/${chats.length}`;
         copyState = { chatIndex: Math.min(chats.length, completedChats + 1), totalChats: chats.length, page: 1 };
-        updateCopyProgress();
+        renderManagerPanel();
         const workerCount = Math.min(COPY_CONTEXT_CONCURRENCY, jobs.length);
         await Promise.all(Array.from({ length: workerCount }, () => worker()));
         if (firstError) throw firstError;
@@ -13664,7 +13848,7 @@
         copyAbortController = null;
         copyState = null;
         copyProgress = '';
-        updateCopyProgress();
+        renderManagerPanel();
       }
 
       if (aborted) return;
@@ -13694,7 +13878,12 @@
             title: t('copy.retryFailedTooltip', {}, locale),
             tone: 'warning',
             dismissOnClick: true,
-            onClick: () => copySelectedChatsContext(failedChats),
+            onClick: () => {
+              for (const openContextDialog of document.querySelectorAll('dialog[open].zapia-manager-context-dialog')) {
+                openContextDialog.close();
+              }
+              return copySelectedChatsContext(failedChats);
+            },
           },
           {
             label: t('copy.copyDiagnostic', {}, locale),
@@ -13707,8 +13896,10 @@
                 failed,
                 missing,
               });
+              const openDialogs = [...document.querySelectorAll('dialog[open].zapia-manager-settings')];
+              const openDialog = openDialogs[openDialogs.length - 1] ?? null;
               try {
-                await writeClipboardText(JSON.stringify(report, null, 2));
+                await writeClipboardText(JSON.stringify(report, null, 2), { container: openDialog });
                 toast(t('copy.diagnosticCopied', {}, locale), 'info');
               } catch {
                 toast(t('copy.diagnosticCopyFailed', {}, locale), 'error');
