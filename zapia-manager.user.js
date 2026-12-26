@@ -670,8 +670,14 @@
   }
 
   let hostLangCache = null;
+  let hostLangRevision = 0;
   let layoutGeometryObserver = null;
   let semanticsRevision = 0;
+
+  function invalidateHostLangCache() {
+    hostLangCache = null;
+    hostLangRevision += 1;
+  }
 
   function resolveLocale(preference, hostLang, browserLang) {
     const normalizedPreference = normalizeLocalePreference(preference);
@@ -699,7 +705,7 @@
       canUseCache
       && hostLangCache
       && hostLangCache.docLang === docLang
-      && hostLangCache.revision === semanticsRevision
+      && hostLangCache.revision === hostLangRevision
     ) {
       if (!hostLangCache.navNode || isMatchingHostNavigationNode(hostLangCache.navNode, hostLangCache.locale)) {
         return hostLangCache.locale;
@@ -719,7 +725,7 @@
     if (canUseCache) {
       hostLangCache = {
         docLang,
-        revision: semanticsRevision,
+        revision: hostLangRevision,
         locale: resolved,
         navNode: matchedNavNode,
       };
@@ -5222,7 +5228,7 @@
       chatIdButtonPlanCache = null;
     }
     if (scope === 'all' || scope === 'sidebar') {
-      hostLangCache = null;
+      invalidateHostLangCache();
       clearSidebarGeometryCache();
     }
     if (scope === 'all' || scope === 'composer') {
@@ -5413,14 +5419,32 @@
     return Boolean(node.querySelector?.('flt-semantics'));
   }
 
-  function readLeafOrAriaLabel(node) {
+  function collectSemanticsWithNested(nodes, stopRoot = null) {
+    const withNested = new Set();
+    const visitedWrappers = new Set();
+    for (const node of nodes) {
+      let parent = node?.parentElement;
+      while (parent && parent !== stopRoot) {
+        if (parent.tagName === 'FLT-SEMANTICS') {
+          withNested.add(parent);
+          break;
+        }
+        if (visitedWrappers.has(parent)) break;
+        visitedWrappers.add(parent);
+        parent = parent.parentElement;
+      }
+    }
+    return withNested;
+  }
+
+  function readLeafOrAriaLabel(node, hasNested = null) {
     const ariaLabel = node.getAttribute('aria-label') || '';
     if (ariaLabel) return ariaLabel;
-    if (hasNestedSemantics(node)) return '';
+    if (hasNested !== null ? hasNested : hasNestedSemantics(node)) return '';
     return node.textContent || '';
   }
 
-  function getCachedComposerTop(allSemantics = null) {
+  function getCachedComposerTop(allSemantics = null, nestedSemantics = null) {
     syncGeometryRoute();
     if (
       layoutGeometryCache.composerTop !== undefined
@@ -5431,8 +5455,9 @@
     let minTop = Infinity;
     let composerNode = null;
     const nodes = allSemantics ?? document.querySelectorAll('flt-semantics');
+    const withNested = nestedSemantics ?? collectSemanticsWithNested(nodes);
     for (const node of nodes) {
-      if (hasNestedSemantics(node)) continue;
+      if (withNested.has(node)) continue;
       const ariaLabel = node.getAttribute('aria-label') || '';
       const raw = ariaLabel || node.textContent || '';
       if (!HOST_SELECTORS.composerAttachment.containsPattern.test(raw)) continue;
@@ -5452,81 +5477,188 @@
     return node instanceof Element && (node.tagName === 'H1' || node.tagName === 'H2' || node.tagName === 'H3');
   }
 
-  function isComposerAttachmentNode(node) {
+  function isComposerAttachmentNode(node, hasNested = null) {
     if (!(node instanceof Element) || node.tagName !== 'FLT-SEMANTICS') return false;
     const ariaLabel = node.getAttribute('aria-label') || '';
     if (ariaLabel) return HOST_SELECTORS.composerAttachment.containsPattern.test(ariaLabel);
-    if (hasNestedSemantics(node)) return false;
+    if (hasNested !== null ? hasNested : hasNestedSemantics(node)) return false;
     return HOST_SELECTORS.composerAttachment.containsPattern.test(node.textContent || '');
   }
 
-  function isChatInfoHeaderLabelNode(node) {
+  function isChatInfoHeaderLabelNode(node, hasNested = null) {
     if (!(node instanceof Element)) return false;
     const ariaLabel = node.getAttribute('aria-label') || '';
     if (HOST_SELECTORS.chatInfo.descriptionPattern.test(ariaLabel)) return true;
     const ariaDescription = node.getAttribute('aria-description') || '';
     if (HOST_SELECTORS.chatInfo.descriptionPattern.test(ariaDescription)) return true;
-    if (node.tagName === 'FLT-SEMANTICS' && (ariaLabel || hasNestedSemantics(node))) return false;
+    if (
+      node.tagName === 'FLT-SEMANTICS'
+      && (ariaLabel || (hasNested !== null ? hasNested : hasNestedSemantics(node)))
+    ) {
+      return false;
+    }
     return HOST_SELECTORS.chatInfo.descriptionPattern.test(node.textContent || '');
   }
 
   function subtreeContainsComposer(node, composerNode) {
     if (!(node instanceof Element)) return false;
     if (composerNode && (node === composerNode || node.contains?.(composerNode))) return true;
-    if (isComposerAttachmentNode(node)) return true;
-    if (node.tagName === 'FLT-SEMANTICS' || node.tagName === 'FLUTTER-VIEW' || node.querySelector?.('flt-semantics')) {
-      for (const sem of node.querySelectorAll?.('flt-semantics') ?? []) {
-        if (isComposerAttachmentNode(sem)) return true;
-      }
+    if (node.tagName === 'FLT-SEMANTICS') {
+      const ariaLabel = node.getAttribute('aria-label') || '';
+      if (ariaLabel && HOST_SELECTORS.composerAttachment.containsPattern.test(ariaLabel)) return true;
+    }
+    const descendants = node.querySelectorAll?.('flt-semantics') ?? [];
+    if (descendants.length === 0) {
+      return node.tagName === 'FLT-SEMANTICS' ? isComposerAttachmentNode(node, false) : false;
+    }
+    const nestedSemantics = collectSemanticsWithNested(descendants, node);
+    for (const sem of descendants) {
+      if (isComposerAttachmentNode(sem, nestedSemantics.has(sem))) return true;
     }
     return false;
   }
 
   function subtreeAffectsTabTitle(node) {
     if (!(node instanceof Element)) return false;
-    if (isHeadingElement(node) || isChatInfoHeaderLabelNode(node)) return true;
+    if (isHeadingElement(node)) return true;
+    if (node.tagName !== 'FLT-SEMANTICS') {
+      if (isChatInfoHeaderLabelNode(node, false)) return true;
+    } else {
+      const ariaLabel = node.getAttribute('aria-label') || '';
+      if (HOST_SELECTORS.chatInfo.descriptionPattern.test(ariaLabel)) return true;
+      const ariaDescription = node.getAttribute('aria-description') || '';
+      if (HOST_SELECTORS.chatInfo.descriptionPattern.test(ariaDescription)) return true;
+    }
     if (node.querySelector?.('h1, h2, h3')) return true;
-    for (const btn of node.querySelectorAll?.('flt-semantics[role="button"]') ?? []) {
-      if (isChatInfoHeaderLabelNode(btn)) return true;
+    const semantics = node.querySelectorAll?.('flt-semantics') ?? [];
+    if (semantics.length === 0) {
+      return node.tagName === 'FLT-SEMANTICS' && isChatInfoHeaderLabelNode(node, false);
+    }
+    const buttonsToCheck = [];
+    for (const sem of semantics) {
+      if (sem.getAttribute?.('role') !== 'button') continue;
+      const ariaLabel = sem.getAttribute('aria-label') || '';
+      if (HOST_SELECTORS.chatInfo.descriptionPattern.test(ariaLabel)) return true;
+      const ariaDescription = sem.getAttribute('aria-description') || '';
+      if (HOST_SELECTORS.chatInfo.descriptionPattern.test(ariaDescription)) return true;
+      if (!ariaLabel) {
+        buttonsToCheck.push(sem);
+      }
+    }
+    if (buttonsToCheck.length === 0) return false;
+    const nestedSemantics = collectSemanticsWithNested(semantics, node);
+    for (const btn of buttonsToCheck) {
+      if (!nestedSemantics.has(btn) && HOST_SELECTORS.chatInfo.descriptionPattern.test(btn.textContent || '')) {
+        return true;
+      }
     }
     return false;
   }
 
-  function isRelevantGeometryMutation(mutation) {
-    if (isManagedNode(mutation.target)) {
+  function isAnchorOrRelated(target, anchor) {
+    if (!target || !anchor) return false;
+    return target === anchor || Boolean(anchor.contains?.(target)) || Boolean(target.contains?.(anchor));
+  }
+
+  function isRelevantStyleMutationTarget(targetEl, context = null) {
+    if (!(targetEl instanceof Element)) return false;
+    const onChatInfo = context ? context.onChatInfo : isChatInfoPath(location.pathname);
+    const navNode = context ? context.navNode : (layoutGeometryCache.viewport?.nav ?? null);
+    const hasSidebarCache = context
+      ? context.hasSidebarCache
+      : (layoutGeometryCache.viewport !== undefined || layoutGeometryCache.navRight !== undefined);
+    const composerNode = context ? context.composerNode : layoutGeometryCache.composerNode;
+    const hasComposerCache = context
+      ? context.hasComposerCache
+      : (layoutGeometryCache.composerTop !== undefined);
+    const chatInfoNode = context ? context.chatInfoNode : (layoutGeometryCache.chatInfoTitle?.node ?? null);
+    const hasChatInfoCache = context
+      ? context.hasChatInfoCache
+      : (layoutGeometryCache.chatInfoTitle !== undefined);
+
+    if (isAnchorOrRelated(targetEl, navNode)) return true;
+    if (isAnchorOrRelated(targetEl, composerNode)) return true;
+    if (onChatInfo && isAnchorOrRelated(targetEl, chatInfoNode)) return true;
+    if (
+      targetEl.tagName === 'FLT-SEMANTICS'
+      && (!hasSidebarCache || (onChatInfo ? !hasChatInfoCache : !hasComposerCache))
+    ) {
+      return true;
+    }
+    return false;
+  }
+
+  function collectExternalChangedNodes(mutation) {
+    const added = mutation.addedNodes;
+    const removed = mutation.removedNodes;
+    const addedLen = added?.length ?? 0;
+    const removedLen = removed?.length ?? 0;
+    if (addedLen === 0 && removedLen === 0) return null;
+    const external = [];
+    for (let i = 0; i < addedLen; i += 1) {
+      const node = added[i];
+      if (!isManagedNode(node)) external.push(node);
+    }
+    for (let i = 0; i < removedLen; i += 1) {
+      const node = removed[i];
+      if (!isManagedNode(node)) external.push(node);
+    }
+    return external;
+  }
+
+  function isRelevantGeometryMutation(mutation, context = null) {
+    if (!context && isManagedNode(mutation.target)) {
       return false;
     }
     if (mutation.type === 'attributes') {
+      if (mutation.attributeName === 'style') {
+        return isRelevantStyleMutationTarget(mutation.target, context);
+      }
       return mutation.target instanceof Element && mutation.target.tagName === 'FLT-SEMANTICS';
     }
     if (mutation.type === 'characterData') {
-      const parent = mutation.target instanceof Element
-        ? mutation.target
-        : mutation.target?.parentElement;
-      if (!parent || isManagedNode(parent)) return false;
+      const parent = context
+        ? context.targetEl
+        : (mutation.target instanceof Element ? mutation.target : mutation.target?.parentElement);
+      if (!parent || (!context && isManagedNode(parent))) return false;
       return Boolean(parent.closest('flt-semantics, h1, h2, h3'));
     }
     if (mutation.type === 'childList') {
+      const externalChangedNodes = context ? context.externalChangedNodes : undefined;
       if (
         mutation.target instanceof Element
         && mutation.target.tagName === 'FLT-SEMANTICS'
-        && (mutation.addedNodes?.length || mutation.removedNodes?.length)
+        && (externalChangedNodes !== undefined
+          ? externalChangedNodes.length > 0
+          : Boolean(mutation.addedNodes?.length || mutation.removedNodes?.length))
       ) {
         return true;
       }
-      for (const node of [...(mutation.addedNodes ?? []), ...(mutation.removedNodes ?? [])]) {
-        if (!(node instanceof Element)) continue;
-        if (isManagedNode(node)) continue;
-        if (
+      const matchesSemanticsOrHeading = (node, alreadyFiltered) => (
+        node instanceof Element
+        && (alreadyFiltered || !isManagedNode(node))
+        && (
           node.tagName === 'FLT-SEMANTICS'
           || node.tagName === 'FLUTTER-VIEW'
           || node.tagName === 'H1'
           || node.tagName === 'H2'
           || node.tagName === 'H3'
-          || node.querySelector?.('flt-semantics, h1, h2, h3')
-        ) {
-          return true;
+          || Boolean(node.querySelector?.('flt-semantics, h1, h2, h3'))
+        )
+      );
+      if (externalChangedNodes !== undefined) {
+        for (let i = 0; i < externalChangedNodes.length; i += 1) {
+          if (matchesSemanticsOrHeading(externalChangedNodes[i], true)) return true;
         }
+        return false;
+      }
+      const added = mutation.addedNodes;
+      for (let i = 0; i < (added?.length ?? 0); i += 1) {
+        if (matchesSemanticsOrHeading(added[i], false)) return true;
+      }
+      const removed = mutation.removedNodes;
+      for (let i = 0; i < (removed?.length ?? 0); i += 1) {
+        if (matchesSemanticsOrHeading(removed[i], false)) return true;
       }
     }
     return false;
@@ -5539,6 +5671,7 @@
       invalidateComposer: false,
       invalidateChatInfoTitle: false,
       bumpSemantics: false,
+      clearHostLang: false,
       scheduleTabTitle: false,
       scheduleChatInfoCopy: false,
     };
@@ -5549,24 +5682,46 @@
     const hasComposerCache = layoutGeometryCache.composerTop !== undefined;
     const chatInfoNode = layoutGeometryCache.chatInfoTitle?.node ?? null;
     const hasChatInfoCache = layoutGeometryCache.chatInfoTitle !== undefined;
+    const needTabTitle = browserTabTitleSyncActive && !document.hidden;
+    const needChatInfoCopy = onChatInfo && !document.hidden;
+    const mutationContext = {
+      onChatInfo,
+      navNode,
+      hasSidebarCache,
+      composerNode,
+      hasComposerCache,
+      chatInfoNode,
+      hasChatInfoCache,
+      targetEl: null,
+      externalChangedNodes: null,
+    };
 
     for (const mutation of mutations) {
+      if (
+        result.bumpSemantics
+        && result.clearHostLang
+        && (!hasSidebarCache || result.invalidateSidebarHard)
+        && (!hasComposerCache || result.invalidateComposer)
+        && (!(onChatInfo && hasChatInfoCache) || result.invalidateChatInfoTitle)
+        && (!needTabTitle || result.scheduleTabTitle)
+        && (!needChatInfoCopy || result.scheduleChatInfoCopy)
+      ) {
+        break;
+      }
+
       if (isManagedNode(mutation.target)) continue;
       let externalChangedNodes = null;
       if (mutation.type === 'childList') {
-        const changedNodes = [
-          ...(mutation.addedNodes ?? []),
-          ...(mutation.removedNodes ?? []),
-        ];
-        if (changedNodes.length > 0) {
-          externalChangedNodes = changedNodes.filter((node) => !isManagedNode(node));
-          if (externalChangedNodes.length === 0) continue;
+        const collected = collectExternalChangedNodes(mutation);
+        if (collected !== null) {
+          if (collected.length === 0) continue;
+          externalChangedNodes = collected;
         } else {
           externalChangedNodes = [];
         }
       }
 
-      if (onChatInfo && !document.hidden) {
+      if (needChatInfoCopy) {
         result.scheduleChatInfoCopy = true;
       }
 
@@ -5574,62 +5729,94 @@
         ? mutation.target
         : (mutation.target?.parentElement ?? null);
 
-      const relevantGeometry = isRelevantGeometryMutation(mutation);
-      if (relevantGeometry) {
-        result.bumpSemantics = true;
+      const needGeometryCheck = (
+        !result.bumpSemantics
+        || !result.clearHostLang
+        || (hasSidebarCache && !result.invalidateSidebarHard)
+        || (hasComposerCache && !result.invalidateComposer)
+        || (onChatInfo && hasChatInfoCache && !result.invalidateChatInfoTitle)
+      );
 
-        if (hasSidebarCache && !result.invalidateSidebarHard) {
-          if (!navNode || !navNode.isConnected) {
-            result.invalidateSidebar = true;
-            result.invalidateSidebarHard = true;
-          } else if (targetEl === navNode && mutation.type !== 'childList') {
-            result.invalidateSidebar = true;
-            result.invalidateSidebarHard = true;
-          } else if (
-            mutation.type === 'childList'
-            && (targetEl === navNode || navNode.contains?.(targetEl))
-          ) {
-            result.invalidateSidebar = true;
+      if (needGeometryCheck) {
+        mutationContext.targetEl = targetEl;
+        mutationContext.externalChangedNodes = externalChangedNodes ?? undefined;
+        const relevantGeometry = isRelevantGeometryMutation(mutation, mutationContext);
+        if (relevantGeometry) {
+          const isStyleOnly = mutation.type === 'attributes' && mutation.attributeName === 'style';
+          result.bumpSemantics = true;
+          if (!isStyleOnly) {
+            result.clearHostLang = true;
           }
-        }
 
-        if (hasComposerCache && !result.invalidateComposer) {
-          if (!composerNode || !composerNode.isConnected) {
-            result.invalidateComposer = true;
-          } else if (
-            targetEl === composerNode
-            || composerNode.contains?.(targetEl)
-            || isComposerAttachmentNode(targetEl)
-          ) {
-            result.invalidateComposer = true;
-          } else if (
-            mutation.type === 'childList'
-            && externalChangedNodes?.some((node) => subtreeContainsComposer(node, composerNode))
-          ) {
-            result.invalidateComposer = true;
+          if (hasSidebarCache && !result.invalidateSidebarHard) {
+            if (!navNode || !navNode.isConnected) {
+              if (!isStyleOnly) {
+                result.invalidateSidebar = true;
+                result.invalidateSidebarHard = true;
+              }
+            } else if (
+              (targetEl === navNode || (isStyleOnly && targetEl?.contains?.(navNode)))
+              && mutation.type !== 'childList'
+            ) {
+              result.invalidateSidebar = true;
+              result.invalidateSidebarHard = true;
+            } else if (
+              (mutation.type === 'childList' || isStyleOnly)
+              && (targetEl === navNode || navNode.contains?.(targetEl))
+            ) {
+              result.invalidateSidebar = true;
+            }
           }
-        }
 
-        if (onChatInfo && hasChatInfoCache && !result.invalidateChatInfoTitle) {
-          if (
-            !chatInfoNode
-            || !chatInfoNode.isConnected
-            || mutation.type === 'childList'
-            || targetEl === chatInfoNode
-            || chatInfoNode.contains?.(targetEl)
-            || isHeadingElement(targetEl)
-          ) {
-            result.invalidateChatInfoTitle = true;
+          if (hasComposerCache && !result.invalidateComposer) {
+            if (!composerNode || !composerNode.isConnected) {
+              if (!isStyleOnly) {
+                result.invalidateComposer = true;
+              }
+            } else if (
+              targetEl === composerNode
+              || composerNode.contains?.(targetEl)
+              || (isStyleOnly && targetEl?.contains?.(composerNode))
+              || (!isStyleOnly && isComposerAttachmentNode(targetEl))
+            ) {
+              result.invalidateComposer = true;
+            } else if (
+              mutation.type === 'childList'
+              && externalChangedNodes?.some((node) => subtreeContainsComposer(node, composerNode))
+            ) {
+              result.invalidateComposer = true;
+            }
+          }
+
+          if (onChatInfo && hasChatInfoCache && !result.invalidateChatInfoTitle) {
+            if (
+              (!isStyleOnly && (
+                !chatInfoNode
+                || !chatInfoNode.isConnected
+                || mutation.type === 'childList'
+                || isHeadingElement(targetEl)
+              ))
+              || (chatInfoNode && (
+                targetEl === chatInfoNode
+                || chatInfoNode.contains?.(targetEl)
+                || (isStyleOnly && targetEl?.contains?.(chatInfoNode))
+              ))
+            ) {
+              result.invalidateChatInfoTitle = true;
+            }
           }
         }
       }
 
-      if (browserTabTitleSyncActive && !document.hidden && !result.scheduleTabTitle) {
+      if (needTabTitle && !result.scheduleTabTitle) {
         if (mutation.type === 'attributes') {
           if (
-            mutation.attributeName === 'role'
-            || isHeadingElement(targetEl)
-            || isChatInfoHeaderLabelNode(targetEl)
+            mutation.attributeName !== 'style'
+            && (
+              mutation.attributeName === 'role'
+              || isHeadingElement(targetEl)
+              || isChatInfoHeaderLabelNode(targetEl)
+            )
           ) {
             result.scheduleTabTitle = true;
           }
@@ -5676,8 +5863,8 @@
       const scope = classifyMutationBatch(mutations);
       if (scope.bumpSemantics || scope.invalidateSidebar || scope.invalidateComposer || scope.invalidateChatInfoTitle) {
         semanticsRevision += 1;
-        if (scope.bumpSemantics || scope.invalidateSidebar || scope.invalidateSidebarHard) {
-          hostLangCache = null;
+        if (scope.clearHostLang) {
+          invalidateHostLangCache();
         }
         if (scope.invalidateSidebarHard) {
           clearSidebarGeometryCache();
@@ -5726,7 +5913,7 @@
     lastPointerX = null;
     lastPointerY = null;
     layoutGeometryObserver = null;
-    hostLangCache = null;
+    invalidateHostLangCache();
     invalidateLayoutGeometryCache('all');
     lastSyncLoopKey = null;
     lastSyncActiveTabTitle = '';
@@ -7381,9 +7568,10 @@
       return cachePlan({ remove: true });
     }
     const nodes = allSemantics ?? [...document.querySelectorAll('flt-semantics')];
+    const nestedSemantics = collectSemanticsWithNested(nodes);
     const messages = [];
     for (const node of nodes) {
-      const label = readLeafOrAriaLabel(node);
+      const label = readLeafOrAriaLabel(node, nestedSemantics.has(node));
       if (!label || !HOST_SELECTORS.assistantMessage.prefixPattern.test(label.trim())) continue;
       const rect = node.getBoundingClientRect();
       if (rect.left >= navRight && rect.bottom > CHAT_HEADER_BOTTOM && rect.top < composerTop) {
