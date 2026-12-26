@@ -12422,6 +12422,17 @@
     });
   }
 
+  function idbWriteTransaction(db, storeName, run, { errorMessage = null, abortMessage = null } = {}) {
+    return new Promise((resolve, reject) => {
+      const tx = db.transaction(storeName, 'readwrite');
+      const store = tx.objectStore(storeName);
+      run(store, tx);
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error || (errorMessage ? new Error(errorMessage) : tx.error));
+      tx.onabort = () => reject(tx.error || (abortMessage ? new Error(abortMessage) : tx.error));
+    });
+  }
+
   // Pools open IDBDatabase handles per database name while never creating missing databases.
   function createThreadCachePool({
     idb = typeof indexedDB !== 'undefined' ? indexedDB : null,
@@ -12631,6 +12642,18 @@
     }
   }
 
+  function createInvalidStaleThreadBackup(error, byteSize = 0) {
+    return {
+      exists: true,
+      valid: false,
+      savedAt: null,
+      entryCount: 0,
+      byteSize,
+      entries: [],
+      error,
+    };
+  }
+
   function inspectStaleThreadBackup(
     storage = typeof window !== 'undefined' ? window.localStorage : null,
     { backupKey = STALE_BACKUP_KEY } = {},
@@ -12640,15 +12663,7 @@
     try {
       raw = storage.getItem(backupKey);
     } catch {
-      return {
-        exists: true,
-        valid: false,
-        savedAt: null,
-        entryCount: 0,
-        byteSize: 0,
-        entries: [],
-        error: 'The stored stale-cache backup could not be read.',
-      };
+      return createInvalidStaleThreadBackup('The stored stale-cache backup could not be read.');
     }
     if (raw === null || raw === undefined) return null;
 
@@ -12667,15 +12682,7 @@
         || Number.isNaN(Date.parse(parsed.savedAt))
         || !Array.isArray(parsed.entries)
       ) {
-        return {
-          exists: true,
-          valid: false,
-          savedAt: null,
-          entryCount: 0,
-          byteSize,
-          entries: [],
-          error: 'The stored stale-cache backup is corrupted or unreadable.',
-        };
+        return createInvalidStaleThreadBackup('The stored stale-cache backup is corrupted or unreadable.', byteSize);
       }
 
       for (const entry of parsed.entries) {
@@ -12687,15 +12694,7 @@
           || typeof entry.base64 !== 'string'
           || !BASE64_PATTERN.test(entry.base64)
         ) {
-          return {
-            exists: true,
-            valid: false,
-            savedAt: null,
-            entryCount: 0,
-            byteSize,
-            entries: [],
-            error: 'The stored stale-cache backup contains invalid chat records.',
-          };
+          return createInvalidStaleThreadBackup('The stored stale-cache backup contains invalid chat records.', byteSize);
         }
       }
 
@@ -12709,15 +12708,7 @@
         error: null,
       };
     } catch {
-      return {
-        exists: true,
-        valid: false,
-        savedAt: null,
-        entryCount: 0,
-        byteSize,
-        entries: [],
-        error: 'The stored stale-cache backup is corrupted or unreadable.',
-      };
+      return createInvalidStaleThreadBackup('The stored stale-cache backup is corrupted or unreadable.', byteSize);
     }
   }
 
@@ -12746,16 +12737,19 @@
       id: entry.id,
       bytes: base64ToBytes(entry.base64),
     }));
-    await new Promise((resolve, reject) => {
-      const tx = db.transaction(storeName, 'readwrite');
-      const os = tx.objectStore(storeName);
-      for (const { id, bytes } of decoded) {
-        os.put(bytes, id);
-      }
-      tx.oncomplete = () => resolve();
-      tx.onerror = () => reject(tx.error || new Error('Failed to restore backup into Zapia cache.'));
-      tx.onabort = () => reject(tx.error || new Error('Backup restore transaction was aborted.'));
-    });
+    await idbWriteTransaction(
+      db,
+      storeName,
+      (os) => {
+        for (const { id, bytes } of decoded) {
+          os.put(bytes, id);
+        }
+      },
+      {
+        errorMessage: 'Failed to restore backup into Zapia cache.',
+        abortMessage: 'Backup restore transaction was aborted.',
+      },
+    );
     clearStaleThreadBackup(storage, { backupKey });
     return { restoredCount: decoded.length };
   }
@@ -12801,13 +12795,8 @@
       backupKey,
       JSON.stringify({ savedAt: new Date().toISOString(), entries }),
     );
-    await new Promise((resolve, reject) => {
-      const tx = db.transaction(storeName, 'readwrite');
-      const os = tx.objectStore(storeName);
+    await idbWriteTransaction(db, storeName, (os) => {
       for (const id of ids) os.delete(id);
-      tx.oncomplete = resolve;
-      tx.onerror = () => reject(tx.error);
-      tx.onabort = () => reject(tx.error);
     });
   }
 
