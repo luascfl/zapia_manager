@@ -11560,6 +11560,16 @@
     return next;
   }
 
+  function didUnreadCountsChange(previous, next) {
+    for (const [id, count] of next) {
+      if ((previous.get(id) ?? 0) !== (count ?? 0)) return true;
+    }
+    for (const [id, count] of previous) {
+      if (!next.has(id) && (count ?? 0) !== 0) return true;
+    }
+    return false;
+  }
+
   function syncOpenThreadRead({ deferRender = false } = {}) {
     const id = new URL(location.href).searchParams.get('pulsusNumber');
     if (!id || id === routeThreadId) return false;
@@ -11613,12 +11623,13 @@
 
   function applyThreadsPageEntry(request, body, openId) {
     if (!body || !Array.isArray(body.threads)) {
-      return { recorded: false, updatedPages: false };
+      return { recorded: false, updatedPages: false, unreadChanged: false };
     }
     const received = [...(body.threads_pinned ?? []), ...body.threads]
       .filter((thread) => typeof thread?.id === 'string');
-    unreadByThreadId = mergeUnreadCounts(
-      unreadByThreadId,
+    const previousUnread = unreadByThreadId;
+    const nextUnread = mergeUnreadCounts(
+      previousUnread,
       received.map((thread) => ({
         id: thread.id,
         unread: Number.isFinite(thread.unread_count) ? thread.unread_count : 0,
@@ -11628,6 +11639,8 @@
         openId,
       },
     );
+    const unreadChanged = didUnreadCountsChange(previousUnread, nextUnread);
+    unreadByThreadId = nextUnread;
     if (!request.unreadOnly) {
       const now = Date.now();
       threadPages.set(request.before, {
@@ -11656,9 +11669,9 @@
           };
         }),
       });
-      return { recorded: true, updatedPages: true };
+      return { recorded: true, updatedPages: true, unreadChanged };
     }
-    return { recorded: true, updatedPages: false };
+    return { recorded: true, updatedPages: false, unreadChanged };
   }
 
   function applyOptimisticThreadRename({ threadId = null, previousTitle = null, nextTitle }) {
@@ -11704,18 +11717,22 @@
     const openId = new URL(location.href).searchParams.get('pulsusNumber');
     let recordedAny = false;
     let updatedPages = false;
+    let unreadChanged = false;
     for (const { request, body } of entries) {
       const result = applyThreadsPageEntry(request, body, openId);
       if (result.recorded) recordedAny = true;
       if (result.updatedPages) updatedPages = true;
+      if (result.unreadChanged) unreadChanged = true;
     }
     if (!recordedAny) return false;
-    unreadVersion += 1;
+    if (unreadChanged) unreadVersion += 1;
     if (updatedPages) {
       titleIndexCache = null;
       threadsVersion += 1;
     }
-    scheduleStaleCheck();
+    if (updatedPages || !threadListFromPages([...threadPages.values()])) {
+      scheduleStaleCheck();
+    }
     return true;
   }
 
@@ -12508,22 +12525,21 @@
     staleCheckScheduled = true;
     later(() => {
       staleCheckScheduled = false;
-      const incomplete = !threadListFromPages([...threadPages.values()]);
-      (incomplete ? requestThreadChain() : Promise.resolve())
-        .then(() => refreshStaleThreads())
+      const server = threadListFromPages([...threadPages.values()]);
+      (server ? Promise.resolve() : requestThreadChain())
+        .then(() => refreshStaleThreads(server ?? threadListFromPages([...threadPages.values()])))
         .catch((error) => {
           console.warn('[Zapia Manager] stale chat check failed:', error);
         })
         .finally(() => {
           if (lifetime.signal.aborted) return;
           reconcileCatalogue();
-          if (knownChats.length) renderManagerPanel();
+          if (knownChats.length && shouldRenderManagerPanel()) renderManagerPanel();
         });
     }, 1000);
   }
 
-  async function refreshStaleThreads() {
-    const server = threadListFromPages([...threadPages.values()]);
+  async function refreshStaleThreads(server = threadListFromPages([...threadPages.values()])) {
     const ids = server
       ? findStaleThreadIds(await readThreadCacheKeys(), new Set(server.keys()))
       : [];

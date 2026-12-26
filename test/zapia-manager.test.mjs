@@ -6811,6 +6811,11 @@ test('batched page ingestion updates versions, titleIndexCache, and scheduleStal
     sim.resetStats();
     sim.scheduledTimeouts.length = 0;
 
+    // Mutate unread counts across multiple pages so the crawl exercises batched unreadVersion bumping.
+    nativePage0.threads[0].unread_count = 4;
+    const serverPagesList = [...sim.getServerPages().values()];
+    serverPagesList[serverPagesList.length - 1].threads[0].unread_count = 2;
+
     // Run 5-page self-initiated crawl
     const crawl = sim.api.fetchThreadChain({ incremental: false });
     // Halfway through (after 2 pages = 500ms), batch has NOT flushed yet:
@@ -15462,6 +15467,273 @@ test('syncRowWorkingState skips t("rowAction.working") when isWorking is false a
     api.syncRowWorkingState(record, false);
     assert.equal(workingTranslationCalls, 0, 'transitioning back to idle must not evaluate t("rowAction.working")');
     assert.equal(record.statusEl, null);
+  } finally {
+    env.sandbox.__zapiaManager.dispose();
+  }
+});
+
+test('identical has_unread=true polls skip unreadVersion bumps, catalogue rebuilds, IDB scans, and panel renders while real changes update badges', async () => {
+  const chats = [
+    { id: 'chat-a', threadId: 'thread-a', title: 'Alpha Chat', pinned: false, unread: 0, pending: false },
+    { id: 'chat-b', threadId: 'thread-b', title: 'Beta Chat', pinned: false, unread: 0, pending: false },
+  ];
+  const counts = {
+    baseCatalogueRebuilds: 0,
+    reconcileRowsCalls: 0,
+    renderPanelCalls: 0,
+    readThreadCacheKeysCalls: 0,
+    threadListFromPagesCalls: 0,
+    idbGetAllKeysCalls: 0,
+  };
+  const resetCounts = () => {
+    for (const key of Object.keys(counts)) counts[key] = 0;
+  };
+
+  const makeMockIdb = (keys = ['thread-a', 'thread-b']) => ({
+    open(dbName) {
+      const req = {};
+      queueMicrotask(() => {
+        req.result = {
+          objectStoreNames: { contains: () => true },
+          transaction(storeName) {
+            return {
+              objectStore() {
+                return {
+                  getAllKeys() {
+                    if (dbName === 'basechatsbox' || storeName === 'basechatsbox') {
+                      counts.idbGetAllKeysCalls += 1;
+                    }
+                    const keyReq = {};
+                    queueMicrotask(() => {
+                      keyReq.result = keys.slice();
+                      keyReq.onsuccess?.();
+                    });
+                    return keyReq;
+                  },
+                };
+              },
+            };
+          },
+          close() {},
+        };
+        req.onsuccess?.();
+      });
+      return req;
+    },
+  });
+
+  const env = bootUserscriptHarness(chats, {
+    indexedDB: makeMockIdb(['thread-a', 'thread-b']),
+    transformSource: (src) => src
+      .replace(
+        'const mapped = knownChats',
+        'globalThis.__unreadProbe?.onBaseCatalogueRebuild(); const mapped = knownChats',
+      )
+      .replace(
+        'function reconcileChatListRows(listEl, chats, viewState) {',
+        'function reconcileChatListRows(listEl, chats, viewState) { globalThis.__unreadProbe?.onReconcileRows();',
+      )
+      .replace(
+        'function renderManagerPanel(precomputedChats = null, options = {}) {',
+        'function renderManagerPanel(precomputedChats = null, options = {}) { globalThis.__unreadProbe?.onRenderPanel();',
+      )
+      .replace(
+        'async function readThreadCacheKeys() {',
+        'async function readThreadCacheKeys() { globalThis.__unreadProbe?.onReadThreadCacheKeys();',
+      )
+      .replace(
+        'function threadListFromPages(pages) {',
+        'function threadListFromPages(pages) { globalThis.__unreadProbe?.onThreadListFromPages();',
+      )
+      .replace(
+        'dispose: disposeRuntime,',
+        `dispose: disposeRuntime,
+        __unreadGateApi: () => ({
+          recordThreadsPage,
+          scheduleStaleCheck,
+          refreshStaleThreads,
+          reconcileCatalogue,
+          renderManagerPanel,
+          shouldRenderManagerPanel,
+          baseCatalogueChats,
+          getUnreadVersion: () => unreadVersion,
+          getThreadsVersion: () => threadsVersion,
+          getUnreadByThreadId: () => unreadByThreadId,
+          getStaleCheckScheduled: () => staleCheckScheduled,
+          getStaleThreadIds: () => staleThreadIds,
+          setActiveFilters: (filters) => { activeFilters = new Set(filters); filtersVersion += 1; },
+        }),`,
+      ),
+  });
+  env.sandbox.__unreadProbe = {
+    onBaseCatalogueRebuild: () => { counts.baseCatalogueRebuilds += 1; },
+    onReconcileRows: () => { counts.reconcileRowsCalls += 1; },
+    onRenderPanel: () => { counts.renderPanelCalls += 1; },
+    onReadThreadCacheKeys: () => { counts.readThreadCacheKeysCalls += 1; },
+    onThreadListFromPages: () => { counts.threadListFromPagesCalls += 1; },
+  };
+
+  const flushMicrotasks = async (turns = 8) => {
+    for (let i = 0; i < turns; i += 1) await Promise.resolve();
+  };
+
+  try {
+    const api = env.sandbox.__zapiaManager.__unreadGateApi();
+
+    // Seed a complete non-unreadOnly page chain with thread-a having 2 unread messages.
+    api.recordThreadsPage(
+      { before: null, unreadOnly: false },
+      {
+        threads: [
+          { id: 'thread-a', label: 'Alpha Chat', unread_count: 2, created_at: '2026-01-01T00:00:00Z' },
+          { id: 'thread-b', label: 'Beta Chat', unread_count: 0, created_at: '2026-01-01T00:00:00Z' },
+        ],
+        threads_pinned: [],
+        has_more: false,
+        next_cursor: null,
+      },
+    );
+    env.advanceTimers(1100);
+    await flushMicrotasks();
+    api.renderManagerPanel();
+    assert.equal(api.shouldRenderManagerPanel(), false, 'panel should be clean after render');
+
+    const unreadVersionBefore = api.getUnreadVersion();
+    const threadsVersionBefore = api.getThreadsVersion();
+    resetCounts();
+
+    // Repeat 5 identical has_unread=true polls with matching counts.
+    for (let i = 0; i < 5; i += 1) {
+      api.recordThreadsPage(
+        { before: null, unreadOnly: true },
+        {
+          threads: [{ id: 'thread-a', label: 'Alpha Chat', unread_count: 2 }],
+          threads_pinned: [],
+          has_more: false,
+          next_cursor: null,
+        },
+      );
+      env.advanceTimers(1100);
+      await flushMicrotasks();
+      if (api.shouldRenderManagerPanel()) api.renderManagerPanel();
+      api.baseCatalogueChats();
+    }
+
+    assert.equal(api.getUnreadVersion(), unreadVersionBefore, 'identical unread polls must not increment unreadVersion');
+    assert.equal(api.getThreadsVersion(), threadsVersionBefore, 'identical unread polls must not increment threadsVersion');
+    assert.equal(api.getStaleCheckScheduled(), false, 'identical unread polls must not schedule a stale check');
+    assert.equal(counts.baseCatalogueRebuilds, 0, 'identical unread polls must cause 0 baseCatalogueChats rebuilds');
+    assert.equal(counts.reconcileRowsCalls, 0, 'identical unread polls must cause 0 reconcileChatListRows runs');
+    assert.equal(counts.readThreadCacheKeysCalls, 0, 'identical unread polls must cause 0 readThreadCacheKeys calls');
+    assert.equal(counts.idbGetAllKeysCalls, 0, 'identical unread polls must cause 0 IndexedDB getAllKeys scans');
+    assert.equal(counts.renderPanelCalls, 0, 'identical unread polls must cause 0 renderManagerPanel calls');
+
+    // A changed unread count must bump unreadVersion by 1 and update the rendered badge.
+    api.recordThreadsPage(
+      { before: null, unreadOnly: true },
+      {
+        threads: [{ id: 'thread-a', label: 'Alpha Chat', unread_count: 5 }],
+        threads_pinned: [],
+        has_more: false,
+        next_cursor: null,
+      },
+    );
+    assert.equal(api.getUnreadVersion(), unreadVersionBefore + 1, 'changed unread count must increment unreadVersion by 1');
+    assert.equal(api.getStaleCheckScheduled(), false, 'unreadOnly update with complete chain must not schedule stale check');
+    assert.equal(api.shouldRenderManagerPanel(), true, 'panel render input key must invalidate on unreadVersion bump');
+    api.renderManagerPanel();
+    const panel = env.doc.querySelector('[data-zapia-manager-panel]');
+    const rowA = [...panel.querySelectorAll('.zapia-manager-chat-option')]
+      .find((row) => row.querySelector('.zapia-manager-chat-title')?.textContent === 'Alpha Chat');
+    assert.ok(rowA, 'Alpha Chat row should exist in panel');
+    const badgeAfterIncrease = rowA.querySelector('.zapia-manager-unread span[aria-hidden="true"]');
+    assert.ok(badgeAfterIncrease, 'row badge should render when unread count > 0');
+    assert.equal(badgeAfterIncrease.textContent, '5');
+
+    // A complete unreadOnly poll omitting thread-a clears its unread count and increments unreadVersion by 1.
+    const versionBeforeClear = api.getUnreadVersion();
+    api.recordThreadsPage(
+      { before: null, unreadOnly: true },
+      {
+        threads: [],
+        threads_pinned: [],
+        has_more: false,
+        next_cursor: null,
+      },
+    );
+    assert.equal(api.getUnreadVersion(), versionBeforeClear + 1, 'newly cleared unread thread must increment unreadVersion by 1');
+    assert.equal(api.getUnreadByThreadId().get('thread-a'), 0);
+    api.renderManagerPanel();
+    const badgeAfterClear = rowA.querySelector('.zapia-manager-unread');
+    assert.equal(badgeAfterClear, null, 'row badge should be removed once unread count clears to 0');
+
+    // A non-unreadOnly page update updates threadPages, increments threadsVersion, and schedules stale check.
+    const threadsBeforeFull = api.getThreadsVersion();
+    const unreadBeforeFull = api.getUnreadVersion();
+    resetCounts();
+    api.recordThreadsPage(
+      { before: null, unreadOnly: false },
+      {
+        threads: [
+          { id: 'thread-a', label: 'Alpha Chat', unread_count: 0, created_at: '2026-01-01T00:00:00Z' },
+          { id: 'thread-b', label: 'Beta Chat', unread_count: 0, created_at: '2026-01-01T00:00:00Z' },
+        ],
+        threads_pinned: [],
+        has_more: false,
+        next_cursor: null,
+      },
+    );
+    assert.equal(api.getThreadsVersion(), threadsBeforeFull + 1, 'unreadOnly: false must increment threadsVersion');
+    assert.equal(api.getUnreadVersion(), unreadBeforeFull, 'unchanged counts on full page must not bump unreadVersion');
+    assert.equal(api.getStaleCheckScheduled(), true, 'unreadOnly: false must schedule stale check');
+
+    // Settle reconcileCatalogue and render once so lastPanelRenderKey matches current state
+    // before the scheduled stale check fires.
+    api.reconcileCatalogue();
+    api.renderManagerPanel();
+    assert.equal(api.shouldRenderManagerPanel(), false);
+    resetCounts();
+
+    // Let scheduleStaleCheck fire: threadListFromPages should be computed once (reused by refreshStaleThreads),
+    // and with unchanged staleThreadIds + matching panel inputs, renderManagerPanel must be skipped.
+    env.advanceTimers(1100);
+    await flushMicrotasks();
+    assert.equal(counts.readThreadCacheKeysCalls, 1, 'stale check should scan thread cache keys once');
+    assert.equal(counts.threadListFromPagesCalls, 1, 'scheduleStaleCheck and refreshStaleThreads must reuse threadListFromPages result');
+    assert.equal(counts.renderPanelCalls, 0, 'unchanged stale check with matching panel inputs must skip renderManagerPanel');
+  } finally {
+    env.sandbox.__zapiaManager.dispose();
+  }
+});
+
+test('unreadOnly poll still schedules stale check when threadPages has not yet formed a complete chain', () => {
+  const chats = [
+    { id: 'chat-a', threadId: 'thread-a', title: 'Alpha Chat', pinned: false, unread: 0, pending: false },
+  ];
+  const env = bootUserscriptHarness(chats, {
+    transformSource: (src) => src.replace(
+      'dispose: disposeRuntime,',
+      `dispose: disposeRuntime,
+      __incompleteApi: () => ({
+        recordThreadsPage,
+        getStaleCheckScheduled: () => staleCheckScheduled,
+        getUnreadVersion: () => unreadVersion,
+      }),`,
+    ),
+  });
+  try {
+    const api = env.sandbox.__zapiaManager.__incompleteApi();
+    assert.equal(api.getStaleCheckScheduled(), false);
+    api.recordThreadsPage(
+      { before: null, unreadOnly: true },
+      {
+        threads: [],
+        threads_pinned: [],
+        has_more: false,
+        next_cursor: null,
+      },
+    );
+    assert.equal(api.getStaleCheckScheduled(), true, 'incomplete thread chain must still schedule stale check on unreadOnly poll');
   } finally {
     env.sandbox.__zapiaManager.dispose();
   }
