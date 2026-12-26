@@ -17021,6 +17021,532 @@ test('panelRenderInputKey and shouldRenderManagerPanel invalidate when activeRow
   }
 });
 
+test('linear semantics leaf detection scales O(K) with zero per-node querySelector("flt-semantics") calls across wrapped flt-semantics-container subtrees', () => {
+  let fltSemanticsQuerySelectorCalls = 0;
+  let fltSemanticsQuerySelectorAllCalls = 0;
+
+  const createWrappedEnv = (nodeCount, { includeComposerLeaf = false, includeTabTitleLeaf = false } = {}) => {
+    let wrappedRoot;
+    let navEl;
+    let composerLeaf = null;
+    const env = createUserscriptVmHarness({
+      defaultRect: { left: 320, top: 120, right: 900, bottom: 160, width: 580, height: 40 },
+      hooks: {
+        onQuerySelector: (sel) => {
+          if (String(sel) === 'flt-semantics') fltSemanticsQuerySelectorCalls += 1;
+        },
+        onQuerySelectorAll: (sel) => {
+          if (String(sel) === 'flt-semantics') fltSemanticsQuerySelectorAllCalls += 1;
+        },
+      },
+      setupDom: ({ document, body, MockElement }) => {
+        const host = new MockElement('flt-semantics-host');
+        const rootSem = new MockElement('flt-semantics');
+        navEl = new MockElement('flt-semantics', {
+          attrs: { role: 'navigation', 'aria-label': 'Menu de navegação' },
+          rect: { left: 0, top: 0, right: 280, bottom: 900, width: 280, height: 900 },
+        });
+        wrappedRoot = new MockElement('flt-semantics', {
+          attrs: { role: 'group' },
+          rect: { left: 320, top: 100, right: 900, bottom: 800, width: 580, height: 700 },
+        });
+        let parent = wrappedRoot;
+        for (let i = 0; i < nodeCount; i += 1) {
+          const wrapper = new MockElement('flt-semantics-container');
+          const sem = new MockElement('flt-semantics', {
+            attrs: { role: 'button' },
+            text: i === nodeCount - 1
+              ? (includeTabTitleLeaf ? 'Informações do chat' : `Mensagem de Zapia: Leaf ${i} [99]`)
+              : '',
+            rect: { left: 320, top: 120 + (i % 10) * 30, right: 900, bottom: 150 + (i % 10) * 30, width: 580, height: 30 },
+          });
+          wrapper.append(sem);
+          parent.append(wrapper);
+          // Alternate nesting depth and sibling fanout to exercise wrapped subtrees
+          if (i % 4 === 0) parent = sem;
+        }
+        if (includeComposerLeaf) {
+          const compWrapper = new MockElement('flt-semantics-container');
+          composerLeaf = new MockElement('flt-semantics', {
+            attrs: { role: 'button' },
+            text: 'Adicionar anexo',
+            rect: { left: 320, top: 820, right: 360, bottom: 860, width: 40, height: 40 },
+          });
+          compWrapper.append(composerLeaf);
+          wrappedRoot.append(compWrapper);
+        }
+        rootSem.append(navEl, wrappedRoot);
+        host.append(rootSem);
+        body.append(host);
+      },
+      transformSource: (src) => src.replace(
+        'dispose: disposeRuntime,',
+        `dispose: disposeRuntime,
+        __perfApi: () => ({
+          subtreeContainsComposer,
+          subtreeAffectsTabTitle,
+          classifyMutationBatch,
+          getCachedComposerTop,
+          readChatIdButtonPlan,
+          invalidateLayoutGeometryCache,
+          setTabTitleSyncActive: (v) => { browserTabTitleSyncActive = Boolean(v); },
+        }),`,
+      ),
+    });
+    return { env, wrappedRoot, navEl, composerLeaf };
+  };
+
+  for (const k of [60, 240]) {
+    const { env, wrappedRoot } = createWrappedEnv(k, { includeComposerLeaf: false, includeTabTitleLeaf: false });
+    try {
+      const api = env.window.__zapiaManager.__perfApi();
+      api.setTabTitleSyncActive(true);
+
+      // 1. subtreeContainsComposer: 0 querySelector('flt-semantics') calls, 1 querySelectorAll('flt-semantics') call
+      fltSemanticsQuerySelectorCalls = 0;
+      fltSemanticsQuerySelectorAllCalls = 0;
+      assert.equal(api.subtreeContainsComposer(wrappedRoot, null), false);
+      assert.equal(fltSemanticsQuerySelectorCalls, 0, `subtreeContainsComposer(K=${k}) must not call querySelector("flt-semantics")`);
+      assert.equal(fltSemanticsQuerySelectorAllCalls, 1, `subtreeContainsComposer(K=${k}) must run exactly 1 querySelectorAll("flt-semantics")`);
+
+      // 2. subtreeAffectsTabTitle: 0 querySelector('flt-semantics') calls, 1 querySelectorAll('flt-semantics') call
+      fltSemanticsQuerySelectorCalls = 0;
+      fltSemanticsQuerySelectorAllCalls = 0;
+      assert.equal(api.subtreeAffectsTabTitle(wrappedRoot), false);
+      assert.equal(fltSemanticsQuerySelectorCalls, 0, `subtreeAffectsTabTitle(K=${k}) must not call querySelector("flt-semantics")`);
+      assert.equal(fltSemanticsQuerySelectorAllCalls, 1, `subtreeAffectsTabTitle(K=${k}) must run exactly 1 querySelectorAll("flt-semantics")`);
+
+      // 3. classifyMutationBatch on childList adding wrapped subtree: 0 per-node querySelector('flt-semantics') calls
+      fltSemanticsQuerySelectorCalls = 0;
+      fltSemanticsQuerySelectorAllCalls = 0;
+      const scope = api.classifyMutationBatch([{
+        type: 'childList',
+        target: env.document.body,
+        addedNodes: [wrappedRoot],
+        removedNodes: [],
+      }]);
+      assert.equal(scope.bumpSemantics, true);
+      assert.equal(scope.clearHostLang, true);
+      assert.equal(fltSemanticsQuerySelectorCalls, 0, `classifyMutationBatch(K=${k}) must not call querySelector("flt-semantics")`);
+    } finally {
+      env.dispose();
+    }
+  }
+
+  // Verify functional equivalence on wrapped trees with actual composer and tab-title leaves
+  const withLeaves = createWrappedEnv(80, { includeComposerLeaf: true, includeTabTitleLeaf: true });
+  try {
+    const api = withLeaves.env.window.__zapiaManager.__perfApi();
+    fltSemanticsQuerySelectorCalls = 0;
+    assert.equal(api.subtreeContainsComposer(withLeaves.wrappedRoot, null), true);
+    assert.equal(api.subtreeAffectsTabTitle(withLeaves.wrappedRoot), true);
+    api.invalidateLayoutGeometryCache('all');
+    assert.equal(api.getCachedComposerTop(), 820);
+    const plan = api.readChatIdButtonPlan({
+      viewport: { navRect: { right: 280 } },
+      title: 'Projeto Beta',
+      radarOpen: false,
+      hasRenameMenu: false,
+    });
+    assert.equal(plan.remove, false);
+    assert.equal(plan.composerTop, 820);
+    assert.equal(fltSemanticsQuerySelectorCalls, 0, 'getCachedComposerTop and readChatIdButtonPlan must not call querySelector("flt-semantics")');
+  } finally {
+    withLeaves.env.dispose();
+  }
+});
+
+test('scoped style invalidation ignores unrelated message/scroll flt-semantics style bursts with zero semanticsRevision bumps, zero hostLangCache clears, and zero syncLoop scans', () => {
+  let docFltSemanticsScans = 0;
+  let rectCalls = 0;
+  let navQuerySelectors = 0;
+  let docRootEl = null;
+  let docBodyEl = null;
+  let navEl;
+  let attachBtn;
+  let messagesPane;
+  let messageNodes = [];
+
+  const env = createUserscriptVmHarness({
+    virtualTimers: true,
+    defaultRect: { left: 320, top: 120, right: 900, bottom: 160, width: 580, height: 40 },
+    hooks: {
+      onQuerySelector: (sel) => {
+        if (String(sel).startsWith('flt-semantics[aria-label=')) navQuerySelectors += 1;
+      },
+      onQuerySelectorAll: (sel, el) => {
+        if (String(sel) === 'flt-semantics' && (el === docRootEl || el === docBodyEl)) {
+          docFltSemanticsScans += 1;
+        }
+      },
+      onRect: () => {
+        rectCalls += 1;
+      },
+    },
+    setupDom: ({ document, body, MockElement }) => {
+      docRootEl = document.documentElement;
+      docBodyEl = body;
+      document.documentElement.lang = '';
+      const host = new MockElement('flt-semantics-host');
+      const rootSem = new MockElement('flt-semantics');
+      navEl = new MockElement('flt-semantics', {
+        attrs: { role: 'navigation', 'aria-label': 'Menu de navegação' },
+        rect: { left: 0, top: 0, right: 280, bottom: 900, width: 280, height: 900 },
+      });
+      const headerBtn = new MockElement('flt-semantics', {
+        attrs: { role: 'button', 'aria-description': 'Informações do chat' },
+        text: 'Projeto Alpha',
+        rect: { left: 320, top: 12, right: 600, bottom: 48, width: 280, height: 36 },
+      });
+      attachBtn = new MockElement('flt-semantics', {
+        attrs: { role: 'button', 'aria-label': 'Adicionar anexo' },
+        text: 'Adicionar anexo',
+        rect: { left: 320, top: 820, right: 360, bottom: 860, width: 40, height: 40 },
+      });
+      messagesPane = new MockElement('flt-semantics', {
+        attrs: { role: 'list' },
+        rect: { left: 320, top: 80, right: 900, bottom: 800, width: 580, height: 720 },
+      });
+      messageNodes = [];
+      for (let i = 0; i < 20; i += 1) {
+        const msg = new MockElement('flt-semantics', {
+          attrs: { 'aria-label': `Mensagem de Zapia: Item ${i}` },
+          rect: { left: 320, top: 100 + i * 32, right: 900, bottom: 130 + i * 32, width: 580, height: 30 },
+        });
+        messageNodes.push(msg);
+        messagesPane.append(msg);
+      }
+      rootSem.append(navEl, headerBtn, attachBtn, messagesPane);
+      host.append(rootSem);
+      body.append(host);
+    },
+    transformSource: (src) => src.replace(
+      'dispose: disposeRuntime,',
+      `dispose: disposeRuntime,
+      __styleScopeApi: () => ({
+        getSemanticsRevision: () => semanticsRevision,
+        hasHostLangCache: () => hostLangCache !== null,
+        detectHostLang,
+        getCachedComposerTop,
+        getNavRight,
+      }),`,
+    ),
+  });
+
+  try {
+    const api = env.window.__zapiaManager.__styleScopeApi();
+    const geometryObserver = env.observers.find((obs) => obs.target === env.document.documentElement);
+    assert.ok(geometryObserver, 'layoutGeometryObserver should observe documentElement');
+
+    // Warm up layout caches and hostLangCache
+    env.timers.advanceSync(500);
+    assert.equal(api.detectHostLang(), 'pt-BR');
+    assert.equal(api.hasHostLangCache(), true);
+    assert.equal(api.getNavRight(), 280);
+    assert.equal(api.getCachedComposerTop(), 820);
+
+    const revBeforeBurst = api.getSemanticsRevision();
+    docFltSemanticsScans = 0;
+    rectCalls = 0;
+    navQuerySelectors = 0;
+
+    // Fire a burst of 50 style mutations on message and scroll flt-semantics nodes
+    const burst = [];
+    for (let i = 0; i < 25; i += 1) {
+      burst.push({ type: 'attributes', attributeName: 'style', target: messageNodes[i % messageNodes.length] });
+      burst.push({ type: 'attributes', attributeName: 'style', target: messagesPane });
+    }
+    geometryObserver.cb(burst);
+
+    assert.equal(api.getSemanticsRevision(), revBeforeBurst, 'unrelated style burst must cause 0 semanticsRevision increments');
+    assert.equal(api.hasHostLangCache(), true, 'unrelated style burst must cause 0 hostLangCache clears');
+    assert.equal(api.detectHostLang(), 'pt-BR');
+    assert.equal(navQuerySelectors, 0, 'hostLangCache must remain hot after unrelated style burst');
+
+    // Next 500ms syncLoop tick must perform 0 full-document flt-semantics scans
+    env.timers.advanceSync(500);
+    assert.equal(docFltSemanticsScans, 0, 'unrelated style burst must cause 0 document flt-semantics scans on next 500ms tick');
+    assert.equal(rectCalls, 0, 'unrelated style burst must cause 0 getBoundingClientRect calls on next 500ms tick');
+
+    // Structural and semantic label/role mutations still bump semanticsRevision and clear hostLangCache
+    for (const attr of ['aria-label', 'aria-expanded', 'role']) {
+      assert.equal(api.detectHostLang(), 'pt-BR');
+      assert.equal(api.hasHostLangCache(), true);
+      const revBefore = api.getSemanticsRevision();
+      geometryObserver.cb([{ type: 'attributes', attributeName: attr, target: messageNodes[0] }]);
+      assert.equal(api.getSemanticsRevision(), revBefore + 1, `${attr} mutation must still bump semanticsRevision`);
+      assert.equal(api.hasHostLangCache(), false, `${attr} mutation must clear hostLangCache`);
+    }
+  } finally {
+    env.dispose();
+  }
+});
+
+test('style mutations on tracked layout anchors (navNode, composerNode, chatInfoNode), ancestors/descendants, or uninitialized caches invalidate layout geometry without clearing hostLangCache', () => {
+  // 1. /chat: navNode and composerNode (self, ancestor, descendant) + uninitialized caches
+  let navWrapper;
+  let navEl;
+  let navChild;
+  let composerWrapper;
+  let attachBtn;
+  let attachChild;
+  const chatEnv = createUserscriptVmHarness({
+    virtualTimers: true,
+    defaultRect: { left: 320, top: 120, right: 900, bottom: 160, width: 580, height: 40 },
+    setupDom: ({ document, body, MockElement }) => {
+      document.documentElement.lang = '';
+      const host = new MockElement('flt-semantics-host');
+      const rootSem = new MockElement('flt-semantics');
+      navWrapper = new MockElement('flt-semantics-container');
+      navEl = new MockElement('flt-semantics', {
+        attrs: { role: 'navigation', 'aria-label': 'Menu de navegação' },
+        rect: { left: 0, top: 0, right: 280, bottom: 900, width: 280, height: 900 },
+      });
+      navChild = new MockElement('flt-semantics', {
+        attrs: { role: 'button' },
+        text: 'Novo Chat',
+        rect: { left: 12, top: 64, right: 260, bottom: 96, width: 248, height: 32 },
+      });
+      navEl.append(navChild);
+      navWrapper.append(navEl);
+
+      const headerBtn = new MockElement('flt-semantics', {
+        attrs: { role: 'button', 'aria-description': 'Informações do chat' },
+        text: 'Projeto Alpha',
+        rect: { left: 320, top: 12, right: 600, bottom: 48, width: 280, height: 36 },
+      });
+      composerWrapper = new MockElement('flt-semantics-container');
+      attachBtn = new MockElement('flt-semantics', {
+        attrs: { role: 'button', 'aria-label': 'Adicionar anexo' },
+        text: 'Adicionar anexo',
+        rect: { left: 320, top: 820, right: 360, bottom: 860, width: 40, height: 40 },
+      });
+      attachChild = new MockElement('span');
+      attachBtn.append(attachChild);
+      composerWrapper.append(attachBtn);
+
+      rootSem.append(navWrapper, headerBtn, composerWrapper);
+      host.append(rootSem);
+      body.append(host);
+    },
+    transformSource: (src) => src.replace(
+      'dispose: disposeRuntime,',
+      `dispose: disposeRuntime,
+      __anchorApi: () => ({
+        getSemanticsRevision: () => semanticsRevision,
+        hasHostLangCache: () => hostLangCache !== null,
+        detectHostLang,
+        getNavRight,
+        getCachedComposerTop,
+        invalidateLayoutGeometryCache,
+      }),`,
+    ),
+  });
+
+  try {
+    const api = chatEnv.window.__zapiaManager.__anchorApi();
+    const observer = chatEnv.observers.find((obs) => obs.target === chatEnv.document.documentElement);
+    chatEnv.timers.advanceSync(500);
+    assert.equal(api.detectHostLang(), 'pt-BR');
+    assert.equal(api.hasHostLangCache(), true);
+    assert.equal(api.getNavRight(), 280);
+    assert.equal(api.getCachedComposerTop(), 820);
+
+    // navNode style mutation updates navRight on next tick without clearing hostLangCache
+    navEl._rect = { left: 0, top: 0, right: 340, bottom: 900, width: 340, height: 900 };
+    const rev1 = api.getSemanticsRevision();
+    observer.cb([{ type: 'attributes', attributeName: 'style', target: navEl }]);
+    assert.equal(api.getSemanticsRevision(), rev1 + 1);
+    assert.equal(api.hasHostLangCache(), true, 'navNode style mutation must not clear hostLangCache');
+    chatEnv.timers.advanceSync(500);
+    assert.equal(api.getNavRight(), 340);
+
+    // Ancestor wrapper of navNode style mutation also invalidates sidebar cache
+    navEl._rect = { left: 0, top: 0, right: 300, bottom: 900, width: 300, height: 900 };
+    const rev2 = api.getSemanticsRevision();
+    observer.cb([{ type: 'attributes', attributeName: 'style', target: navWrapper }]);
+    assert.equal(api.getSemanticsRevision(), rev2 + 1);
+    assert.equal(api.hasHostLangCache(), true);
+    chatEnv.timers.advanceSync(500);
+    assert.equal(api.getNavRight(), 300);
+
+    // Descendant of navNode style mutation also invalidates sidebar cache
+    const rev3 = api.getSemanticsRevision();
+    observer.cb([{ type: 'attributes', attributeName: 'style', target: navChild }]);
+    assert.equal(api.getSemanticsRevision(), rev3 + 1);
+    assert.equal(api.hasHostLangCache(), true);
+
+    // composerNode style mutation updates composerTop without clearing hostLangCache
+    attachBtn._rect = { left: 320, top: 760, right: 360, bottom: 800, width: 40, height: 40 };
+    const rev4 = api.getSemanticsRevision();
+    observer.cb([{ type: 'attributes', attributeName: 'style', target: attachBtn }]);
+    assert.equal(api.getSemanticsRevision(), rev4 + 1);
+    assert.equal(api.hasHostLangCache(), true, 'composerNode style mutation must not clear hostLangCache');
+    assert.equal(api.getCachedComposerTop(), 760);
+
+    // Ancestor and descendant of composerNode style mutations also invalidate composerTop
+    attachBtn._rect = { left: 320, top: 740, right: 360, bottom: 780, width: 40, height: 40 };
+    observer.cb([{ type: 'attributes', attributeName: 'style', target: composerWrapper }]);
+    assert.equal(api.getCachedComposerTop(), 740);
+    attachBtn._rect = { left: 320, top: 720, right: 360, bottom: 760, width: 40, height: 40 };
+    observer.cb([{ type: 'attributes', attributeName: 'style', target: attachChild }]);
+    assert.equal(api.getCachedComposerTop(), 720);
+    assert.equal(api.hasHostLangCache(), true);
+
+    // Uninitialized layout caches still accept flt-semantics style mutation
+    api.invalidateLayoutGeometryCache('all');
+    const unrelatedSem = chatEnv.document.createElement('flt-semantics');
+    chatEnv.document.body.appendChild(unrelatedSem);
+    const revUninit = api.getSemanticsRevision();
+    observer.cb([{ type: 'attributes', attributeName: 'style', target: unrelatedSem }]);
+    assert.equal(api.getSemanticsRevision(), revUninit + 1, 'style mutation must still bump semanticsRevision when layout caches are uninitialized');
+  } finally {
+    chatEnv.dispose();
+  }
+
+  // 2. /chat-info: chatInfoNode style invalidation vs unrelated flt-semantics
+  let chatInfoTitleNode;
+  let chatInfoUnrelatedNode;
+  const infoEnv = createUserscriptVmHarness({
+    url: 'https://app.zapia.com/chat-info?pulsusNumber=42',
+    defaultRect: { left: 320, top: 120, right: 900, bottom: 160, width: 580, height: 40 },
+    setupDom: ({ document, body, MockElement }) => {
+      document.documentElement.lang = '';
+      const host = new MockElement('flt-semantics-host');
+      const rootSem = new MockElement('flt-semantics');
+      const nav = new MockElement('flt-semantics', {
+        attrs: { role: 'navigation', 'aria-label': 'Menu de navegação' },
+        rect: { left: 0, top: 0, right: 280, bottom: 900, width: 280, height: 900 },
+      });
+      chatInfoTitleNode = new MockElement('flt-semantics', {
+        attrs: { role: 'heading', 'aria-label': 'Projeto Gamma' },
+        text: 'Projeto Gamma',
+        rect: { left: 340, top: 10, right: 640, bottom: 46, width: 300, height: 36 },
+      });
+      chatInfoUnrelatedNode = new MockElement('flt-semantics', {
+        text: 'Outro texto',
+        rect: { left: 340, top: 400, right: 640, bottom: 430, width: 300, height: 30 },
+      });
+      rootSem.append(nav, chatInfoTitleNode, chatInfoUnrelatedNode);
+      host.append(rootSem);
+      body.append(host);
+    },
+    transformSource: (src) => src.replace(
+      'dispose: disposeRuntime,',
+      `dispose: disposeRuntime,
+      __infoApi: () => ({
+        getSemanticsRevision: () => semanticsRevision,
+        hasHostLangCache: () => hostLangCache !== null,
+        detectHostLang,
+        getNavRight,
+        getCachedChatInfoTitle,
+      }),`,
+    ),
+  });
+
+  try {
+    const api = infoEnv.window.__zapiaManager.__infoApi();
+    const observer = infoEnv.observers.find((obs) => obs.target === infoEnv.document.documentElement);
+    assert.equal(api.detectHostLang(), 'pt-BR');
+    assert.equal(api.getNavRight(), 280);
+    const initialHit = api.getCachedChatInfoTitle(280);
+    assert.strictEqual(initialHit?.node, chatInfoTitleNode);
+
+    // Unrelated flt-semantics style mutation on /chat-info does not bump semanticsRevision
+    const revBefore = api.getSemanticsRevision();
+    observer.cb([{ type: 'attributes', attributeName: 'style', target: chatInfoUnrelatedNode }]);
+    assert.equal(api.getSemanticsRevision(), revBefore);
+    assert.equal(api.hasHostLangCache(), true);
+
+    // chatInfoNode style mutation invalidates chatInfoTitle cache and updates rect without clearing hostLangCache
+    chatInfoTitleNode._rect = { left: 340, top: 16, right: 640, bottom: 52, width: 300, height: 36 };
+    observer.cb([{ type: 'attributes', attributeName: 'style', target: chatInfoTitleNode }]);
+    assert.equal(api.getSemanticsRevision(), revBefore + 1);
+    assert.equal(api.hasHostLangCache(), true);
+    const updatedHit = api.getCachedChatInfoTitle(280);
+    assert.equal(updatedHit?.rect?.top, 16);
+  } finally {
+    infoEnv.dispose();
+  }
+});
+
+test('classifyMutationBatch short-circuits remaining mutations once all required invalidation flags are set', () => {
+  let trailingDivQueries = 0;
+  let navEl;
+  let attachBtn;
+  const env = createUserscriptVmHarness({
+    virtualTimers: true,
+    defaultRect: { left: 320, top: 120, right: 900, bottom: 160, width: 580, height: 40 },
+    hooks: {
+      onQuerySelector: (_sel, el) => {
+        if (el?.getAttribute?.('data-trailing-probe') === '1') trailingDivQueries += 1;
+      },
+      onQuerySelectorAll: (_sel, el) => {
+        if (el?.getAttribute?.('data-trailing-probe') === '1') trailingDivQueries += 1;
+      },
+    },
+    setupDom: ({ body, MockElement }) => {
+      const host = new MockElement('flt-semantics-host');
+      const rootSem = new MockElement('flt-semantics');
+      navEl = new MockElement('flt-semantics', {
+        attrs: { role: 'navigation', 'aria-label': 'Menu de navegação' },
+        rect: { left: 0, top: 0, right: 280, bottom: 900, width: 280, height: 900 },
+      });
+      attachBtn = new MockElement('flt-semantics', {
+        attrs: { role: 'button', 'aria-label': 'Adicionar anexo' },
+        text: 'Adicionar anexo',
+        rect: { left: 320, top: 820, right: 360, bottom: 860, width: 40, height: 40 },
+      });
+      rootSem.append(navEl, attachBtn);
+      host.append(rootSem);
+      body.append(host);
+    },
+    transformSource: (src) => src.replace(
+      'dispose: disposeRuntime,',
+      `dispose: disposeRuntime,
+      __batchApi: () => ({
+        classifyMutationBatch,
+        getCachedComposerTop,
+        setTabTitleSyncActive: (v) => { browserTabTitleSyncActive = Boolean(v); },
+      }),`,
+    ),
+  });
+
+  try {
+    const api = env.window.__zapiaManager.__batchApi();
+    env.timers.advanceSync(500);
+    assert.equal(api.getCachedComposerTop(), 820);
+    api.setTabTitleSyncActive(true);
+
+    const heading = env.document.createElement('h1');
+    heading.textContent = 'New Chat Title';
+
+    // First 3 mutations set all required flags: bumpSemantics, clearHostLang, invalidateSidebarHard, invalidateComposer, scheduleTabTitle
+    const batch = [
+      { type: 'attributes', attributeName: 'aria-label', target: navEl },
+      { type: 'attributes', attributeName: 'aria-label', target: attachBtn },
+      { type: 'childList', target: env.document.body, addedNodes: [heading], removedNodes: [] },
+    ];
+    // Append 50 trailing childList mutations whose elements should never be queried once all flags are set
+    for (let i = 0; i < 50; i += 1) {
+      const probe = env.document.createElement('div');
+      probe.setAttribute('data-trailing-probe', '1');
+      batch.push({ type: 'childList', target: env.document.body, addedNodes: [probe], removedNodes: [] });
+    }
+
+    trailingDivQueries = 0;
+    const scope = api.classifyMutationBatch(batch);
+    assert.equal(scope.bumpSemantics, true);
+    assert.equal(scope.clearHostLang, true);
+    assert.equal(scope.invalidateSidebarHard, true);
+    assert.equal(scope.invalidateComposer, true);
+    assert.equal(scope.scheduleTabTitle, true);
+    assert.equal(trailingDivQueries, 0, 'classifyMutationBatch must short-circuit once all required invalidation flags are set');
+  } finally {
+    env.dispose();
+  }
+});
+
 test('identical has_unread=true polls skip unreadVersion bumps, catalogue rebuilds, IDB scans, and panel renders while real changes update badges', async () => {
   const chats = [
     { id: 'chat-a', threadId: 'thread-a', title: 'Alpha Chat', pinned: false, unread: 0, pending: false },
