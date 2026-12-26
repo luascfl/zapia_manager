@@ -2,7 +2,7 @@
 // @name         Zapia Manager
 // @name:pt-BR   Zapia Manager
 // @namespace    https://github.com/luascfl/userscripts
-// @version      0.5.100
+// @version      0.5.101
 // @description  Enhance Zapia's sidebar with a searchable chat catalogue, filters, selection, native actions and configurable shortcuts.
 // @description:pt-BR Melhora a barra lateral do Zapia com catálogo pesquisável de conversas, filtros, seleção, ações nativas e atalhos configuráveis.
 // @updateURL    https://raw.githubusercontent.com/luascfl/zapia_manager/main/zapia-manager.user.js
@@ -19,7 +19,7 @@
 (() => {
   'use strict';
 
-  const SCRIPT_VERSION = '0.5.100';
+  const SCRIPT_VERSION = '0.5.101';
 
   const DEFAULT_PREFERENCES = Object.freeze({
     locale: 'en',
@@ -108,6 +108,7 @@
       'menu.deleteTooltip': 'Excluir conversa',
       'rowAction.renaming': 'Renomeando "{title}"…',
       'rowAction.prefixing': 'Prefixando "{title}"…',
+      'rowAction.removingPrefix': 'Removendo prefixo de "{title}"…',
       'rowAction.deleting': 'Excluindo "{title}"…',
       'rowAction.opening': 'Abrindo "{title}"…',
       'rowAction.openingGeneric': 'Abrindo conversa…',
@@ -312,6 +313,7 @@
       'recovery.hide': 'Ocultar',
       'recovery.hideTooltip': 'Ocultar conversa no Zapia Manager',
       'recovery.deleteTooltip': 'Tentar excluir conversa do Zapia',
+      'recovery.deleted': '"{title}" excluída.',
       'recovery.hiddenToast': '"{title}" ocultada no Zapia Manager.',
       'error.chatHeaderTimeout': 'Não foi possível abrir esta conversa agora. Aguarde um instante e tente novamente.',
       'error.chatNotRendered': 'Não foi possível encontrar esta conversa na barra lateral. Atualize a lista e tente novamente.',
@@ -415,6 +417,7 @@
       'menu.deleteTooltip': 'Delete chat',
       'rowAction.renaming': 'Renaming "{title}"…',
       'rowAction.prefixing': 'Prefixing "{title}"…',
+      'rowAction.removingPrefix': 'Removing prefix from "{title}"…',
       'rowAction.deleting': 'Deleting "{title}"…',
       'rowAction.opening': 'Opening "{title}"…',
       'rowAction.openingGeneric': 'Opening chat…',
@@ -619,6 +622,7 @@
       'recovery.hide': 'Hide',
       'recovery.hideTooltip': 'Hide chat in Zapia Manager',
       'recovery.deleteTooltip': 'Try deleting chat from Zapia',
+      'recovery.deleted': 'Deleted "{title}".',
       'recovery.hiddenToast': 'Hid "{title}" in Zapia Manager.',
       'error.chatHeaderTimeout': 'Could not open this chat right now. Wait a moment and try again.',
       'error.chatNotRendered': 'Could not find this chat in the sidebar. Refresh the list and try again.',
@@ -7466,10 +7470,18 @@
         event.preventDefault();
         const { kind, value } = chatIdButton?.dataset ?? {};
         if (!value) return;
+        const currentTitle = currentChatHeaderTitle()
+          || knownChats.find((chat) => chat.id === activeCatalogueId)?.title
+          || '';
         try {
           await runChatAction(() => applyRename(null, (current) => (kind === 'title'
             ? withSuggestedTitle(current, value)
-            : withChatId(current, value))));
+            : withChatId(current, value))), {
+            chatId: activeCatalogueId,
+            label: currentTitle
+              ? t('rowAction.renaming', { title: currentTitle })
+              : t('rowAction.working'),
+          });
         } catch (error) {
           reportActionError(error, 'Apply rename suggestion failed');
         }
@@ -7868,11 +7880,10 @@
 
   async function runCurrentChatShortcut(action) {
     try {
-      let currentTitle = '';
+      const currentTitle = currentChatHeaderTitle()
+        || knownChats.find((chat) => chat.id === activeCatalogueId)?.title
+        || '';
       if (action === 'delete') {
-        currentTitle = currentChatHeaderTitle()
-          || knownChats.find((chat) => chat.id === activeCatalogueId)?.title
-          || '';
         if (selectedChatIds.size > 0) {
           const targetLabel = currentTitle ? `"${currentTitle}"` : t('shortcut.deleteCurrentTargetFallback');
           const count = selectedChatIds.size;
@@ -7894,6 +7905,16 @@
           if (!confirmed) return;
         }
       }
+      let actionLabel = t('rowAction.working');
+      if (action === 'prefix-check' || action === 'prefix-yellow') {
+        actionLabel = currentTitle
+          ? t('rowAction.prefixing', { title: currentTitle })
+          : t('rowAction.working');
+      } else if (action === 'delete') {
+        actionLabel = currentTitle
+          ? t('rowAction.deleting', { title: currentTitle })
+          : t('rowAction.working');
+      }
       await runChatAction(async () => {
         if (action === 'prefix-check') {
           await applyPrefix(
@@ -7908,7 +7929,7 @@
         } else if (action === 'delete') {
           await deleteChat(null, currentTitle);
         }
-      });
+      }, { chatId: activeCatalogueId, label: actionLabel });
     } catch (error) {
       reportActionError(error, 'Shortcut action failed');
     }
@@ -8948,7 +8969,7 @@
 
     chatActionDepth += 1;
     activeRowAction = chatId || label
-      ? { chatId, label: label || 'Working…', rowLabel: 'Working…' }
+      ? { chatId, label: label || t('rowAction.working'), rowLabel: null }
       : null;
     const actionCursors = new Set();
     const previousActionCursors = activeActionCursors;
@@ -9452,7 +9473,11 @@
         const row = await findChatRow(chat.id);
         await deleteChat(row);
         toast(t('recovery.deleted', { title: chat.title }), 'info');
-      }, { refresh: true });
+      }, {
+        refresh: true,
+        chatId: chat.id,
+        label: chat.title ? t('rowAction.deleting', { title: chat.title }) : t('rowAction.working'),
+      });
     } catch (deleteError) {
       recordUnavailableChatFailure(deleteError, chat);
     }
@@ -9707,7 +9732,7 @@
       closeRowMenu({ restoreFocus: false });
       await runChatAction(async () => {
         await rediscoverAndRemovePrefix(chat.id);
-      });
+      }, { chatId: chat.id, label: t('rowAction.removingPrefix', { title: chat.title }) });
     }, { role: 'menuitem', tabIndex: -1 });
     if (!hasManagedPrefix(chat.title)) {
       removePrefixItem.disabled = true;
@@ -10779,7 +10804,8 @@
       location.href,
       activeCatalogueId ?? '',
       activeRowAction?.chatId ?? '',
-      activeRowAction?.kind ?? '',
+      activeRowAction?.label ?? '',
+      activeRowAction?.rowLabel ?? '',
       chatScanRunning ? '1' : '0',
       scanFoundCount,
       batchProgress,
@@ -12439,6 +12465,17 @@
     });
   }
 
+  function idbWriteTransaction(db, storeName, run, { errorMessage = null, abortMessage = null } = {}) {
+    return new Promise((resolve, reject) => {
+      const tx = db.transaction(storeName, 'readwrite');
+      const store = tx.objectStore(storeName);
+      run(store, tx);
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error || (errorMessage ? new Error(errorMessage) : tx.error));
+      tx.onabort = () => reject(tx.error || (abortMessage ? new Error(abortMessage) : tx.error));
+    });
+  }
+
   // Pools open IDBDatabase handles per database name while never creating missing databases.
   function createThreadCachePool({
     idb = typeof indexedDB !== 'undefined' ? indexedDB : null,
@@ -12647,6 +12684,18 @@
     }
   }
 
+  function createInvalidStaleThreadBackup(error, byteSize = 0) {
+    return {
+      exists: true,
+      valid: false,
+      savedAt: null,
+      entryCount: 0,
+      byteSize,
+      entries: [],
+      error,
+    };
+  }
+
   function inspectStaleThreadBackup(
     storage = typeof window !== 'undefined' ? window.localStorage : null,
     { backupKey = STALE_BACKUP_KEY } = {},
@@ -12656,15 +12705,7 @@
     try {
       raw = storage.getItem(backupKey);
     } catch {
-      return {
-        exists: true,
-        valid: false,
-        savedAt: null,
-        entryCount: 0,
-        byteSize: 0,
-        entries: [],
-        error: 'The stored stale-cache backup could not be read.',
-      };
+      return createInvalidStaleThreadBackup('The stored stale-cache backup could not be read.');
     }
     if (raw === null || raw === undefined) return null;
 
@@ -12683,15 +12724,7 @@
         || Number.isNaN(Date.parse(parsed.savedAt))
         || !Array.isArray(parsed.entries)
       ) {
-        return {
-          exists: true,
-          valid: false,
-          savedAt: null,
-          entryCount: 0,
-          byteSize,
-          entries: [],
-          error: 'The stored stale-cache backup is corrupted or unreadable.',
-        };
+        return createInvalidStaleThreadBackup('The stored stale-cache backup is corrupted or unreadable.', byteSize);
       }
 
       for (const entry of parsed.entries) {
@@ -12703,15 +12736,7 @@
           || typeof entry.base64 !== 'string'
           || !BASE64_PATTERN.test(entry.base64)
         ) {
-          return {
-            exists: true,
-            valid: false,
-            savedAt: null,
-            entryCount: 0,
-            byteSize,
-            entries: [],
-            error: 'The stored stale-cache backup contains invalid chat records.',
-          };
+          return createInvalidStaleThreadBackup('The stored stale-cache backup contains invalid chat records.', byteSize);
         }
       }
 
@@ -12725,15 +12750,7 @@
         error: null,
       };
     } catch {
-      return {
-        exists: true,
-        valid: false,
-        savedAt: null,
-        entryCount: 0,
-        byteSize,
-        entries: [],
-        error: 'The stored stale-cache backup is corrupted or unreadable.',
-      };
+      return createInvalidStaleThreadBackup('The stored stale-cache backup is corrupted or unreadable.', byteSize);
     }
   }
 
@@ -12762,16 +12779,19 @@
       id: entry.id,
       bytes: base64ToBytes(entry.base64),
     }));
-    await new Promise((resolve, reject) => {
-      const tx = db.transaction(storeName, 'readwrite');
-      const os = tx.objectStore(storeName);
-      for (const { id, bytes } of decoded) {
-        os.put(bytes, id);
-      }
-      tx.oncomplete = () => resolve();
-      tx.onerror = () => reject(tx.error || new Error('Failed to restore backup into Zapia cache.'));
-      tx.onabort = () => reject(tx.error || new Error('Backup restore transaction was aborted.'));
-    });
+    await idbWriteTransaction(
+      db,
+      storeName,
+      (os) => {
+        for (const { id, bytes } of decoded) {
+          os.put(bytes, id);
+        }
+      },
+      {
+        errorMessage: 'Failed to restore backup into Zapia cache.',
+        abortMessage: 'Backup restore transaction was aborted.',
+      },
+    );
     clearStaleThreadBackup(storage, { backupKey });
     return { restoredCount: decoded.length };
   }
@@ -12817,13 +12837,8 @@
       backupKey,
       JSON.stringify({ savedAt: new Date().toISOString(), entries }),
     );
-    await new Promise((resolve, reject) => {
-      const tx = db.transaction(storeName, 'readwrite');
-      const os = tx.objectStore(storeName);
+    await idbWriteTransaction(db, storeName, (os) => {
       for (const id of ids) os.delete(id);
-      tx.oncomplete = resolve;
-      tx.onerror = () => reject(tx.error);
-      tx.onabort = () => reject(tx.error);
     });
   }
 
