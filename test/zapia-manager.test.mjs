@@ -15507,3 +15507,110 @@ test('syncRowWorkingState skips t("rowAction.working") when isWorking is false a
     env.sandbox.__zapiaManager.dispose();
   }
 });
+
+test('updateBatchProgress and renderManagerPanel keep summary.textContent and lastLocksKey consistent across lock and progress changes', () => {
+  const chats = [
+    { id: 'c1', threadId: 't1', title: 'Alpha Project', pinned: false },
+    { id: 'c2', threadId: 't2', title: 'Beta Notes', pinned: false },
+    { id: 'c3', threadId: 't3', title: 'Alpha Followup', pinned: false },
+  ];
+  const env = bootUserscriptHarness(chats, {
+    transformSource: (src) => src.replace(
+      'dispose: disposeRuntime,',
+      `dispose: disposeRuntime,
+      __panelSyncApi: () => ({
+        renderManagerPanel,
+        updateBatchProgress,
+        panelRenderInputKey,
+        shouldRenderManagerPanel,
+        getPanelShell: () => panelShell,
+        setBatchProgress: (val) => { batchProgress = val; },
+        setChatScanRunning: (val) => { chatScanRunning = val; },
+        setChatActionDepth: (val) => { chatActionDepth = val; },
+        setCopyProgress: (val) => { copyProgress = val; },
+        setSearchQuery: (val) => { catalogueSearchQuery = val; },
+        setMinimized: (val) => { preferences.panel.minimized = val; },
+        setOnlyUnprefixed: (val) => { preferences.view.onlyUnprefixed = val; },
+      }),`,
+    ),
+  });
+
+  try {
+    const api = env.sandbox.__zapiaManager.__panelSyncApi();
+    api.renderManagerPanel();
+    const shell = api.getPanelShell();
+    assert.ok(shell, 'panelShell should be initialized after renderManagerPanel');
+    assert.equal(shell.summary.textContent, '3');
+    assert.equal(shell.lastSummaryText, '3');
+    assert.equal(shell.lastLocksKey, 'false|false|false|false|false|false');
+    assert.equal(api.shouldRenderManagerPanel(), false);
+
+    // Filter down to 2 visible chats; updateBatchProgress must use renderedChats.length (2), not knownChats.length (3)
+    api.setSearchQuery('Alpha');
+    assert.equal(api.shouldRenderManagerPanel(), true);
+    api.renderManagerPanel();
+    assert.equal(shell.renderedChats.length, 2);
+    assert.equal(shell.summary.textContent, '2 of 3');
+    assert.equal(shell.lastSummaryText, '2 of 3');
+
+    // Batch progress updates summary via updateBatchProgress and stays identical on subsequent renderManagerPanel
+    api.setBatchProgress('Prefixing 1/2');
+    api.updateBatchProgress();
+    assert.equal(shell.summary.textContent, 'Prefixing 1/2…');
+    assert.equal(shell.lastSummaryText, 'Prefixing 1/2…');
+    assert.equal(api.shouldRenderManagerPanel(), true);
+    api.renderManagerPanel();
+    assert.equal(shell.summary.textContent, 'Prefixing 1/2…');
+    assert.equal(shell.lastSummaryText, 'Prefixing 1/2…');
+    assert.equal(api.shouldRenderManagerPanel(), false);
+
+    // Clearing batchProgress via updateBatchProgress restores visible/total summary using renderedChats.length
+    api.setBatchProgress('');
+    api.updateBatchProgress();
+    assert.equal(shell.summary.textContent, '2 of 3');
+    assert.equal(shell.lastSummaryText, '2 of 3');
+    api.renderManagerPanel();
+    assert.equal(shell.summary.textContent, '2 of 3');
+    assert.equal(shell.lastSummaryText, '2 of 3');
+
+    // Lock changes trigger dirty-check via panelRenderInputKey and update shell.lastLocksKey on expanded exit path
+    api.setChatActionDepth(1);
+    assert.equal(api.shouldRenderManagerPanel(), true);
+    api.renderManagerPanel();
+    assert.equal(shell.lastLocksKey, 'true|true|true|true|false|false');
+    assert.equal(shell.settingsBtn.disabled, true);
+    assert.equal(api.shouldRenderManagerPanel(), false);
+
+    // Copy progress lock transition on expanded exit path
+    api.setChatActionDepth(0);
+    api.setCopyProgress('1/2');
+    assert.equal(api.shouldRenderManagerPanel(), true);
+    api.renderManagerPanel();
+    assert.equal(shell.lastLocksKey, 'true|true|true|true|false|false');
+    assert.equal(api.shouldRenderManagerPanel(), false);
+
+    // Scan lock transition on minimized exit path keeps lastLocksKey and lastPanelRenderKey consistent
+    api.setCopyProgress('');
+    api.setMinimized(true);
+    api.setChatScanRunning(true);
+    assert.equal(api.shouldRenderManagerPanel(), true);
+    api.renderManagerPanel();
+    assert.equal(shell.lastLocksKey, 'true|true|true|false|false|false');
+    assert.equal(shell.settingsBtn.disabled, true);
+    assert.equal(shell.summary.textContent, 'Loading…');
+    assert.equal(shell.lastSummaryText, 'Loading…');
+    assert.equal(api.shouldRenderManagerPanel(), false);
+
+    // Clearing locks while minimized updates lastLocksKey and summary cleanly
+    api.setChatScanRunning(false);
+    api.setOnlyUnprefixed(false);
+    assert.equal(api.shouldRenderManagerPanel(), true);
+    api.renderManagerPanel();
+    assert.equal(shell.lastLocksKey, 'false|false|false|false|false|false');
+    assert.equal(shell.settingsBtn.disabled, false);
+    assert.equal(shell.summary.textContent, '2 of 3');
+    assert.equal(api.shouldRenderManagerPanel(), false);
+  } finally {
+    env.sandbox.__zapiaManager.dispose();
+  }
+});

@@ -10665,26 +10665,30 @@
     return shell;
   }
 
-  function updateBatchProgress() {
-    if (!panelShell) {
-      renderManagerPanel();
-      return;
-    }
+  function syncPanelSummary(shell, visibleCount) {
     const summaryText = formatPanelSummaryText({
       batchProgress,
       chatScanRunning,
       selectedCount: selectedChatIds.size,
-      visibleCount: panelShell.renderedChats.length,
+      visibleCount,
       totalCount: knownChats.length,
       activeFilters,
       view: preferences.view,
       searchQuery: catalogueSearchQuery,
       translate: t,
     });
-    if (panelShell.lastSummaryText !== summaryText) {
-      panelShell.summary.textContent = summaryText;
-      panelShell.lastSummaryText = summaryText;
+    if (shell.lastSummaryText !== summaryText) {
+      shell.summary.textContent = summaryText;
+      shell.lastSummaryText = summaryText;
     }
+  }
+
+  function updateBatchProgress() {
+    if (!panelShell) {
+      renderManagerPanel();
+      return;
+    }
+    syncPanelSummary(panelShell, panelShell.renderedChats.length);
     syncProgressBanner(panelShell);
   }
 
@@ -10708,8 +10712,7 @@
     return Boolean(panelShell && panelShell.panel.isConnected !== false && panelShell.panel.parentNode);
   }
 
-  function panelRenderInputKey() {
-    const selectionKey = selectedChatIds.size === 0 ? '' : [...selectedChatIds].join('\0');
+  function resolvePanelControlLocks() {
     const copyRunning = Boolean(copyState || copyProgress);
     const locks = computeControlLocks({
       chatScanRunning,
@@ -10718,6 +10721,12 @@
       onlyUnprefixed: preferences.view.onlyUnprefixed,
     });
     const locksKey = `${locks.mutatingLocked}|${locks.rowActionLocked}|${locks.refreshLocked}|${locks.copyLocked}|${locks.searchLocked}|${locks.filtersLocked}`;
+    return { locks, locksKey };
+  }
+
+  function panelRenderInputKey() {
+    const selectionKey = selectedChatIds.size === 0 ? '' : [...selectedChatIds].join('\0');
+    const { locksKey } = resolvePanelControlLocks();
     return [
       filteredChatsCacheKey(),
       locksKey,
@@ -10776,15 +10785,8 @@
     if (!skipLayoutSync && (!hadShell || minimizedChanged)) {
       syncNativeSidebarLayout();
     }
-    const copyRunning = Boolean(copyState || copyProgress);
-    const locks = computeControlLocks({
-      chatScanRunning,
-      chatActionDepth,
-      copyRunning,
-      onlyUnprefixed: preferences.view.onlyUnprefixed,
-    });
+    const { locks, locksKey } = resolvePanelControlLocks();
     const busy = locks.mutatingLocked;
-    const locksKey = `${locks.mutatingLocked}|${locks.rowActionLocked}|${locks.refreshLocked}|${locks.copyLocked}|${locks.searchLocked}|${locks.filtersLocked}`;
     const chats = precomputedChats ?? filteredChats();
 
     try {
@@ -10797,21 +10799,7 @@
         applyPanelLocale(shell, locale);
       }
 
-      const summaryText = formatPanelSummaryText({
-        batchProgress,
-        chatScanRunning,
-        selectedCount: selectedChatIds.size,
-        visibleCount: chats.length,
-        totalCount: knownChats.length,
-        activeFilters,
-        view: preferences.view,
-        searchQuery: catalogueSearchQuery,
-        translate: t,
-      });
-      if (shell.lastSummaryText !== summaryText) {
-        shell.summary.textContent = summaryText;
-        shell.lastSummaryText = summaryText;
-      }
+      syncPanelSummary(shell, chats.length);
 
       if (shell.lastLocksKey !== locksKey) {
         shell.settingsBtn.disabled = locks.mutatingLocked;
