@@ -915,6 +915,47 @@ test('threadListFromPages returns the server list only for a gap-free page chain
   assert.equal(manager.threadListFromPages([]), null);
 });
 
+test('threadListFromPages accepts Map inputs directly with identical results to array inputs', () => {
+  const page = (before, nextCursor, hasMore, ids) => ({
+    before, nextCursor, hasMore, threads: ids.map((id) => ({ id, label: id })),
+  });
+  const toMap = (pages) => new Map(pages.map((p) => [p.before, p]));
+
+  const first = page(null, 'ape@c1', true, ['ape@pin', 'ape@a', 'ape@b']);
+  const last = page('ape@c1', null, false, ['ape@pin', 'ape@c']);
+
+  // Intact multi-page chain
+  const fromArray = manager.threadListFromPages([first, last]);
+  const fromMap = manager.threadListFromPages(toMap([first, last]));
+  assert.ok(fromMap instanceof Map);
+  assert.deepEqual([...fromMap.entries()], [...fromArray.entries()]);
+
+  // Single final page
+  const single = [page(null, null, false, ['ape@a'])];
+  assert.deepEqual(
+    [...manager.threadListFromPages(toMap(single)).entries()],
+    [...manager.threadListFromPages(single).entries()],
+  );
+
+  // Gapped chain (missing continuation page)
+  assert.equal(manager.threadListFromPages(toMap([first])), null);
+  // Gapped chain (hasMore=true with missing nextCursor)
+  const missingNext = [page(null, null, true, ['ape@a'])];
+  assert.equal(manager.threadListFromPages(missingNext), null);
+  assert.equal(manager.threadListFromPages(toMap(missingNext)), null);
+
+  // Missing-head chain and empty Map
+  assert.equal(manager.threadListFromPages(toMap([last])), null);
+  assert.equal(manager.threadListFromPages(new Map()), null);
+
+  // Cyclic chain
+  const cyclic = [
+    page(null, 'ape@c1', true, ['ape@a']),
+    page('ape@c1', 'ape@c1', true, ['ape@b']),
+  ];
+  assert.equal(manager.threadListFromPages(toMap(cyclic)), null);
+});
+
 test('findStaleThreadIds flags only regular cached threads missing from the server', () => {
   const server = new Set(['ape@live1', 'ape@live2']);
   const cache = [
@@ -1058,6 +1099,93 @@ test('titleFromCacheText picks the longest known title found in a cache record',
   assert.equal(manager.titleFromCacheText('x Preparar apresentação de prospecção asd', titles), 'Preparar apresentação de prospecção');
   assert.equal(manager.titleFromCacheText('nothing here', titles), null);
   assert.equal(manager.titleFromCacheText('anything', []), null);
+});
+
+test('createCandidateTitleMatcher preserves overlapping, equal-length tie-breaking, UTF-8, invalid binary bytes, and fallback semantics', () => {
+  const encoder = new TextEncoder();
+
+  // 1. Overlapping prefix/suffix/infix/nested titles
+  const overlapTitles = ['ab', 'bc', 'cd', 'abc', 'bcd', 'abcd'];
+  const overlapMatcher = manager.createCandidateTitleMatcher(overlapTitles);
+  assert.equal(overlapMatcher.usesByteMatcher, true);
+  assert.equal(overlapMatcher.matchBytes(encoder.encode('xxabcdyy')), 'abcd');
+  assert.equal(overlapMatcher.matchBytes(encoder.encode('xxabcyy')), 'abc');
+  assert.equal(overlapMatcher.matchBytes(encoder.encode('xxbcdyy')), 'bcd');
+  assert.equal(overlapMatcher.matchBytes(encoder.encode('xxab--bcdyy')), 'bcd');
+  assert.equal(manager.titleFromCacheText('xxab--bcdyy', overlapTitles, { matcher: overlapMatcher }), 'bcd');
+
+  // 2. Equal-length tie-breaking follows candidate order, even if a later candidate appears earlier in the blob
+  const tieTitles = ['Alpha', 'Bravo', 'Gamma'];
+  const tieMatcher = manager.createCandidateTitleMatcher(tieTitles);
+  assert.equal(tieMatcher.matchBytes(encoder.encode('Gamma ... Bravo ... Alpha')), 'Alpha');
+  assert.equal(tieMatcher.matchBytes(encoder.encode('Gamma ... Bravo')), 'Bravo');
+  assert.equal(
+    manager.titleFromCacheText('Gamma ... Bravo ... Alpha', tieTitles, { matcher: tieMatcher }),
+    manager.titleFromCacheText('Gamma ... Bravo ... Alpha', tieTitles),
+  );
+
+  // 3. Multi-byte UTF-8 (accented Portuguese + 4-byte emoji) adjacent to arbitrary invalid binary bytes
+  const utf8Titles = ['ação', 'Ação rápida', 'Épico', 'Projeto 🚀 lançamento'];
+  const utf8Matcher = manager.createCandidateTitleMatcher(utf8Titles);
+  assert.equal(utf8Matcher.usesByteMatcher, true);
+
+  const concatBytes = (...parts) => {
+    const total = parts.reduce((sum, part) => sum + part.length, 0);
+    const out = new Uint8Array(total);
+    let offset = 0;
+    for (const part of parts) {
+      out.set(part, offset);
+      offset += part.length;
+    }
+    return out;
+  };
+
+  // Invalid bytes: 0xFF, 0x80, truncated 2-byte lead 0xC3, truncated 3-byte lead 0xE2 0x82
+  const blobAccented = concatBytes(
+    new Uint8Array([0xff, 0x80, 0xc3]),
+    encoder.encode('Ação rápida'),
+    new Uint8Array([0xe2, 0x82, 0xfe]),
+  );
+  assert.equal(utf8Matcher.matchBytes(blobAccented), 'Ação rápida');
+
+  // Truncated 0xC3 immediately before multi-byte lead 0xC3 0x89 ('É')
+  const blobLeadingLead = concatBytes(
+    new Uint8Array([0xc3]),
+    encoder.encode('Épico'),
+    new Uint8Array([0x80]),
+  );
+  assert.equal(utf8Matcher.matchBytes(blobLeadingLead), 'Épico');
+
+  // 4-byte emoji title surrounded by invalid binary framing
+  const blobEmoji = concatBytes(
+    new Uint8Array([0x00, 0xfe, 0xff]),
+    encoder.encode('Projeto 🚀 lançamento'),
+    new Uint8Array([0x80, 0xbf]),
+  );
+  assert.equal(utf8Matcher.matchBytes(blobEmoji), 'Projeto 🚀 lançamento');
+
+  // 4. Fallback when TextEncoder is unavailable
+  const noEncoderMatcher = manager.createCandidateTitleMatcher(utf8Titles, { encoder: null });
+  assert.equal(noEncoderMatcher.usesByteMatcher, false);
+  assert.equal(noEncoderMatcher.matchBytes(blobAccented), 'Ação rápida');
+  assert.equal(manager.titleFromCacheText('...Épico...', utf8Titles, { matcher: noEncoderMatcher }), 'Épico');
+
+  // 5. Fallback when a candidate title contains U+FFFD (must match invalid bytes decoded as U+FFFD)
+  const replacementTitles = ['ok', 'Bad \uFFFD title'];
+  const replacementMatcher = manager.createCandidateTitleMatcher(replacementTitles);
+  assert.equal(replacementMatcher.usesByteMatcher, false);
+  const blobWithInvalidByteForReplacement = concatBytes(
+    encoder.encode('Bad '),
+    new Uint8Array([0xff]),
+    encoder.encode(' title'),
+  );
+  assert.equal(replacementMatcher.matchBytes(blobWithInvalidByteForReplacement), 'Bad \uFFFD title');
+
+  // 6. Empty or <2-char candidates
+  const emptyMatcher = manager.createCandidateTitleMatcher(['', 'a']);
+  assert.deepEqual(emptyMatcher.titles, []);
+  assert.equal(emptyMatcher.matchBytes(encoder.encode('anything')), null);
+  assert.equal(manager.titleFromCacheText('anything', [], { matcher: emptyMatcher }), null);
 });
 
 test('reconcileChatList gives every server thread its own entry and keeps same-titled chats apart', () => {
@@ -1954,6 +2082,171 @@ test('readStaleThreadTitles batches store.get calls into 1 readonly transaction 
   // Empty id list opens zero transactions
   assert.deepEqual(await manager.readStaleThreadTitles(db, [], candidates), []);
   assert.equal(db._transactions.length, 1);
+
+  // Empty candidate list returns null titles immediately and opens zero transactions
+  assert.deepEqual(
+    await manager.readStaleThreadTitles(db, ['id-1', 'id-2'], []),
+    [{ id: 'id-1', title: null }, { id: 'id-2', title: null }],
+  );
+  assert.deepEqual(
+    await manager.readStaleThreadTitles(db, ['id-1'], ['', 'a']),
+    [{ id: 'id-1', title: null }],
+  );
+  assert.equal(db._transactions.length, 1);
+
+  // Prebuilt matcher works with subarray Uint8Array views (non-zero byteOffset)
+  const padded = new Uint8Array(64);
+  const encodedTitle = encoder.encode('Alpha Beta');
+  padded.set(encodedTitle, 10);
+  db._data.set('id-subarray', padded.subarray(10, 10 + encodedTitle.length));
+  const prebuilt = manager.createCandidateTitleMatcher(prepared, { prepared: true });
+  assert.deepEqual(
+    await manager.readStaleThreadTitles(db, ['id-subarray'], prepared, { prepared: true, matcher: prebuilt }),
+    [{ id: 'id-subarray', title: 'Alpha Beta' }],
+  );
+  assert.equal(db._transactions.length, 2);
+});
+
+test('staleThreadTitles caches compiled matcher by candidateCatalogueKey and skips DB open when no candidates exist', async () => {
+  const encoder = new TextEncoder();
+  const entries = new Map([
+    ['stale-1', encoder.encode('\u0001..Alpha Chat..\u0000')],
+    ['stale-2', encoder.encode('\u0001..Beta Chat..\u0000')],
+  ]);
+  const db = createMockIdbDatabase(entries);
+  let openCount = 0;
+
+  const harness = createUserscriptVmHarness({
+    vmMode: 'createContext',
+    alwaysConnected: true,
+    disableQueries: true,
+    sandboxOverrides: {
+      TextEncoder,
+      TextDecoder,
+      indexedDB: {
+        open(name) {
+          if (name === 'basechatsbox') openCount += 1;
+          const req = { result: null, error: null, onupgradeneeded: null, onsuccess: null, onerror: null };
+          queueMicrotask(() => {
+            if (name === 'basechatsbox') {
+              req.result = db;
+              req.onsuccess?.();
+            } else {
+              req.error = new Error(`Unexpected DB ${name}`);
+              req.onerror?.();
+            }
+          });
+          return req;
+        },
+      },
+    },
+    transformSource: (source) => source.replace(
+      'installThreadListObserver();',
+      `window.__testStaleMatcher = {
+        staleThreadTitles,
+        getCandidateTitleMatcher,
+        addRetainedTitles: (titles) => { for (const title of titles) retainedTitles.add(title); },
+      };
+      installThreadListObserver();`,
+    ),
+  });
+
+  try {
+    const api = harness.sandbox.__testStaleMatcher;
+
+    // With zero candidate titles, staleThreadTitles returns null titles without opening IndexedDB
+    assert.deepEqual(
+      Array.from(await api.staleThreadTitles(['stale-1']), (row) => Object.assign({}, row)),
+      [{ id: 'stale-1', title: null }],
+    );
+    assert.equal(openCount, 0);
+    assert.equal(db._transactions.length, 0);
+
+    // Adding a candidate title builds and caches the matcher under candidateCatalogueKey()
+    api.addRetainedTitles(['Alpha Chat']);
+    const matcher1 = api.getCandidateTitleMatcher();
+    const matcher2 = api.getCandidateTitleMatcher();
+    assert.equal(matcher1, matcher2);
+    assert.equal(matcher1.usesByteMatcher, true);
+
+    assert.deepEqual(
+      Array.from(await api.staleThreadTitles(['stale-1', 'stale-2']), (row) => Object.assign({}, row)),
+      [{ id: 'stale-1', title: 'Alpha Chat' }, { id: 'stale-2', title: null }],
+    );
+    assert.equal(openCount, 1);
+
+    // Changing the candidate catalogue invalidates the cached matcher and resolves newly added titles
+    api.addRetainedTitles(['Beta Chat']);
+    const matcher3 = api.getCandidateTitleMatcher();
+    assert.notEqual(matcher3, matcher1);
+    assert.deepEqual(
+      Array.from(await api.staleThreadTitles(['stale-1', 'stale-2']), (row) => Object.assign({}, row)),
+      [{ id: 'stale-1', title: 'Alpha Chat' }, { id: 'stale-2', title: 'Beta Chat' }],
+    );
+  } finally {
+    harness.dispose();
+  }
+});
+
+test('readStaleThreadTitles cached byte matcher scales linearly O(S * B) and outperforms legacy decode + linear scan', async () => {
+  const candidateCount = 500;
+  const candidates = Array.from(
+    { length: candidateCount },
+    (_, i) => `Conversa sobre prospecção comercial número ${String(i).padStart(4, '0')}`,
+  );
+  const prepared = manager.prepareCandidateTitles(candidates);
+
+  // Build 4 multi-megabyte unmatched binary blobs (4 MB total) with mixed ASCII and invalid UTF-8 bytes
+  const blobSize = 1024 * 1024;
+  const blobCount = 4;
+  const baseBlob = new Uint8Array(blobSize);
+  for (let i = 0; i < blobSize; i++) {
+    baseBlob[i] = (i * 31 + 17) & 0xff;
+  }
+  const entries = new Map();
+  const ids = [];
+  for (let s = 0; s < blobCount; s++) {
+    const id = `unmatched-${s}`;
+    ids.push(id);
+    entries.set(id, baseBlob);
+  }
+  const db = createMockIdbDatabase(entries);
+
+  // Compile cached matcher once
+  const matcher = manager.createCandidateTitleMatcher(prepared, { prepared: true });
+  assert.equal(matcher.usesByteMatcher, true);
+
+  // Legacy baseline: TextDecoder.decode(bytes) + linear titleFromCacheText(text, prepared, { sorted: true })
+  const decoder = new TextDecoder('utf-8');
+  const legacyStart = performance.now();
+  const legacyResults = ids.map((id) => {
+    const bytes = entries.get(id);
+    return { id, title: manager.titleFromCacheText(decoder.decode(bytes), prepared, { sorted: true }) };
+  });
+  const legacyMs = performance.now() - legacyStart;
+
+  // Optimized path: readStaleThreadTitles with cached byte matcher
+  const fastStart = performance.now();
+  const fastResults = await manager.readStaleThreadTitles(db, ids, prepared, { prepared: true, matcher });
+  const fastMs = performance.now() - fastStart;
+
+  assert.deepEqual(fastResults, legacyResults);
+  assert.equal(fastResults.every((entry) => entry.title === null), true);
+  // Cached byte matcher must be substantially faster than legacy O(S * C * B) decode + linear scans
+  assert.ok(
+    fastMs < legacyMs,
+    `Expected cached byte matcher (${fastMs.toFixed(1)}ms) to beat legacy decode+linear scan (${legacyMs.toFixed(1)}ms)`,
+  );
+
+  // Early-exit check: top-priority max-length title at start of a 4 MB blob returns immediately
+  const encoder = new TextEncoder();
+  const hitBlob = new Uint8Array(4 * 1024 * 1024);
+  hitBlob.set(encoder.encode(prepared[0]), 4);
+  const earlyStart = performance.now();
+  const earlyHit = matcher.matchBytes(hitBlob);
+  const earlyMs = performance.now() - earlyStart;
+  assert.equal(earlyHit, prepared[0]);
+  assert.ok(earlyMs < 50, `Expected early exit on top-priority hit to complete quickly, took ${earlyMs.toFixed(1)}ms`);
 });
 
 test('purgeStaleThreads slices stale IDs to 12 before IndexedDB reads while preserving moreCount and full deletion', async () => {
@@ -11094,7 +11387,7 @@ test('Settings dialog hidden-chat restore moves focus to next Restore button, pr
   }
 });
 
-test('Settings dialog hidden-chat restore keeps row mounted and preserves focus when unhideChat fails', () => {
+test('Settings dialog hidden-chat restore falls back in memory, removes row, shifts focus, and announces warning on QuotaExceededError', () => {
   const chats = [
     { id: 'c1', threadId: 't1', title: 'Alpha', pinned: false },
     { id: 'c2', threadId: 't2', title: 'Beta', pinned: false },
@@ -11119,6 +11412,7 @@ test('Settings dialog hidden-chat restore keeps row mounted and preserves focus 
         .find((btn) => btn.textContent === 'Hide chat');
       clickEl(hideItem);
     }
+    assert.equal(panel.querySelectorAll('.zapia-manager-chat-option').length, 0);
 
     const trigger = env.doc.querySelector('.zapia-manager-settings-trigger');
     clickEl(trigger);
@@ -11127,7 +11421,7 @@ test('Settings dialog hidden-chat restore keeps row mounted and preserves focus 
 
     const rows = [...dialog.querySelectorAll('.zapia-manager-settings-hidden-row')];
     assert.equal(rows.length, 2);
-    const btn0 = rows[0].querySelector('button');
+    const [btn0, btn1] = rows.map((r) => r.querySelector('button'));
 
     const origSetItem = env.sandbox.localStorage.setItem;
     env.sandbox.localStorage.setItem = () => {
@@ -11140,11 +11434,26 @@ test('Settings dialog hidden-chat restore keeps row mounted and preserves focus 
       btn0.focus();
       assert.equal(env.doc.activeElement, btn0);
       clickEl(btn0);
-      assert.equal(rows[0].isConnected, true);
-      assert.equal(dialog.querySelectorAll('.zapia-manager-settings-hidden-row').length, 2);
-      assert.equal(env.doc.activeElement, btn0);
+      assert.equal(rows[0].isConnected, false, 'restored row should be removed on in-memory fallback');
+      assert.equal(dialog.querySelectorAll('.zapia-manager-settings-hidden-row').length, 1);
+      assert.equal(env.doc.activeElement, btn1, 'focus should shift to the next Restore button');
+      assert.equal(dialog.contains(env.doc.activeElement), true);
+      assert.equal(panel.querySelectorAll('.zapia-manager-chat-option').length, 1, 'restored chat should reappear in the panel');
+      assert.equal(panel.querySelector('.zapia-manager-chat-option').dataset.chatId, 'c1');
+
+      const statusNode = dialog.querySelector('.zapia-manager-dialog-status');
+      assert.ok(statusNode, 'status live region should exist');
+      assert.equal(statusNode.classList.contains('zapia-manager-toast-warning'), true);
+      assert.match(statusNode.textContent, /Restored "Alpha" for this session only because browser storage is full\./);
+
       const alertNode = dialog.querySelector('.zapia-manager-dialog-alert');
-      assert.ok(alertNode && alertNode.textContent.trim().length > 0, 'error feedback should be announced');
+      assert.equal(alertNode?.textContent.trim() ?? '', '', 'error alert should remain empty for session-only fallback');
+
+      const actionsNode = dialog.querySelector('[data-zapia-manager-live-actions]');
+      assert.ok(actionsNode, 'modal live actions container should exist');
+      assert.equal(actionsNode.hidden, false);
+      assert.equal(actionsNode.querySelectorAll('.zapia-manager-toast-action').length, 1);
+      assert.equal(env.doc.querySelectorAll('.zapia-manager-toast.zapia-manager-toast-warning').length, 0, 'actionable warning must route into open modal dialog instead of behind it');
     } finally {
       env.sandbox.localStorage.setItem = origSetItem;
     }
@@ -14614,6 +14923,156 @@ test('hideChat via openRowMenu, promptUnavailableChatRecovery, and recordUnavail
   }
 });
 
+test('unhideChat routes through applyPreferenceUpdate for Settings restore, Retry, already-visible no-ops, and backup recovery under QuotaExceededError', async () => {
+  const chats = [
+    { id: 'c1', threadId: 't1', title: 'Alpha Chat', pinned: false },
+    { id: 'c2', threadId: 't2', title: 'Beta Chat', pinned: false },
+  ];
+  let retryDeleteTargetId = null;
+  let retryDeleteWasVisible = false;
+  const env = bootUserscriptHarness(chats, {
+    setupDom: (doc) => { doc.documentElement.lang = 'en'; },
+    transformSource: (src) => src
+      .replace(
+        'reportDiagnostics,\n  });',
+        'reportDiagnostics,\n    __unhideTestApi: () => ({ hideChat, unhideChat, recordUnavailableChatFailure, getHiddenIds: () => (preferences.hiddenChats ?? []).map((c) => c.id), getHasUnsaved: () => hasUnsavedPreferences }),\n  });',
+      )
+      .replace(
+        'async function attemptUnavailableChatDelete(chat) {',
+        'async function attemptUnavailableChatDelete(chat) {\n    if (typeof window.__onAttemptDelete === "function") { window.__onAttemptDelete(chat); return; }',
+      ),
+  });
+
+  const clickEl = (el) => el.dispatchEvent({
+    type: 'click',
+    bubbles: true,
+    preventDefault() {},
+    stopPropagation() {},
+  });
+
+  try {
+    const panel = env.doc.querySelector('[data-zapia-manager-panel]');
+    const api = env.sandbox.__zapiaManager.__unhideTestApi();
+    const origSetItem = env.sandbox.localStorage.setItem;
+
+    // Seed a stale-cache backup so the warning toast offers "Clear backup & retry".
+    env.sandbox.localStorage.setItem(
+      manager.STALE_BACKUP_KEY,
+      JSON.stringify({ savedAt: '2026-01-01T00:00:00.000Z', removedIds: ['stale-1'], entries: [{ id: 'stale-1' }] }),
+    );
+
+    // Hide c1 while storage is still writable so localStorage contains c1.
+    const initialHide = api.hideChat('c1', 'Alpha Chat');
+    assert.equal(initialHide.ok, true);
+    assert.equal(initialHide.persisted, true);
+    assert.equal(panel.querySelectorAll('.zapia-manager-chat-option').length, 1);
+
+    let quotaBlocked = true;
+    env.sandbox.localStorage.setItem = (key, value) => {
+      if (quotaBlocked && key === 'zapia_manager_preferences_v1') {
+        const err = new Error('Storage quota exceeded');
+        err.name = 'QuotaExceededError';
+        throw err;
+      }
+      return origSetItem.call(env.sandbox.localStorage, key, value);
+    };
+
+    // 1. Settings Restore under QuotaExceededError applies in memory and shows recovery toast.
+    clickEl(env.doc.querySelector('.zapia-manager-settings-trigger'));
+    const dialog = env.doc.querySelector('dialog[open].zapia-manager-settings');
+    assert.ok(dialog);
+    const restoreBtn = dialog.querySelector('.zapia-manager-settings-hidden-row button');
+    assert.ok(restoreBtn);
+    clickEl(restoreBtn);
+
+    assert.equal(dialog.querySelector('.zapia-manager-settings-hidden-section'), null, 'hidden section should be removed after last row restore');
+    assert.deepEqual(Array.from(api.getHiddenIds()), [], 'c1 must be removed from preferences.hiddenChats in memory');
+    assert.equal(api.getHasUnsaved(), true);
+    assert.equal(panel.querySelectorAll('.zapia-manager-chat-option').length, 2, 'c1 must reappear in the panel');
+
+    const statusNode = dialog.querySelector('.zapia-manager-dialog-status');
+    assert.match(statusNode.textContent, /Restored "Alpha Chat" for this session only because browser storage is full\./);
+
+    assert.equal(env.doc.querySelector('.zapia-manager-toast.zapia-manager-toast-warning'), null, 'actionable warning toast must route into open Settings dialog instead of toastContainer');
+    const actionsNode = dialog.querySelector('[data-zapia-manager-live-actions]');
+    assert.ok(actionsNode, 'modal live actions container must exist');
+    assert.equal(actionsNode.hidden, false);
+    const clearBackupAction = [...actionsNode.querySelectorAll('.zapia-manager-toast-action')]
+      .find((b) => b.textContent === 'Clear backup & retry');
+    assert.ok(clearBackupAction, 'modal warning must expose Clear backup & retry action when backup exists');
+
+    // Close settings dialog before continuing.
+    dialog.close();
+
+    // 2. Already-visible no-op under QuotaExceededError does not write or emit a new warning toast.
+    const toastCountBeforeNoop = env.doc.querySelectorAll('.zapia-manager-toast.zapia-manager-toast-warning').length;
+    const noopRes = api.unhideChat('c1');
+    assert.deepEqual(Object.assign({}, noopRes), {
+      ok: true,
+      alreadyVisible: true,
+      persisted: false,
+      appliedInMemory: false,
+      code: null,
+      message: null,
+    });
+    assert.equal(env.doc.querySelectorAll('.zapia-manager-toast.zapia-manager-toast-warning').length, toastCountBeforeNoop);
+
+    // 3. Clearing backup & retrying persists the updated hiddenChats (without c1) to localStorage.
+    quotaBlocked = false;
+    clickEl(clearBackupAction);
+    assert.equal(api.getHasUnsaved(), false);
+    const savedPrefs = JSON.parse(env.sandbox.localStorage.getItem('zapia_manager_preferences_v1'));
+    assert.deepEqual(savedPrefs.hiddenChats, []);
+
+    // 4. recordUnavailableChatFailure Retry under QuotaExceededError unhides in memory before retrying delete.
+    quotaBlocked = true;
+    env.sandbox.__onAttemptDelete = (chat) => {
+      retryDeleteTargetId = chat.id;
+      retryDeleteWasVisible = [...panel.querySelectorAll('.zapia-manager-chat-option')]
+        .some((el) => el.dataset.chatId === chat.id);
+    };
+
+    api.recordUnavailableChatFailure(new Error('Delete failed'), { id: 'c2', title: 'Beta Chat' });
+    assert.deepEqual(Array.from(api.getHiddenIds()), ['c2']);
+    assert.equal(panel.querySelectorAll('.zapia-manager-chat-option').length, 1);
+
+    const failureToast = [...env.doc.querySelectorAll('.zapia-manager-toast.zapia-manager-toast-warning')]
+      .find((el) => el.textContent.includes('Zapia could not delete "Beta Chat"'));
+    assert.ok(failureToast);
+    const retryBtn = [...failureToast.querySelectorAll('.zapia-manager-toast-action')]
+      .find((b) => b.textContent === 'Retry');
+    assert.ok(retryBtn);
+    clickEl(retryBtn);
+    await new Promise((r) => setTimeout(r, 0));
+
+    assert.equal(retryDeleteTargetId, 'c2');
+    assert.equal(retryDeleteWasVisible, true, 'Beta Chat must be visible in panel when Retry invokes attemptUnavailableChatDelete');
+    assert.deepEqual(Array.from(api.getHiddenIds()), [], 'Beta Chat must no longer be trapped in preferences.hiddenChats');
+
+    // 5. Normal unhideChat when storage is available persists cleanly with no warning toast.
+    quotaBlocked = false;
+    api.hideChat('c2', 'Beta Chat');
+    for (const t of [...env.doc.querySelectorAll('.zapia-manager-toast.zapia-manager-toast-warning')]) {
+      t.remove();
+    }
+    const normalRes = api.unhideChat('c2');
+    assert.deepEqual(Object.assign({}, normalRes), {
+      ok: true,
+      alreadyVisible: false,
+      persisted: true,
+      appliedInMemory: false,
+      code: null,
+      message: null,
+    });
+    assert.equal(env.doc.querySelectorAll('.zapia-manager-toast.zapia-manager-toast-warning').length, 0);
+    assert.equal(api.getHasUnsaved(), false);
+    const finalPrefs = JSON.parse(env.sandbox.localStorage.getItem('zapia_manager_preferences_v1'));
+    assert.deepEqual(finalPrefs.hiddenChats, []);
+  } finally {
+    env.sandbox.__zapiaManager.dispose();
+  }
+});
+
 test('deleteSelectedChats Retry after clearing selection prompts confirmChatDeletion, respects decline, and blocks on NATIVE_DIALOG_OPEN', async () => {
   const chats = [
     { id: 'c1', threadId: 't1', title: 'Alpha', pinned: false },
@@ -15462,6 +15921,113 @@ test('syncRowWorkingState skips t("rowAction.working") when isWorking is false a
     api.syncRowWorkingState(record, false);
     assert.equal(workingTranslationCalls, 0, 'transitioning back to idle must not evaluate t("rowAction.working")');
     assert.equal(record.statusEl, null);
+  } finally {
+    env.sandbox.__zapiaManager.dispose();
+  }
+});
+
+test('updateBatchProgress and renderManagerPanel keep summary.textContent and lastLocksKey consistent across lock and progress changes', () => {
+  const chats = [
+    { id: 'c1', threadId: 't1', title: 'Alpha Project', pinned: false },
+    { id: 'c2', threadId: 't2', title: 'Beta Notes', pinned: false },
+    { id: 'c3', threadId: 't3', title: 'Alpha Followup', pinned: false },
+  ];
+  const env = bootUserscriptHarness(chats, {
+    transformSource: (src) => src.replace(
+      'dispose: disposeRuntime,',
+      `dispose: disposeRuntime,
+      __panelSyncApi: () => ({
+        renderManagerPanel,
+        updateBatchProgress,
+        panelRenderInputKey,
+        shouldRenderManagerPanel,
+        getPanelShell: () => panelShell,
+        setBatchProgress: (val) => { batchProgress = val; },
+        setChatScanRunning: (val) => { chatScanRunning = val; },
+        setChatActionDepth: (val) => { chatActionDepth = val; },
+        setCopyProgress: (val) => { copyProgress = val; },
+        setSearchQuery: (val) => { catalogueSearchQuery = val; },
+        setMinimized: (val) => { preferences.panel.minimized = val; },
+        setOnlyUnprefixed: (val) => { preferences.view.onlyUnprefixed = val; },
+      }),`,
+    ),
+  });
+
+  try {
+    const api = env.sandbox.__zapiaManager.__panelSyncApi();
+    api.renderManagerPanel();
+    const shell = api.getPanelShell();
+    assert.ok(shell, 'panelShell should be initialized after renderManagerPanel');
+    assert.equal(shell.summary.textContent, '3');
+    assert.equal(shell.lastSummaryText, '3');
+    assert.equal(shell.lastLocksKey, 'false|false|false|false|false|false');
+    assert.equal(api.shouldRenderManagerPanel(), false);
+
+    // Filter down to 2 visible chats; updateBatchProgress must use renderedChats.length (2), not knownChats.length (3)
+    api.setSearchQuery('Alpha');
+    assert.equal(api.shouldRenderManagerPanel(), true);
+    api.renderManagerPanel();
+    assert.equal(shell.renderedChats.length, 2);
+    assert.equal(shell.summary.textContent, '2 of 3');
+    assert.equal(shell.lastSummaryText, '2 of 3');
+
+    // Batch progress updates summary via updateBatchProgress and stays identical on subsequent renderManagerPanel
+    api.setBatchProgress('Prefixing 1/2');
+    api.updateBatchProgress();
+    assert.equal(shell.summary.textContent, 'Prefixing 1/2…');
+    assert.equal(shell.lastSummaryText, 'Prefixing 1/2…');
+    assert.equal(api.shouldRenderManagerPanel(), true);
+    api.renderManagerPanel();
+    assert.equal(shell.summary.textContent, 'Prefixing 1/2…');
+    assert.equal(shell.lastSummaryText, 'Prefixing 1/2…');
+    assert.equal(api.shouldRenderManagerPanel(), false);
+
+    // Clearing batchProgress via updateBatchProgress restores visible/total summary using renderedChats.length
+    api.setBatchProgress('');
+    api.updateBatchProgress();
+    assert.equal(shell.summary.textContent, '2 of 3');
+    assert.equal(shell.lastSummaryText, '2 of 3');
+    api.renderManagerPanel();
+    assert.equal(shell.summary.textContent, '2 of 3');
+    assert.equal(shell.lastSummaryText, '2 of 3');
+
+    // Lock changes trigger dirty-check via panelRenderInputKey and update shell.lastLocksKey on expanded exit path
+    api.setChatActionDepth(1);
+    assert.equal(api.shouldRenderManagerPanel(), true);
+    api.renderManagerPanel();
+    assert.equal(shell.lastLocksKey, 'true|true|true|true|false|false');
+    assert.equal(shell.settingsBtn.disabled, true);
+    assert.equal(api.shouldRenderManagerPanel(), false);
+
+    // Copy progress lock transition on expanded exit path
+    api.setChatActionDepth(0);
+    api.setCopyProgress('1/2');
+    assert.equal(api.shouldRenderManagerPanel(), true);
+    api.renderManagerPanel();
+    assert.equal(shell.lastLocksKey, 'true|true|true|true|false|false');
+    assert.equal(api.shouldRenderManagerPanel(), false);
+
+    // Scan lock transition on minimized exit path keeps lastLocksKey and lastPanelRenderKey consistent
+    api.setCopyProgress('');
+    api.setMinimized(true);
+    api.setChatScanRunning(true);
+    assert.equal(api.shouldRenderManagerPanel(), true);
+    api.renderManagerPanel();
+    assert.equal(shell.lastLocksKey, 'true|true|true|true|false|false');
+    assert.equal(shell.settingsBtn.disabled, true);
+    assert.equal(shell.summary.textContent, 'Loading…');
+    assert.equal(shell.lastSummaryText, 'Loading…');
+    assert.equal(api.shouldRenderManagerPanel(), false);
+
+    // Clearing locks while minimized updates lastLocksKey and summary cleanly
+    api.setChatScanRunning(false);
+    api.setOnlyUnprefixed(false);
+    assert.equal(api.shouldRenderManagerPanel(), true);
+    api.renderManagerPanel();
+    assert.equal(shell.lastLocksKey, 'false|false|false|false|false|false');
+    assert.equal(shell.settingsBtn.disabled, false);
+    assert.equal(shell.summary.textContent, '2 of 3');
+    assert.equal(api.shouldRenderManagerPanel(), false);
   } finally {
     env.sandbox.__zapiaManager.dispose();
   }
