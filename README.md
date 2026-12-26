@@ -126,7 +126,7 @@ ZAPIA_CDP_ENDPOINT=http://127.0.0.1:9333 node scripts/smoke-zapia.mjs
 
 ## Stitch Loop Context
 
-Requires Node.js 20+ and `@google/stitch` (`npm install -g @google/stitch`). Enable Loop with `stitch enable loop`; configure the project workspace with `stitch config set workspace <workspace-id>`. The local `.stitch.json` binding is ignored by Git.
+Requires Node.js 20+ and the `@google/stitch` CLI to be installed globally. Enable Loop with `stitch enable loop`; configure the project workspace with `stitch config set workspace <workspace-id>`. The local `.stitch.json` binding is ignored by Git.
 
 The uploader accepts a JSON payload on standard input, validates it with Stitch's dry-run mode first, and sends nothing unless `--send` is specified.
 
