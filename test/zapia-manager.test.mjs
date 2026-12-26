@@ -1658,7 +1658,7 @@ test('computeControlLocks keeps search, filters, and view options enabled during
   assert.equal(duringScan.refreshLocked, true);
   assert.equal(duringScan.mutatingLocked, true);
   assert.equal(duringScan.rowActionLocked, true);
-  assert.equal(duringScan.copyLocked, false);
+  assert.equal(duringScan.copyLocked, true);
 
   const duringCopy = manager.computeControlLocks({
     chatScanRunning: false,
@@ -11485,9 +11485,11 @@ test('Settings dialog hidden-chat restore falls back in memory, removes row, shi
       const alertNode = dialog.querySelector('.zapia-manager-dialog-alert');
       assert.equal(alertNode?.textContent.trim() ?? '', '', 'error alert should remain empty for session-only fallback');
 
-      const warnToasts = [...env.doc.querySelectorAll('.zapia-manager-toast.zapia-manager-toast-warning')];
-      assert.equal(warnToasts.length, 1);
-      assert.match(warnToasts[0].textContent, /Restored "Alpha" for this session only because browser storage is full\./);
+      const actionsNode = dialog.querySelector('[data-zapia-manager-live-actions]');
+      assert.ok(actionsNode, 'modal live actions container should exist');
+      assert.equal(actionsNode.hidden, false);
+      assert.equal(actionsNode.querySelectorAll('.zapia-manager-toast-action').length, 1);
+      assert.equal(env.doc.querySelectorAll('.zapia-manager-toast.zapia-manager-toast-warning').length, 0, 'actionable warning must route into open modal dialog instead of behind it');
     } finally {
       env.sandbox.localStorage.setItem = origSetItem;
     }
@@ -15027,12 +15029,13 @@ test('unhideChat routes through applyPreferenceUpdate for Settings restore, Retr
     const statusNode = dialog.querySelector('.zapia-manager-dialog-status');
     assert.match(statusNode.textContent, /Restored "Alpha Chat" for this session only because browser storage is full\./);
 
-    const warnToast = env.doc.querySelector('.zapia-manager-toast.zapia-manager-toast-warning');
-    assert.ok(warnToast, 'session-only restore warning toast must appear');
-    assert.match(warnToast.textContent, /Restored "Alpha Chat" for this session only because browser storage is full\./);
-    const clearBackupAction = [...warnToast.querySelectorAll('.zapia-manager-toast-action')]
+    assert.equal(env.doc.querySelector('.zapia-manager-toast.zapia-manager-toast-warning'), null, 'actionable warning toast must route into open Settings dialog instead of toastContainer');
+    const actionsNode = dialog.querySelector('[data-zapia-manager-live-actions]');
+    assert.ok(actionsNode, 'modal live actions container must exist');
+    assert.equal(actionsNode.hidden, false);
+    const clearBackupAction = [...actionsNode.querySelectorAll('.zapia-manager-toast-action')]
       .find((b) => b.textContent === 'Clear backup & retry');
-    assert.ok(clearBackupAction, 'warning toast must expose Clear backup & retry action when backup exists');
+    assert.ok(clearBackupAction, 'modal warning must expose Clear backup & retry action when backup exists');
 
     // Close settings dialog before continuing.
     dialog.close();
@@ -16496,7 +16499,7 @@ test('updateBatchProgress and renderManagerPanel keep summary.textContent and la
     api.setChatScanRunning(true);
     assert.equal(api.shouldRenderManagerPanel(), true);
     api.renderManagerPanel();
-    assert.equal(shell.lastLocksKey, 'true|true|true|false|false|false');
+    assert.equal(shell.lastLocksKey, 'true|true|true|true|false|false');
     assert.equal(shell.settingsBtn.disabled, true);
     assert.equal(shell.summary.textContent, 'Loading…');
     assert.equal(shell.lastSummaryText, 'Loading…');
@@ -16511,6 +16514,323 @@ test('updateBatchProgress and renderManagerPanel keep summary.textContent and la
     assert.equal(shell.settingsBtn.disabled, false);
     assert.equal(shell.summary.textContent, '2 of 3');
     assert.equal(api.shouldRenderManagerPanel(), false);
+  } finally {
+    env.sandbox.__zapiaManager.dispose();
+  }
+});
+
+test('copySelectedChatsContext guards against concurrent scans and row actions while locking copyContextBtn during scans', async () => {
+  const chats = [
+    { id: 'chat-0', threadId: 'thread-0', title: 'Alpha', pinned: false },
+    { id: 'chat-1', threadId: 'thread-1', title: 'Beta', pinned: false },
+  ];
+  let messageFetches = 0;
+  let resolveScanFetch = null;
+  let scanBlocked = false;
+
+  const env = bootUserscriptHarness(chats, {
+    transformSource: (src) => src.replace(
+      'dispose: disposeRuntime,',
+      `dispose: disposeRuntime,
+      __copyGuardApi: () => ({
+        copySelectedChatsContext,
+        runChatAction,
+      }),`,
+    ),
+    fetchImpl: async (url) => {
+      const urlStr = String(url);
+      if (urlStr.includes('/messages')) {
+        messageFetches += 1;
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({ messages: [{ role: 'user', content: 'hi' }], has_more: false }),
+          clone() { return this; },
+        };
+      }
+      if (scanBlocked && urlStr.includes('/threads')) {
+        await new Promise((resolve) => { resolveScanFetch = resolve; });
+      }
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({ threads: [], threads_pinned: [], has_more: false }),
+        clone() { return this; },
+      };
+    },
+  });
+
+  try {
+    await env.sandbox.fetch('https://app.zapia.com/api/v1/threads?contact_number=1&device_id=2&user_email=a@b.c&auth_token=tok');
+    const panel = env.doc.querySelector('[data-zapia-manager-panel]');
+    const cb = panel.querySelector('.zapia-manager-chat-option input[type="checkbox"]');
+    cb.checked = true;
+    cb.dispatchEvent({ type: 'click', bubbles: true });
+
+    const copyBtn = panel.querySelector('.zapia-manager-copy-context');
+    const refreshBtn = panel.querySelector('.zapia-manager-refresh');
+    const api = env.sandbox.__zapiaManager.__copyGuardApi();
+
+    // 1. Start a manual refresh scan and verify copyContextBtn is locked and copySelectedChatsContext returns early.
+    scanBlocked = true;
+    refreshBtn.dispatchEvent({ type: 'click', bubbles: true });
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    assert.equal(copyBtn.disabled, true, 'copyContextBtn must be disabled while chatScanRunning is true');
+
+    await api.copySelectedChatsContext();
+    assert.equal(messageFetches, 0, 'copySelectedChatsContext must return early while chatScanRunning is true');
+
+    scanBlocked = false;
+    resolveScanFetch?.();
+    await new Promise((resolve) => setTimeout(resolve, 25));
+    assert.equal(copyBtn.disabled, false, 'copyContextBtn must unlock after scan completes');
+
+    // 2. Start a row action (chatActionDepth > 0) and verify copySelectedChatsContext returns early.
+    let resolveRowAction = null;
+    const actionPromise = api.runChatAction(
+      () => new Promise((resolve) => { resolveRowAction = resolve; }),
+      { refresh: false, chatId: 'chat-0', label: 'Working…' },
+    );
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    assert.equal(copyBtn.disabled, true, 'copyContextBtn must be disabled while chatActionDepth > 0');
+
+    await api.copySelectedChatsContext();
+    assert.equal(messageFetches, 0, 'copySelectedChatsContext must return early while chatActionDepth > 0');
+
+    resolveRowAction?.();
+    await actionPromise;
+    assert.equal(copyBtn.disabled, false, 'copyContextBtn must unlock after row action completes');
+  } finally {
+    env.sandbox.__zapiaManager.dispose();
+  }
+});
+
+test('copySelectedChatsContext immediately locks panel controls on batch and single-row copy start and unlocks on exit', async () => {
+  const chats = [
+    { id: 'chat-0', threadId: 'thread-0', title: 'Alpha', pinned: false },
+    { id: 'chat-1', threadId: 'thread-1', title: 'Beta', pinned: false },
+    { id: 'chat-2', threadId: 'thread-2', title: 'Gamma', pinned: false },
+  ];
+  const pendingResolvers = [];
+
+  const env = bootUserscriptHarness(chats, {
+    fetchImpl: async (url) => {
+      const urlStr = String(url);
+      if (urlStr.includes('/messages')) {
+        await new Promise((resolve) => { pendingResolvers.push(resolve); });
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({ messages: [{ role: 'user', content: 'hello' }], has_more: false }),
+          clone() { return this; },
+        };
+      }
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({ threads: [], threads_pinned: [], has_more: false }),
+        clone() { return this; },
+      };
+    },
+  });
+
+  try {
+    await env.sandbox.fetch('https://app.zapia.com/api/v1/threads?contact_number=1&device_id=2&user_email=a@b.c&auth_token=tok');
+    const panel = env.doc.querySelector('[data-zapia-manager-panel]');
+    const settingsBtn = panel.querySelector('.zapia-manager-settings-trigger');
+    const refreshBtn = panel.querySelector('.zapia-manager-refresh');
+    const searchInput = panel.querySelector('.zapia-manager-search-input');
+    const selectAllCheckbox = panel.querySelector('.zapia-manager-select-all input[type="checkbox"]');
+    const rowCheckboxes = () => [...panel.querySelectorAll('.zapia-manager-chat-option input[type="checkbox"]')];
+    const rowOpenButtons = () => [...panel.querySelectorAll('.zapia-manager-chat-title')];
+    const rowMenuButtons = () => [...panel.querySelectorAll('.zapia-manager-chat-menu')];
+
+    // 1. Batch copy: select two chats and click Copy context.
+    rowCheckboxes()[0].checked = true;
+    rowCheckboxes()[0].dispatchEvent({ type: 'click', bubbles: true });
+    rowCheckboxes()[1].checked = true;
+    rowCheckboxes()[1].dispatchEvent({ type: 'click', bubbles: true });
+
+    const copyBtn = panel.querySelector('.zapia-manager-copy-context');
+    const batchActionButtons = () => [...panel.querySelectorAll('.zapia-manager-panel-actions button')];
+    assert.ok(batchActionButtons().length >= 5, 'expected batch action buttons');
+    copyBtn.dispatchEvent({ type: 'click', bubbles: true });
+
+    // Immediately locked before any syncLoop tick.
+    assert.equal(copyBtn.disabled, true);
+    assert.equal(batchActionButtons().every((el) => el.disabled), true);
+    assert.equal(settingsBtn.disabled, true);
+    assert.equal(refreshBtn.disabled, true);
+    assert.equal(selectAllCheckbox.disabled, true);
+    assert.equal(rowCheckboxes().every((el) => el.disabled), true);
+    assert.equal(rowOpenButtons().every((el) => el.disabled), true);
+    assert.equal(rowMenuButtons().every((el) => el.disabled), true);
+    assert.equal(searchInput.disabled, false, 'search input must remain enabled during copy');
+
+    while (pendingResolvers.length) pendingResolvers.shift()();
+    await new Promise((resolve) => setTimeout(resolve, 25));
+
+    // Immediately unlocked on exit.
+    assert.equal(copyBtn.disabled, false);
+    assert.equal(batchActionButtons().every((el) => !el.disabled), true);
+    assert.equal(settingsBtn.disabled, false);
+    assert.equal(refreshBtn.disabled, false);
+    assert.equal(selectAllCheckbox.disabled, false);
+    assert.equal(rowCheckboxes().every((el) => !el.disabled), true);
+    assert.equal(rowOpenButtons().every((el) => !el.disabled), true);
+    assert.equal(rowMenuButtons().every((el) => !el.disabled), true);
+
+    // 2. Single-row copy from openRowMenu with no selected chats.
+    const clearBtn = panel.querySelector('[data-focus-key="batch:clear"]');
+    assert.ok(clearBtn, 'expected Clear button in batch actions');
+    clearBtn.dispatchEvent({ type: 'click', bubbles: true });
+    assert.equal(panel.querySelector('.zapia-manager-copy-context'), null, 'copyContextBtn stays hidden with no selection');
+
+    rowMenuButtons()[0].dispatchEvent({ type: 'click', bubbles: true });
+    const menuItems = [...env.doc.querySelectorAll('[role="menuitem"]')];
+    const copyMenuItem = menuItems.find((item) => item.textContent === 'Copy context');
+    assert.ok(copyMenuItem, 'expected Copy context item in row menu');
+
+    copyMenuItem.dispatchEvent({ type: 'click', bubbles: true });
+
+    // Immediately locked even though copyContextBtn stays hidden.
+    assert.equal(panel.querySelector('.zapia-manager-copy-context'), null, 'copyContextBtn must remain hidden on single-row copy');
+    assert.equal(settingsBtn.disabled, true);
+    assert.equal(refreshBtn.disabled, true);
+    assert.equal(selectAllCheckbox.disabled, true);
+    assert.equal(rowCheckboxes().every((el) => el.disabled), true);
+    assert.equal(rowOpenButtons().every((el) => el.disabled), true);
+    assert.equal(rowMenuButtons().every((el) => el.disabled), true);
+    assert.equal(searchInput.disabled, false);
+
+    while (pendingResolvers.length) pendingResolvers.shift()();
+    await new Promise((resolve) => setTimeout(resolve, 25));
+
+    assert.equal(settingsBtn.disabled, false);
+    assert.equal(refreshBtn.disabled, false);
+    assert.equal(selectAllCheckbox.disabled, false);
+    assert.equal(rowCheckboxes().every((el) => !el.disabled), true);
+    assert.equal(rowOpenButtons().every((el) => !el.disabled), true);
+    assert.equal(rowMenuButtons().every((el) => !el.disabled), true);
+  } finally {
+    env.sandbox.__zapiaManager.dispose();
+  }
+});
+
+test('copySelectedChatsContext routes actionable failure toasts into open showContextDialog, copies diagnostic in dialog container, and closes dialog on Retry failed', async () => {
+  const chats = [
+    { id: 'chat-0', threadId: 'thread-0', title: 'Alpha', pinned: false },
+    { id: 'chat-1', threadId: 'thread-1', title: 'Beta', pinned: false },
+  ];
+  let failBeta = true;
+  let clipboardRejects = true;
+  const fetchedThreads = [];
+  const clipboardWrites = [];
+  const execCopyParents = [];
+  const execCopiedValues = [];
+
+  const env = bootUserscriptHarness(chats, {
+    fetchImpl: async (url) => {
+      const urlStr = String(url);
+      if (urlStr.includes('/messages')) {
+        const match = urlStr.match(/\/threads\/([^/]+)\/messages/);
+        const threadId = match[1];
+        fetchedThreads.push(threadId);
+        if (threadId === 'thread-1' && failBeta) {
+          return { ok: false, status: 500, json: async () => ({}), clone() { return this; } };
+        }
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            messages: [{ message_id: `m-${threadId}`, sequence: 1, role: 'user', message_type: 'TEXT', content: `Body ${threadId}` }],
+            has_more: false,
+          }),
+          clone() { return this; },
+        };
+      }
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({ threads: [], threads_pinned: [], has_more: false }),
+        clone() { return this; },
+      };
+    },
+  });
+
+  try {
+    env.sandbox.navigator.clipboard.writeText = async (text) => {
+      if (clipboardRejects) throw new Error('Clipboard blocked');
+      clipboardWrites.push(text);
+    };
+    env.doc.execCommand = (cmd) => {
+      if (cmd !== 'copy') return false;
+      const openDialog = env.doc.querySelector('dialog[open].zapia-manager-context-dialog');
+      const hiddenTextarea = openDialog?.querySelector('textarea[aria-hidden="true"]') ?? null;
+      execCopyParents.push(hiddenTextarea?.parentNode ?? null);
+      if (hiddenTextarea) execCopiedValues.push(hiddenTextarea.value);
+      return Boolean(hiddenTextarea);
+    };
+
+    await env.sandbox.fetch('https://app.zapia.com/api/v1/threads?contact_number=1&device_id=2&user_email=a@b.c&auth_token=tok');
+    const panel = env.doc.querySelector('[data-zapia-manager-panel]');
+    for (const cb of panel.querySelectorAll('.zapia-manager-chat-option input[type="checkbox"]')) {
+      cb.checked = true;
+      cb.dispatchEvent({ type: 'click', bubbles: true });
+    }
+
+    const copyBtn = panel.querySelector('.zapia-manager-copy-context');
+    copyBtn.dispatchEvent({ type: 'click', bubbles: true });
+    await new Promise((resolve) => setTimeout(resolve, 40));
+
+    // Context dialog is open and hosts the actionable warning toast instead of toastContainer.
+    const contextDialog = env.doc.querySelector('dialog[open].zapia-manager-context-dialog');
+    assert.ok(contextDialog, 'expected showContextDialog to open when clipboard write fails');
+    assert.equal(env.doc.querySelector('.zapia-manager-toast-container .zapia-manager-toast-warning'), null, 'actionable toast must not render behind modal in toastContainer');
+
+    const statusNode = contextDialog.querySelector('[data-zapia-manager-live-status]');
+    const actionsNode = contextDialog.querySelector('[data-zapia-manager-live-actions]');
+    assert.match(statusNode.textContent, /Prepared 1 chat, 1 message/);
+    assert.match(statusNode.textContent, /"Beta"/);
+    assert.equal(actionsNode.hidden, false);
+    const modalActions = actionsNode.querySelectorAll('.zapia-manager-toast-action');
+    assert.equal(modalActions.length, 2);
+    assert.equal(modalActions[0].textContent, 'Retry failed');
+    assert.equal(modalActions[1].textContent, 'Copy diagnostic');
+
+    // Click Copy diagnostic inside the open modal dialog: uses openDialog as container and clears stale inline buttons.
+    modalActions[1].dispatchEvent({ type: 'click', bubbles: true, preventDefault() {}, stopPropagation() {} });
+    await new Promise((resolve) => setTimeout(resolve, 25));
+
+    assert.equal(execCopyParents.length, 1);
+    assert.equal(execCopyParents[0], contextDialog, 'writeClipboardText fallback textarea must mount inside open dialog');
+    const diagnostic = JSON.parse(execCopiedValues[0]);
+    assert.deepEqual(diagnostic.counts, { selected: 2, copied: 1, failed: 1, missing: 0, messages: 1 });
+    assert.match(statusNode.textContent, /Copied diagnostic report to clipboard\./);
+    assert.equal(actionsNode.children.length, 0, 'follow-up status must clear stale inline action buttons');
+    assert.equal(actionsNode.hidden, true);
+
+    // Close dialog, trigger another partial failure with clipboard blocked, then click Retry failed inside modal.
+    contextDialog.close();
+    fetchedThreads.length = 0;
+    copyBtn.dispatchEvent({ type: 'click', bubbles: true });
+    await new Promise((resolve) => setTimeout(resolve, 40));
+
+    const secondDialog = env.doc.querySelector('dialog[open].zapia-manager-context-dialog');
+    assert.ok(secondDialog);
+    const retryBtn = secondDialog.querySelector('[data-zapia-manager-live-actions] .zapia-manager-toast-action');
+    assert.equal(retryBtn.textContent, 'Retry failed');
+
+    failBeta = false;
+    clipboardRejects = false;
+    fetchedThreads.length = 0;
+    retryBtn.dispatchEvent({ type: 'click', bubbles: true, preventDefault() {}, stopPropagation() {} });
+    await new Promise((resolve) => setTimeout(resolve, 40));
+
+    assert.equal(env.doc.querySelector('dialog[open].zapia-manager-context-dialog'), null, 'Retry failed must close open context dialog');
+    assert.deepEqual(fetchedThreads, ['thread-1'], 'Retry failed must retry only failed chats');
+    assert.equal(clipboardWrites.length, 1);
+    assert.match(clipboardWrites[0], /# Beta[\s\S]*Body thread-1/);
   } finally {
     env.sandbox.__zapiaManager.dispose();
   }
