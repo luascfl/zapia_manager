@@ -2,7 +2,7 @@
 // @name         Zapia Manager
 // @name:pt-BR   Zapia Manager
 // @namespace    https://github.com/luascfl/userscripts
-// @version      0.5.99
+// @version      0.5.100
 // @description  Enhance Zapia's sidebar with a searchable chat catalogue, filters, selection, native actions and configurable shortcuts.
 // @description:pt-BR Melhora a barra lateral do Zapia com catálogo pesquisável de conversas, filtros, seleção, ações nativas e atalhos configuráveis.
 // @updateURL    https://raw.githubusercontent.com/luascfl/zapia_manager/main/zapia-manager.user.js
@@ -19,7 +19,7 @@
 (() => {
   'use strict';
 
-  const SCRIPT_VERSION = '0.5.99';
+  const SCRIPT_VERSION = '0.5.100';
 
   const DEFAULT_PREFERENCES = Object.freeze({
     locale: 'en',
