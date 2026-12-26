@@ -15466,3 +15466,159 @@ test('syncRowWorkingState skips t("rowAction.working") when isWorking is false a
     env.sandbox.__zapiaManager.dispose();
   }
 });
+
+test('inspectStaleThreadBackup returns canonical 7-field invalid backup across all 4 failure branches and keeps helpers private', () => {
+  assert.equal('createInvalidStaleThreadBackup' in manager, false);
+  assert.equal('idbWriteTransaction' in manager, false);
+
+  // Branch 1: storage.getItem throws
+  const throwingStorage = {
+    getItem() {
+      throw new Error('SecurityError');
+    },
+  };
+  assert.deepEqual(manager.inspectStaleThreadBackup(throwingStorage), {
+    exists: true,
+    valid: false,
+    savedAt: null,
+    entryCount: 0,
+    byteSize: 0,
+    entries: [],
+    error: 'The stored stale-cache backup could not be read.',
+  });
+
+  const makeStorage = (raw) => ({
+    getItem: () => raw,
+  });
+
+  // Branch 2: malformed payload structure (e.g. non-array entries)
+  const malformedPayload = JSON.stringify({ savedAt: '2026-12-20T15:30:00.000Z', entries: 'not-an-array' });
+  assert.deepEqual(manager.inspectStaleThreadBackup(makeStorage(malformedPayload)), {
+    exists: true,
+    valid: false,
+    savedAt: null,
+    entryCount: 0,
+    byteSize: new TextEncoder().encode(malformedPayload).byteLength,
+    entries: [],
+    error: 'The stored stale-cache backup is corrupted or unreadable.',
+  });
+
+  // Branch 3: invalid chat entry record
+  const invalidEntryPayload = JSON.stringify({
+    savedAt: '2026-12-20T15:30:00.000Z',
+    entries: [{ id: '', base64: 'AQID' }],
+  });
+  assert.deepEqual(manager.inspectStaleThreadBackup(makeStorage(invalidEntryPayload)), {
+    exists: true,
+    valid: false,
+    savedAt: null,
+    entryCount: 0,
+    byteSize: new TextEncoder().encode(invalidEntryPayload).byteLength,
+    entries: [],
+    error: 'The stored stale-cache backup contains invalid chat records.',
+  });
+
+  // Branch 4: JSON.parse failure
+  const brokenJson = '{not valid json';
+  assert.deepEqual(manager.inspectStaleThreadBackup(makeStorage(brokenJson)), {
+    exists: true,
+    valid: false,
+    savedAt: null,
+    entryCount: 0,
+    byteSize: new TextEncoder().encode(brokenJson).byteLength,
+    entries: [],
+    error: 'The stored stale-cache backup is corrupted or unreadable.',
+  });
+});
+
+test('readwrite transaction error and abort paths preserve fallback messages for restore and tx.error for remove', async () => {
+  const createControlledWriteDb = ({ event, txError = null }) => {
+    const data = new Map([['thread-1', new Uint8Array([1, 2, 3])]]);
+    return {
+      transaction(storeName, mode) {
+        assert.equal(storeName, 'box');
+        if (mode === 'readonly') {
+          return {
+            objectStore() {
+              return {
+                get(key) {
+                  const req = { result: undefined, error: null, onsuccess: null, onerror: null };
+                  queueMicrotask(() => {
+                    req.result = data.get(key);
+                    req.onsuccess?.();
+                  });
+                  return req;
+                },
+              };
+            },
+          };
+        }
+        assert.equal(mode, 'readwrite');
+        const tx = {
+          oncomplete: null,
+          onerror: null,
+          onabort: null,
+          error: null,
+          objectStore() {
+            return {
+              put() {},
+              delete() {},
+            };
+          },
+        };
+        queueMicrotask(() => {
+          tx.error = txError;
+          tx[event]?.();
+        });
+        return tx;
+      },
+    };
+  };
+
+  const validBackup = JSON.stringify({
+    savedAt: '2026-12-20T15:30:00.000Z',
+    entries: [{ id: 'thread-1', base64: manager.bytesToBase64(new Uint8Array([1, 2, 3])) }],
+  });
+
+  // restoreStaleThreadsToCacheWithDb: fallback Error on onerror when tx.error is null
+  const storeErr = new Map([[manager.STALE_BACKUP_KEY, validBackup]]);
+  const storageErr = {
+    getItem: (k) => (storeErr.has(k) ? storeErr.get(k) : null),
+    removeItem: (k) => storeErr.delete(k),
+  };
+  await assert.rejects(
+    () => manager.restoreStaleThreadsToCacheWithDb(createControlledWriteDb({ event: 'onerror', txError: null }), { storage: storageErr }),
+    /Failed to restore backup into Zapia cache\./,
+  );
+  assert.equal(storeErr.has(manager.STALE_BACKUP_KEY), true);
+
+  // restoreStaleThreadsToCacheWithDb: fallback Error on onabort when tx.error is null
+  const storeAbort = new Map([[manager.STALE_BACKUP_KEY, validBackup]]);
+  const storageAbort = {
+    getItem: (k) => (storeAbort.has(k) ? storeAbort.get(k) : null),
+    removeItem: (k) => storeAbort.delete(k),
+  };
+  await assert.rejects(
+    () => manager.restoreStaleThreadsToCacheWithDb(createControlledWriteDb({ event: 'onabort', txError: null }), { storage: storageAbort }),
+    /Backup restore transaction was aborted\./,
+  );
+  assert.equal(storeAbort.has(manager.STALE_BACKUP_KEY), true);
+
+  // removeStaleThreadsFromCacheWithDb: rejects with tx.error on onerror and onabort
+  const deleteErr = new Error('IDB delete failed');
+  await assert.rejects(
+    () => manager.removeStaleThreadsFromCacheWithDb(createControlledWriteDb({ event: 'onerror', txError: deleteErr }), ['thread-1'], {
+      storage: { setItem() {} },
+    }),
+    (err) => err === deleteErr,
+  );
+
+  const abortErr = new Error('IDB delete aborted');
+  await assert.rejects(
+    () => manager.removeStaleThreadsFromCacheWithDb(createControlledWriteDb({ event: 'onabort', txError: abortErr }), ['thread-1'], {
+      storage: { setItem() {} },
+    }),
+    (err) => err === abortErr,
+  );
+});
+
