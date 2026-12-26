@@ -15466,3 +15466,339 @@ test('syncRowWorkingState skips t("rowAction.working") when isWorking is false a
     env.sandbox.__zapiaManager.dispose();
   }
 });
+
+test('runChatAction localizes row working badge and fallback banner in pt-BR and en, including mid-action locale switch', async () => {
+  const chats = [
+    { id: 'c1', threadId: 't1', title: 'Planejamento', pinned: false },
+  ];
+  const env = bootUserscriptHarness(chats, {
+    setupDom(doc) {
+      doc.documentElement.setAttribute('lang', 'pt-BR');
+    },
+    initialLocalStorage: {
+      zapia_manager_preferences_v1: JSON.stringify({
+        locale: 'pt-BR',
+        prefixes: ['✔', '🟡'],
+        shortcuts: {
+          'prefix-check': { altKey: true, shiftKey: false, ctrlKey: false, metaKey: false, code: 'KeyC' },
+          'prefix-yellow': { altKey: true, shiftKey: false, ctrlKey: false, metaKey: false, code: 'KeyY' },
+          delete: { altKey: true, shiftKey: false, ctrlKey: false, metaKey: false, code: 'KeyX' },
+        },
+      }),
+    },
+    transformSource: (src) => src.replace(
+      'window.__zapiaManager = Object.freeze({',
+      `window.__rowActionLocaleTest = {
+        runChatAction,
+        renderManagerPanel,
+        setLocale: (locale) => {
+          preferences = { ...preferences, locale };
+          renderManagerPanel();
+        },
+      };
+      window.__zapiaManager = Object.freeze({`,
+    ),
+  });
+
+  try {
+    const panel = env.doc.querySelector('[data-zapia-manager-panel]');
+    const progressBanner = panel.querySelector('.zapia-manager-progress-banner');
+    const progressText = panel.querySelector('.zapia-manager-progress-text');
+    const hooks = env.sandbox.__rowActionLocaleTest;
+
+    // 1. pt-BR: chatId only (fallback label) + mid-action switch to en
+    let releasePt = null;
+    let startedPtResolve = null;
+    const startedPt = new Promise((resolve) => { startedPtResolve = resolve; });
+    const ptPromise = hooks.runChatAction(async () => {
+      startedPtResolve();
+      await new Promise((resolve) => { releasePt = resolve; });
+    }, { refresh: false, chatId: 'c1' });
+
+    const findRow = (id) => [...panel.querySelectorAll('.zapia-manager-chat-option')]
+      .find((el) => el.dataset.chatId === id);
+
+    try {
+      await startedPt;
+      assert.equal(progressBanner.hidden, false);
+      assert.equal(progressText.textContent, 'Processando…');
+      const rowPt = findRow('c1');
+      assert.ok(rowPt);
+      assert.ok(rowPt.classList.contains('is-working'));
+      assert.equal(rowPt.querySelector('.zapia-manager-row-status')?.textContent, 'Processando…');
+
+      // Switch locale mid-action: row badge resolves t('rowAction.working') at render time
+      hooks.setLocale('en');
+      assert.equal(rowPt.querySelector('.zapia-manager-row-status')?.textContent, 'Working…');
+    } finally {
+      releasePt?.();
+      await ptPromise;
+    }
+
+    const rowAfterPt = findRow('c1');
+    assert.equal(progressBanner.hidden, true);
+    assert.equal(rowAfterPt.classList.contains('is-working'), false);
+    assert.equal(rowAfterPt.querySelector('.zapia-manager-row-status'), null);
+
+    // 2. en: chatId only (fallback label)
+    let releaseEn = null;
+    let startedEnResolve = null;
+    const startedEn = new Promise((resolve) => { startedEnResolve = resolve; });
+    const enPromise = hooks.runChatAction(async () => {
+      startedEnResolve();
+      await new Promise((resolve) => { releaseEn = resolve; });
+    }, { refresh: false, chatId: 'c1' });
+
+    try {
+      await startedEn;
+      assert.equal(progressBanner.hidden, false);
+      assert.equal(progressText.textContent, 'Working…');
+      const rowEn = findRow('c1');
+      assert.ok(rowEn);
+      assert.ok(rowEn.classList.contains('is-working'));
+      assert.equal(rowEn.querySelector('.zapia-manager-row-status')?.textContent, 'Working…');
+    } finally {
+      releaseEn?.();
+      await enPromise;
+    }
+  } finally {
+    env.sandbox.__zapiaManager.dispose();
+  }
+});
+
+test('mutating call sites (removePrefixItem, attemptUnavailableChatDelete, runCurrentChatShortcut, applyChatIdButtonPlan) emit localized progress feedback', async () => {
+  const chats = [
+    { id: 'c1', threadId: 't1', title: '✔ Sprint Review', pinned: false },
+  ];
+  const env = bootUserscriptHarness(chats, {
+    setupDom(doc) {
+      doc.documentElement.setAttribute('lang', 'pt-BR');
+    },
+    initialLocalStorage: {
+      zapia_manager_preferences_v1: JSON.stringify({
+        locale: 'pt-BR',
+        prefixes: ['✔', '🟡'],
+        shortcuts: {
+          'prefix-check': { altKey: true, shiftKey: false, ctrlKey: false, metaKey: false, code: 'KeyC' },
+          'prefix-yellow': { altKey: true, shiftKey: false, ctrlKey: false, metaKey: false, code: 'KeyY' },
+          delete: { altKey: true, shiftKey: false, ctrlKey: false, metaKey: false, code: 'KeyX' },
+        },
+      }),
+    },
+    transformSource: (src) => src
+      .replace(
+        'await rediscoverAndRemovePrefix(chat.id);',
+        'if (window.__pauseHook) { await window.__pauseHook("removePrefix", chat.id); return; } await rediscoverAndRemovePrefix(chat.id);',
+      )
+      .replace(
+        'const row = await findChatRow(chat.id);',
+        'if (window.__pauseHook) { await window.__pauseHook("unavailableDelete", chat.id); return; } const row = await findChatRow(chat.id);',
+      )
+      .replace(
+        'const confirmed = await confirmChatDeletion([currentTitle || t(\'shortcut.deleteCurrentFallback\')]);',
+        'const confirmed = window.__autoConfirmDelete ? true : await confirmChatDeletion([currentTitle || t(\'shortcut.deleteCurrentFallback\')]);',
+      )
+      .replace(
+        'await applyPrefix(\n            null,\n            `${preferences.prefixes[0]} `,\n          );',
+        'if (window.__pauseHook) { await window.__pauseHook("prefix-check"); return; } await applyPrefix(null, `${preferences.prefixes[0]} `);',
+      )
+      .replace(
+        'await applyPrefix(\n            null,\n            `${preferences.prefixes[1]} `,\n          );',
+        'if (window.__pauseHook) { await window.__pauseHook("prefix-yellow"); return; } await applyPrefix(null, `${preferences.prefixes[1]} `);',
+      )
+      .replace(
+        'await deleteChat(null, currentTitle);',
+        'if (window.__pauseHook) { await window.__pauseHook("delete"); return; } await deleteChat(null, currentTitle);',
+      )
+      .replace(
+        'applyRename(null, (current) => (kind === \'title\'',
+        '(window.__pauseHook ? window.__pauseHook("renameSuggestion", kind, value) : applyRename(null, (current) => (kind === \'title\'',
+      )
+      .replace(
+        ': withChatId(current, value))), {',
+        ': withChatId(current, value)))), {',
+      )
+      .replace(
+        'window.__zapiaManager = Object.freeze({',
+        `window.__callSiteTest = {
+          openRowMenu,
+          attemptUnavailableChatDelete,
+          runCurrentChatShortcut,
+          applyChatIdButtonPlan,
+          setActiveCatalogueId: (id) => { activeCatalogueId = id; },
+          setLocale: (locale) => {
+            preferences = { ...preferences, locale };
+            renderManagerPanel();
+          },
+          getActiveRowAction: () => activeRowAction,
+        };
+        window.__zapiaManager = Object.freeze({`,
+      ),
+  });
+
+  const clickEl = (el) => el.dispatchEvent({
+    type: 'click',
+    bubbles: true,
+    preventDefault() {},
+    stopPropagation() {},
+  });
+
+  const findRow = (panel, id) => [...panel.querySelectorAll('.zapia-manager-chat-option')]
+    .find((el) => el.dataset.chatId === id);
+
+  const captureWhilePaused = async (trigger) => {
+    let release = null;
+    let startedResolve = null;
+    const started = new Promise((resolve) => { startedResolve = resolve; });
+    env.sandbox.__pauseHook = async () => {
+      startedResolve();
+      await new Promise((resolve) => { release = resolve; });
+    };
+    const promise = Promise.resolve().then(trigger);
+    try {
+      await started;
+      const panel = env.doc.querySelector('[data-zapia-manager-panel]');
+      const progressBanner = panel.querySelector('.zapia-manager-progress-banner');
+      const progressText = panel.querySelector('.zapia-manager-progress-text');
+      const row = findRow(panel, 'c1');
+      return {
+        hidden: progressBanner.hidden,
+        text: progressText.textContent,
+        rowWorking: Boolean(row?.classList.contains('is-working')),
+        rowStatus: row?.querySelector('.zapia-manager-row-status')?.textContent ?? null,
+        activeRowAction: env.sandbox.__callSiteTest.getActiveRowAction(),
+      };
+    } finally {
+      release?.();
+      await promise;
+      await new Promise((resolve) => setImmediate(resolve));
+    }
+  };
+
+  try {
+    const hooks = env.sandbox.__callSiteTest;
+    env.sandbox.__autoConfirmDelete = true;
+
+    // 1. removePrefixItem (pt-BR)
+    const panel = env.doc.querySelector('[data-zapia-manager-panel]');
+    const menuTrigger = findRow(panel, 'c1').querySelector('.zapia-manager-chat-menu');
+    assert.ok(menuTrigger);
+    hooks.openRowMenu(menuTrigger, chats[0]);
+    const removePrefixPt = [...env.doc.querySelectorAll('[role="menuitem"]')]
+      .find((item) => item.textContent === 'Remover prefixo');
+    assert.ok(removePrefixPt);
+    const removePrefixPtSnap = await captureWhilePaused(() => { clickEl(removePrefixPt); });
+    assert.equal(removePrefixPtSnap.hidden, false);
+    assert.equal(removePrefixPtSnap.text, 'Removendo prefixo de "✔ Sprint Review"…');
+    assert.equal(removePrefixPtSnap.rowWorking, true);
+    assert.equal(removePrefixPtSnap.rowStatus, 'Processando…');
+
+    // 2. attemptUnavailableChatDelete (pt-BR)
+    const unavailPtSnap = await captureWhilePaused(() => hooks.attemptUnavailableChatDelete(chats[0]));
+    assert.equal(unavailPtSnap.hidden, false);
+    assert.equal(unavailPtSnap.text, 'Excluindo "✔ Sprint Review"…');
+    assert.equal(unavailPtSnap.rowWorking, true);
+    assert.equal(unavailPtSnap.rowStatus, 'Processando…');
+
+    // 3. runCurrentChatShortcut (pt-BR with activeCatalogueId)
+    hooks.setActiveCatalogueId('c1');
+    const shortcutPrefixSnap = await captureWhilePaused(() => hooks.runCurrentChatShortcut('prefix-check'));
+    assert.equal(shortcutPrefixSnap.hidden, false);
+    assert.equal(shortcutPrefixSnap.text, 'Prefixando "✔ Sprint Review"…');
+    assert.equal(shortcutPrefixSnap.rowWorking, true);
+    assert.equal(shortcutPrefixSnap.rowStatus, 'Processando…');
+
+    const shortcutYellowSnap = await captureWhilePaused(() => hooks.runCurrentChatShortcut('prefix-yellow'));
+    assert.equal(shortcutYellowSnap.text, 'Prefixando "✔ Sprint Review"…');
+    assert.equal(shortcutYellowSnap.rowWorking, true);
+
+    const shortcutDeleteSnap = await captureWhilePaused(() => hooks.runCurrentChatShortcut('delete'));
+    assert.equal(shortcutDeleteSnap.text, 'Excluindo "✔ Sprint Review"…');
+    assert.equal(shortcutDeleteSnap.rowWorking, true);
+
+    // 3b. runCurrentChatShortcut edge case: empty activeCatalogueId and no header title
+    hooks.setActiveCatalogueId(null);
+    const shortcutFallbackSnap = await captureWhilePaused(() => hooks.runCurrentChatShortcut('prefix-check'));
+    assert.equal(shortcutFallbackSnap.hidden, false);
+    assert.equal(shortcutFallbackSnap.text, 'Processando…');
+    assert.equal(shortcutFallbackSnap.rowWorking, false);
+
+    // 4. applyChatIdButtonPlan (en with activeCatalogueId + fallback without activeCatalogueId)
+    hooks.setLocale('en');
+    hooks.setActiveCatalogueId('c1');
+    hooks.applyChatIdButtonPlan({
+      title: '✔ Sprint Review',
+      id: '12345',
+      route: '/chat/t1',
+      signature: 'sig',
+      composerTop: 620,
+      right: 24,
+    });
+    const applyBtn = env.doc.querySelector('.zapia-manager-chat-id-apply');
+    assert.ok(applyBtn);
+    const renameEnSnap = await captureWhilePaused(() => { clickEl(applyBtn); });
+    assert.equal(renameEnSnap.hidden, false);
+    assert.equal(renameEnSnap.text, 'Renaming "✔ Sprint Review"…');
+    assert.equal(renameEnSnap.rowWorking, true);
+    assert.equal(renameEnSnap.rowStatus, 'Working…');
+
+    hooks.setActiveCatalogueId(null);
+    const renameFallbackSnap = await captureWhilePaused(() => { clickEl(applyBtn); });
+    assert.equal(renameFallbackSnap.hidden, false);
+    assert.equal(renameFallbackSnap.text, 'Working…');
+    assert.equal(renameFallbackSnap.rowWorking, false);
+
+    // 1b. removePrefixItem (en)
+    hooks.openRowMenu(menuTrigger, chats[0]);
+    const removePrefixEn = [...env.doc.querySelectorAll('[role="menuitem"]')]
+      .find((item) => item.textContent === 'Remove prefix');
+    assert.ok(removePrefixEn);
+    const removePrefixEnSnap = await captureWhilePaused(() => { clickEl(removePrefixEn); });
+    assert.equal(removePrefixEnSnap.text, 'Removing prefix from "✔ Sprint Review"…');
+    assert.equal(removePrefixEnSnap.rowStatus, 'Working…');
+  } finally {
+    env.sandbox.__zapiaManager.dispose();
+  }
+});
+
+test('panelRenderInputKey and shouldRenderManagerPanel invalidate when activeRowAction label or rowLabel changes on the same chatId', () => {
+  const chats = [
+    { id: 'c1', threadId: 't1', title: 'Alpha', pinned: false },
+  ];
+  const env = bootUserscriptHarness(chats, {
+    transformSource: (src) => src.replace(
+      'window.__zapiaManager = Object.freeze({',
+      `window.__renderKeyTest = {
+        panelRenderInputKey,
+        shouldRenderManagerPanel,
+        renderManagerPanel,
+        setActiveRowAction: (next) => { activeRowAction = next; },
+      };
+      window.__zapiaManager = Object.freeze({`,
+    ),
+  });
+
+  try {
+    const hooks = env.sandbox.__renderKeyTest;
+    hooks.setActiveRowAction({ chatId: 'c1', label: 'Opening "Alpha"…', rowLabel: null });
+    hooks.renderManagerPanel();
+    const key1 = hooks.panelRenderInputKey();
+    assert.equal(hooks.shouldRenderManagerPanel(), false);
+
+    // Changing label on the same chatId must invalidate memoization
+    hooks.setActiveRowAction({ chatId: 'c1', label: 'Renaming "Alpha"…', rowLabel: null });
+    const key2 = hooks.panelRenderInputKey();
+    assert.notEqual(key2, key1);
+    assert.equal(hooks.shouldRenderManagerPanel(), true);
+    hooks.renderManagerPanel();
+    assert.equal(hooks.shouldRenderManagerPanel(), false);
+
+    // Changing rowLabel on the same chatId must also invalidate memoization
+    hooks.setActiveRowAction({ chatId: 'c1', label: 'Renaming "Alpha"…', rowLabel: 'Saving…' });
+    const key3 = hooks.panelRenderInputKey();
+    assert.notEqual(key3, key2);
+    assert.equal(hooks.shouldRenderManagerPanel(), true);
+  } finally {
+    env.sandbox.__zapiaManager.dispose();
+  }
+});
