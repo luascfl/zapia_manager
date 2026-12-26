@@ -124,6 +124,20 @@ node scripts/smoke-zapia.mjs --endpoint http://127.0.0.1:9333 --version 0.5.86
 ZAPIA_CDP_ENDPOINT=http://127.0.0.1:9333 node scripts/smoke-zapia.mjs
 ```
 
+## Contexto do Stitch Loop
+
+Exige Node.js 20+ e o CLI `@google/stitch` instalado globalmente. Habilite o Loop com `stitch enable loop`; configure o workspace do projeto com `stitch config set workspace <workspace-id>`. O binding local `.stitch.json` é ignorado pelo Git.
+
+O uploader aceita um payload JSON na entrada padrão e valida primeiro com o modo dry-run do Stitch; nada é enviado sem `--send`.
+
+```bash
+cat <<'JSON' | scripts/stitch-context.sh create
+{"dataSource":"zapia_manager","description":"Factual description of the selected records","data":{"records":[]}}
+JSON
+```
+
+Para enviar após revisar a prévia, adicione `--send` após `create`. Para atualizar um contexto existente, use `scripts/stitch-context.sh edit <context-id> [--send]`. Não envie transcripts de chat, identificadores de contato, tokens de autenticação ou dados pessoais sem seleção e revisão de privacidade.
+
 ## Licença
 
 Este projeto é licenciado sob a [Licença MIT](./LICENSE).
