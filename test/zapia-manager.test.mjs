@@ -1356,6 +1356,42 @@ test('MESSAGES dictionary maintains full key and placeholder parity between pt-B
   }
 });
 
+test('all literal translation keys and ERROR_CODE_TO_MESSAGE_KEY values exist in both MESSAGES locales', () => {
+  const source = readFileSync(new URL('../zapia-manager.user.js', import.meta.url), 'utf8');
+  const referencedKeys = new Set();
+
+  const callPattern = /(?<![.\w$])(?:t|tr|translate|centerT|drawerTr)\(\s*(['"])([^'"\\\n]+)\1/gu;
+  let callMatchCount = 0;
+  for (const match of source.matchAll(callPattern)) {
+    callMatchCount += 1;
+    referencedKeys.add(match[2]);
+  }
+  assert.ok(callMatchCount > 100, `Expected >100 literal translation calls, found ${callMatchCount}`);
+
+  const errorMapMatch = source.match(/const ERROR_CODE_TO_MESSAGE_KEY = Object\.freeze\(\{([\s\S]*?)\}\);/);
+  assert.ok(errorMapMatch, 'ERROR_CODE_TO_MESSAGE_KEY must exist in zapia-manager.user.js');
+  const errorMapKeys = [];
+  for (const match of errorMapMatch[1].matchAll(/:\s*(['"])([^'"\\\n]+)\1/gu)) {
+    errorMapKeys.push(match[2]);
+    referencedKeys.add(match[2]);
+  }
+  assert.ok(errorMapKeys.length >= 16, `Expected >=16 ERROR_CODE_TO_MESSAGE_KEY entries, found ${errorMapKeys.length}`);
+
+  const missingEn = [];
+  const missingPt = [];
+  for (const key of [...referencedKeys].sort()) {
+    if (!Object.prototype.hasOwnProperty.call(manager.MESSAGES.en, key)) {
+      missingEn.push(key);
+    }
+    if (!Object.prototype.hasOwnProperty.call(manager.MESSAGES['pt-BR'], key)) {
+      missingPt.push(key);
+    }
+  }
+
+  assert.deepEqual(missingEn, [], `Missing keys in MESSAGES.en: ${missingEn.join(', ')}`);
+  assert.deepEqual(missingPt, [], `Missing keys in MESSAGES['pt-BR']: ${missingPt.join(', ')}`);
+});
+
 test('writeClipboardText uses navigator.clipboard first and falls back to execCommand copy when clipboard rejects', async () => {
   const written = [];
   await manager.writeClipboardText('hello', {
@@ -14611,6 +14647,120 @@ test('hideChat via openRowMenu, promptUnavailableChatRecovery, and recordUnavail
     assert.equal(alreadyRes.persisted, false);
   } finally {
     env.sandbox.__zapiaManager.dispose();
+  }
+});
+
+test('attemptUnavailableChatDelete renders localized recovery.deleted toast in en and pt-BR without raw key fallback', async () => {
+  const cases = [
+    {
+      locale: 'en',
+      deleteLabel: manager.MESSAGES.en['menu.delete'],
+      expectedNamed: 'Deleted "Alpha Chat".',
+      expectedFallback: 'Deleted "missing-chat-id".',
+    },
+    {
+      locale: 'pt-BR',
+      deleteLabel: manager.MESSAGES['pt-BR']['menu.delete'],
+      expectedNamed: '"Alpha Chat" excluída.',
+      expectedFallback: '"missing-chat-id" excluída.',
+    },
+  ];
+
+  const clickEl = (el) => el.dispatchEvent({
+    type: 'click',
+    bubbles: true,
+    preventDefault() {},
+    stopPropagation() {},
+  });
+
+  for (const { locale, deleteLabel, expectedNamed, expectedFallback } of cases) {
+    const chats = [
+      { id: 'c1', threadId: 't1', title: 'Alpha Chat', pinned: false },
+    ];
+    const deletedRowIds = [];
+    const env = bootUserscriptHarness(chats, {
+      setupDom: (doc) => { doc.documentElement.lang = locale; },
+      initialLocalStorage: {
+        zapia_manager_preferences_v1: JSON.stringify({
+          locale,
+          prefixes: ['✔', '🟡'],
+          shortcuts: {
+            'prefix-check': { altKey: true, shiftKey: false, ctrlKey: false, metaKey: false, code: 'KeyC' },
+            'prefix-yellow': { altKey: true, shiftKey: false, ctrlKey: false, metaKey: false, code: 'KeyY' },
+            delete: { altKey: true, shiftKey: false, ctrlKey: false, metaKey: false, code: 'KeyX' },
+          },
+        }),
+      },
+      transformSource: (src) => src
+        .replace(
+          'async function findChatRow(id) {',
+          `async function findChatRow(id) {
+            if (typeof window.__recoveryDeleteTest?.findChatRow === 'function') {
+              return window.__recoveryDeleteTest.findChatRow(id);
+            }`,
+        )
+        .replace(
+          'async function deleteChat(row, expectedOverride = \'\') {',
+          `async function deleteChat(row, expectedOverride = '') {
+            if (typeof window.__recoveryDeleteTest?.deleteChat === 'function') {
+              return window.__recoveryDeleteTest.deleteChat(row, expectedOverride);
+            }`,
+        )
+        .replace(
+          'reportDiagnostics,\n  });',
+          'reportDiagnostics,\n    __recoveryDeleteApi: () => ({ attemptUnavailableChatDelete, promptUnavailableChatRecovery }),\n  });',
+        ),
+    });
+
+    try {
+      env.sandbox.__recoveryDeleteTest = {
+        findChatRow: async (id) => ({ id }),
+        deleteChat: async (row) => { deletedRowIds.push(row.id); },
+      };
+
+      const api = env.sandbox.__zapiaManager.__recoveryDeleteApi();
+
+      await api.attemptUnavailableChatDelete({ id: 'c1', title: 'Alpha Chat' });
+      const infoToastsAfterNamed = [...env.doc.querySelectorAll('.zapia-manager-toast-info')];
+      assert.ok(infoToastsAfterNamed.length >= 1, `Expected info toast for ${locale}`);
+      assert.ok(
+        infoToastsAfterNamed.some((el) => el.textContent.includes(expectedNamed)),
+        `Expected ${locale} toast to include ${expectedNamed}, got: ${infoToastsAfterNamed.map((el) => el.textContent).join(' | ')}`,
+      );
+      for (const el of infoToastsAfterNamed) {
+        assert.ok(
+          !el.textContent.includes('recovery.deleted'),
+          `Expected ${locale} toast not to contain raw key recovery.deleted`,
+        );
+      }
+
+      // Also verify promptUnavailableChatRecovery fallback when chat is absent from knownChats
+      const recoveryPromise = api.promptUnavailableChatRecovery('missing-chat-id');
+      await new Promise((r) => setTimeout(r, 0));
+      const confirmDialog = env.doc.querySelector('dialog[open].zapia-manager-confirm-dialog');
+      assert.ok(confirmDialog, `recovery confirm dialog must open for ${locale}`);
+      const deleteBtn = [...confirmDialog.querySelectorAll('button')]
+        .find((btn) => btn.textContent === deleteLabel);
+      assert.ok(deleteBtn, `Delete button (${deleteLabel}) must exist in recovery dialog for ${locale}`);
+      clickEl(deleteBtn);
+      await recoveryPromise;
+
+      const infoToastsAfterFallback = [...env.doc.querySelectorAll('.zapia-manager-toast-info')];
+      assert.ok(infoToastsAfterFallback.length >= 1, `Expected fallback info toast for ${locale}`);
+      assert.ok(
+        infoToastsAfterFallback.some((el) => el.textContent.includes(expectedFallback)),
+        `Expected ${locale} fallback toast to include ${expectedFallback}, got: ${infoToastsAfterFallback.map((el) => el.textContent).join(' | ')}`,
+      );
+      for (const el of infoToastsAfterFallback) {
+        assert.ok(
+          !el.textContent.includes('recovery.deleted'),
+          `Expected ${locale} fallback toast not to contain raw key recovery.deleted`,
+        );
+      }
+      assert.deepEqual(deletedRowIds, ['c1', 'missing-chat-id']);
+    } finally {
+      env.sandbox.__zapiaManager.dispose();
+    }
   }
 });
 
