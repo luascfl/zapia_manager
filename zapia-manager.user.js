@@ -339,6 +339,8 @@
       'storage.sessionOnlyGeneric': 'Não foi possível salvar no armazenamento do navegador. Esta alteração vale apenas nesta sessão.',
       'storage.hiddenChatSessionOnlyQuota': '"{title}" ocultada apenas nesta sessão porque o armazenamento do navegador está cheio.',
       'storage.hiddenChatSessionOnlyGeneric': '"{title}" ocultada apenas nesta sessão porque não foi possível salvar no armazenamento do navegador.',
+      'storage.restoredChatSessionOnlyQuota': '"{title}" restaurada apenas nesta sessão porque o armazenamento do navegador está cheio.',
+      'storage.restoredChatSessionOnlyGeneric': '"{title}" restaurada apenas nesta sessão porque não foi possível salvar no armazenamento do navegador.',
       'storage.clearBackupAndRetry': 'Limpar backup e tentar novamente',
       'storage.clearBackupAndRetryTooltip': 'Limpar o backup do cache desatualizado e tentar salvar as configurações novamente',
       'storage.openSettings': 'Abrir configurações',
@@ -644,6 +646,8 @@
       'storage.sessionOnlyGeneric': 'Could not save to browser storage. This change applies to this session only.',
       'storage.hiddenChatSessionOnlyQuota': 'Hid "{title}" for this session only because browser storage is full.',
       'storage.hiddenChatSessionOnlyGeneric': 'Hid "{title}" for this session only because browser storage could not be saved.',
+      'storage.restoredChatSessionOnlyQuota': 'Restored "{title}" for this session only because browser storage is full.',
+      'storage.restoredChatSessionOnlyGeneric': 'Restored "{title}" for this session only because browser storage could not be saved.',
       'storage.clearBackupAndRetry': 'Clear backup & retry',
       'storage.clearBackupAndRetryTooltip': 'Clear the stale-cache backup and retry saving settings',
       'storage.openSettings': 'Open settings',
@@ -8289,6 +8293,16 @@
           if (!focusIfAvailable(nextTarget, document)) {
             focusIfAvailable(save, document);
           }
+          if (result && !result.persisted) {
+            managed.announce(
+              result.message || (
+                result.code === 'QUOTA_EXCEEDED'
+                  ? t('storage.sessionOnlyQuota')
+                  : t('storage.sessionOnlyGeneric')
+              ),
+              'warning',
+            );
+          }
         });
         row.append(label, restore);
         hiddenList.append(row);
@@ -9403,15 +9417,39 @@
 
   function unhideChat(chatId) {
     const current = preferences.hiddenChats ?? [];
-    const result = savePreferences(
-      { ...preferences, hiddenChats: current.filter((c) => c.id !== chatId) },
-      window.localStorage,
-    );
-    if (result.ok) {
-      markPreferencesPersisted();
-      renderManagerPanel();
+    const target = current.find((c) => c.id === chatId);
+    if (!target) {
+      return {
+        ok: true,
+        alreadyVisible: true,
+        persisted: !hasUnsavedPreferences,
+        appliedInMemory: false,
+        code: null,
+        message: null,
+      };
     }
-    return result;
+    const displayTitle = target.title || chatId;
+    let resolvedWarningMessage = null;
+    const result = applyPreferenceUpdate(
+      { ...preferences, hiddenChats: current.filter((c) => c.id !== chatId) },
+      {
+        warningMessage: (saveResult) => {
+          resolvedWarningMessage = saveResult.code === 'QUOTA_EXCEEDED'
+            ? t('storage.restoredChatSessionOnlyQuota', { title: displayTitle })
+            : t('storage.restoredChatSessionOnlyGeneric', { title: displayTitle });
+          return resolvedWarningMessage;
+        },
+      },
+    );
+    renderManagerPanel();
+    return {
+      ok: true,
+      alreadyVisible: false,
+      persisted: result.persisted,
+      appliedInMemory: result.appliedInMemory,
+      code: result.code ?? null,
+      message: resolvedWarningMessage ?? result.message ?? null,
+    };
   }
 
   async function attemptUnavailableChatDelete(chat) {

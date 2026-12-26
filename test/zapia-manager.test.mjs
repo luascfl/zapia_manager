@@ -11094,7 +11094,7 @@ test('Settings dialog hidden-chat restore moves focus to next Restore button, pr
   }
 });
 
-test('Settings dialog hidden-chat restore keeps row mounted and preserves focus when unhideChat fails', () => {
+test('Settings dialog hidden-chat restore falls back in memory, removes row, shifts focus, and announces warning on QuotaExceededError', () => {
   const chats = [
     { id: 'c1', threadId: 't1', title: 'Alpha', pinned: false },
     { id: 'c2', threadId: 't2', title: 'Beta', pinned: false },
@@ -11119,6 +11119,7 @@ test('Settings dialog hidden-chat restore keeps row mounted and preserves focus 
         .find((btn) => btn.textContent === 'Hide chat');
       clickEl(hideItem);
     }
+    assert.equal(panel.querySelectorAll('.zapia-manager-chat-option').length, 0);
 
     const trigger = env.doc.querySelector('.zapia-manager-settings-trigger');
     clickEl(trigger);
@@ -11127,7 +11128,7 @@ test('Settings dialog hidden-chat restore keeps row mounted and preserves focus 
 
     const rows = [...dialog.querySelectorAll('.zapia-manager-settings-hidden-row')];
     assert.equal(rows.length, 2);
-    const btn0 = rows[0].querySelector('button');
+    const [btn0, btn1] = rows.map((r) => r.querySelector('button'));
 
     const origSetItem = env.sandbox.localStorage.setItem;
     env.sandbox.localStorage.setItem = () => {
@@ -11140,11 +11141,24 @@ test('Settings dialog hidden-chat restore keeps row mounted and preserves focus 
       btn0.focus();
       assert.equal(env.doc.activeElement, btn0);
       clickEl(btn0);
-      assert.equal(rows[0].isConnected, true);
-      assert.equal(dialog.querySelectorAll('.zapia-manager-settings-hidden-row').length, 2);
-      assert.equal(env.doc.activeElement, btn0);
+      assert.equal(rows[0].isConnected, false, 'restored row should be removed on in-memory fallback');
+      assert.equal(dialog.querySelectorAll('.zapia-manager-settings-hidden-row').length, 1);
+      assert.equal(env.doc.activeElement, btn1, 'focus should shift to the next Restore button');
+      assert.equal(dialog.contains(env.doc.activeElement), true);
+      assert.equal(panel.querySelectorAll('.zapia-manager-chat-option').length, 1, 'restored chat should reappear in the panel');
+      assert.equal(panel.querySelector('.zapia-manager-chat-option').dataset.chatId, 'c1');
+
+      const statusNode = dialog.querySelector('.zapia-manager-dialog-status');
+      assert.ok(statusNode, 'status live region should exist');
+      assert.equal(statusNode.classList.contains('zapia-manager-toast-warning'), true);
+      assert.match(statusNode.textContent, /Restored "Alpha" for this session only because browser storage is full\./);
+
       const alertNode = dialog.querySelector('.zapia-manager-dialog-alert');
-      assert.ok(alertNode && alertNode.textContent.trim().length > 0, 'error feedback should be announced');
+      assert.equal(alertNode?.textContent.trim() ?? '', '', 'error alert should remain empty for session-only fallback');
+
+      const warnToasts = [...env.doc.querySelectorAll('.zapia-manager-toast.zapia-manager-toast-warning')];
+      assert.equal(warnToasts.length, 1);
+      assert.match(warnToasts[0].textContent, /Restored "Alpha" for this session only because browser storage is full\./);
     } finally {
       env.sandbox.localStorage.setItem = origSetItem;
     }
@@ -14609,6 +14623,155 @@ test('hideChat via openRowMenu, promptUnavailableChatRecovery, and recordUnavail
     assert.equal(alreadyRes.ok, true);
     assert.equal(alreadyRes.alreadyHidden, true);
     assert.equal(alreadyRes.persisted, false);
+  } finally {
+    env.sandbox.__zapiaManager.dispose();
+  }
+});
+
+test('unhideChat routes through applyPreferenceUpdate for Settings restore, Retry, already-visible no-ops, and backup recovery under QuotaExceededError', async () => {
+  const chats = [
+    { id: 'c1', threadId: 't1', title: 'Alpha Chat', pinned: false },
+    { id: 'c2', threadId: 't2', title: 'Beta Chat', pinned: false },
+  ];
+  let retryDeleteTargetId = null;
+  let retryDeleteWasVisible = false;
+  const env = bootUserscriptHarness(chats, {
+    setupDom: (doc) => { doc.documentElement.lang = 'en'; },
+    transformSource: (src) => src
+      .replace(
+        'reportDiagnostics,\n  });',
+        'reportDiagnostics,\n    __unhideTestApi: () => ({ hideChat, unhideChat, recordUnavailableChatFailure, getHiddenIds: () => (preferences.hiddenChats ?? []).map((c) => c.id), getHasUnsaved: () => hasUnsavedPreferences }),\n  });',
+      )
+      .replace(
+        'async function attemptUnavailableChatDelete(chat) {',
+        'async function attemptUnavailableChatDelete(chat) {\n    if (typeof window.__onAttemptDelete === "function") { window.__onAttemptDelete(chat); return; }',
+      ),
+  });
+
+  const clickEl = (el) => el.dispatchEvent({
+    type: 'click',
+    bubbles: true,
+    preventDefault() {},
+    stopPropagation() {},
+  });
+
+  try {
+    const panel = env.doc.querySelector('[data-zapia-manager-panel]');
+    const api = env.sandbox.__zapiaManager.__unhideTestApi();
+    const origSetItem = env.sandbox.localStorage.setItem;
+
+    // Seed a stale-cache backup so the warning toast offers "Clear backup & retry".
+    env.sandbox.localStorage.setItem(
+      manager.STALE_BACKUP_KEY,
+      JSON.stringify({ savedAt: '2026-01-01T00:00:00.000Z', removedIds: ['stale-1'], entries: [{ id: 'stale-1' }] }),
+    );
+
+    // Hide c1 while storage is still writable so localStorage contains c1.
+    const initialHide = api.hideChat('c1', 'Alpha Chat');
+    assert.equal(initialHide.ok, true);
+    assert.equal(initialHide.persisted, true);
+    assert.equal(panel.querySelectorAll('.zapia-manager-chat-option').length, 1);
+
+    let quotaBlocked = true;
+    env.sandbox.localStorage.setItem = (key, value) => {
+      if (quotaBlocked && key === 'zapia_manager_preferences_v1') {
+        const err = new Error('Storage quota exceeded');
+        err.name = 'QuotaExceededError';
+        throw err;
+      }
+      return origSetItem.call(env.sandbox.localStorage, key, value);
+    };
+
+    // 1. Settings Restore under QuotaExceededError applies in memory and shows recovery toast.
+    clickEl(env.doc.querySelector('.zapia-manager-settings-trigger'));
+    const dialog = env.doc.querySelector('dialog[open].zapia-manager-settings');
+    assert.ok(dialog);
+    const restoreBtn = dialog.querySelector('.zapia-manager-settings-hidden-row button');
+    assert.ok(restoreBtn);
+    clickEl(restoreBtn);
+
+    assert.equal(dialog.querySelector('.zapia-manager-settings-hidden-section'), null, 'hidden section should be removed after last row restore');
+    assert.deepEqual(Array.from(api.getHiddenIds()), [], 'c1 must be removed from preferences.hiddenChats in memory');
+    assert.equal(api.getHasUnsaved(), true);
+    assert.equal(panel.querySelectorAll('.zapia-manager-chat-option').length, 2, 'c1 must reappear in the panel');
+
+    const statusNode = dialog.querySelector('.zapia-manager-dialog-status');
+    assert.match(statusNode.textContent, /Restored "Alpha Chat" for this session only because browser storage is full\./);
+
+    const warnToast = env.doc.querySelector('.zapia-manager-toast.zapia-manager-toast-warning');
+    assert.ok(warnToast, 'session-only restore warning toast must appear');
+    assert.match(warnToast.textContent, /Restored "Alpha Chat" for this session only because browser storage is full\./);
+    const clearBackupAction = [...warnToast.querySelectorAll('.zapia-manager-toast-action')]
+      .find((b) => b.textContent === 'Clear backup & retry');
+    assert.ok(clearBackupAction, 'warning toast must expose Clear backup & retry action when backup exists');
+
+    // Close settings dialog before continuing.
+    dialog.close();
+
+    // 2. Already-visible no-op under QuotaExceededError does not write or emit a new warning toast.
+    const toastCountBeforeNoop = env.doc.querySelectorAll('.zapia-manager-toast.zapia-manager-toast-warning').length;
+    const noopRes = api.unhideChat('c1');
+    assert.deepEqual(Object.assign({}, noopRes), {
+      ok: true,
+      alreadyVisible: true,
+      persisted: false,
+      appliedInMemory: false,
+      code: null,
+      message: null,
+    });
+    assert.equal(env.doc.querySelectorAll('.zapia-manager-toast.zapia-manager-toast-warning').length, toastCountBeforeNoop);
+
+    // 3. Clearing backup & retrying persists the updated hiddenChats (without c1) to localStorage.
+    quotaBlocked = false;
+    clickEl(clearBackupAction);
+    assert.equal(api.getHasUnsaved(), false);
+    const savedPrefs = JSON.parse(env.sandbox.localStorage.getItem('zapia_manager_preferences_v1'));
+    assert.deepEqual(savedPrefs.hiddenChats, []);
+
+    // 4. recordUnavailableChatFailure Retry under QuotaExceededError unhides in memory before retrying delete.
+    quotaBlocked = true;
+    env.sandbox.__onAttemptDelete = (chat) => {
+      retryDeleteTargetId = chat.id;
+      retryDeleteWasVisible = [...panel.querySelectorAll('.zapia-manager-chat-option')]
+        .some((el) => el.dataset.chatId === chat.id);
+    };
+
+    api.recordUnavailableChatFailure(new Error('Delete failed'), { id: 'c2', title: 'Beta Chat' });
+    assert.deepEqual(Array.from(api.getHiddenIds()), ['c2']);
+    assert.equal(panel.querySelectorAll('.zapia-manager-chat-option').length, 1);
+
+    const failureToast = [...env.doc.querySelectorAll('.zapia-manager-toast.zapia-manager-toast-warning')]
+      .find((el) => el.textContent.includes('Zapia could not delete "Beta Chat"'));
+    assert.ok(failureToast);
+    const retryBtn = [...failureToast.querySelectorAll('.zapia-manager-toast-action')]
+      .find((b) => b.textContent === 'Retry');
+    assert.ok(retryBtn);
+    clickEl(retryBtn);
+    await new Promise((r) => setTimeout(r, 0));
+
+    assert.equal(retryDeleteTargetId, 'c2');
+    assert.equal(retryDeleteWasVisible, true, 'Beta Chat must be visible in panel when Retry invokes attemptUnavailableChatDelete');
+    assert.deepEqual(Array.from(api.getHiddenIds()), [], 'Beta Chat must no longer be trapped in preferences.hiddenChats');
+
+    // 5. Normal unhideChat when storage is available persists cleanly with no warning toast.
+    quotaBlocked = false;
+    api.hideChat('c2', 'Beta Chat');
+    for (const t of [...env.doc.querySelectorAll('.zapia-manager-toast.zapia-manager-toast-warning')]) {
+      t.remove();
+    }
+    const normalRes = api.unhideChat('c2');
+    assert.deepEqual(Object.assign({}, normalRes), {
+      ok: true,
+      alreadyVisible: false,
+      persisted: true,
+      appliedInMemory: false,
+      code: null,
+      message: null,
+    });
+    assert.equal(env.doc.querySelectorAll('.zapia-manager-toast.zapia-manager-toast-warning').length, 0);
+    assert.equal(api.getHasUnsaved(), false);
+    const finalPrefs = JSON.parse(env.sandbox.localStorage.getItem('zapia_manager_preferences_v1'));
+    assert.deepEqual(finalPrefs.hiddenChats, []);
   } finally {
     env.sandbox.__zapiaManager.dispose();
   }
