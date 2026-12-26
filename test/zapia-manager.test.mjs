@@ -915,6 +915,47 @@ test('threadListFromPages returns the server list only for a gap-free page chain
   assert.equal(manager.threadListFromPages([]), null);
 });
 
+test('threadListFromPages accepts Map inputs directly with identical results to array inputs', () => {
+  const page = (before, nextCursor, hasMore, ids) => ({
+    before, nextCursor, hasMore, threads: ids.map((id) => ({ id, label: id })),
+  });
+  const toMap = (pages) => new Map(pages.map((p) => [p.before, p]));
+
+  const first = page(null, 'ape@c1', true, ['ape@pin', 'ape@a', 'ape@b']);
+  const last = page('ape@c1', null, false, ['ape@pin', 'ape@c']);
+
+  // Intact multi-page chain
+  const fromArray = manager.threadListFromPages([first, last]);
+  const fromMap = manager.threadListFromPages(toMap([first, last]));
+  assert.ok(fromMap instanceof Map);
+  assert.deepEqual([...fromMap.entries()], [...fromArray.entries()]);
+
+  // Single final page
+  const single = [page(null, null, false, ['ape@a'])];
+  assert.deepEqual(
+    [...manager.threadListFromPages(toMap(single)).entries()],
+    [...manager.threadListFromPages(single).entries()],
+  );
+
+  // Gapped chain (missing continuation page)
+  assert.equal(manager.threadListFromPages(toMap([first])), null);
+  // Gapped chain (hasMore=true with missing nextCursor)
+  const missingNext = [page(null, null, true, ['ape@a'])];
+  assert.equal(manager.threadListFromPages(missingNext), null);
+  assert.equal(manager.threadListFromPages(toMap(missingNext)), null);
+
+  // Missing-head chain and empty Map
+  assert.equal(manager.threadListFromPages(toMap([last])), null);
+  assert.equal(manager.threadListFromPages(new Map()), null);
+
+  // Cyclic chain
+  const cyclic = [
+    page(null, 'ape@c1', true, ['ape@a']),
+    page('ape@c1', 'ape@c1', true, ['ape@b']),
+  ];
+  assert.equal(manager.threadListFromPages(toMap(cyclic)), null);
+});
+
 test('findStaleThreadIds flags only regular cached threads missing from the server', () => {
   const server = new Set(['ape@live1', 'ape@live2']);
   const cache = [

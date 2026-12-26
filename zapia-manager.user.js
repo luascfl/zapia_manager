@@ -1606,31 +1606,10 @@
     return String(text).normalize('NFC').replace(/\uFE0F/gu, '').replace(/\s+/gu, ' ').trim();
   }
 
-  // pages: [{ before, nextCursor, hasMore, threads: [{ id, label }] }]. Returns the
-  // full server thread list (Map id -> thread) only when the page chain from the
-  // first page to a page with hasMore=false was observed without gaps.
-  function threadListFromPages(pages) {
-    const byCursor = new Map(pages.map((page) => [page.before, page]));
-    const visited = new Set();
-    const threads = new Map();
-    let cursor = null;
-
-    for (;;) {
-      if (visited.has(cursor)) return null;
-      visited.add(cursor);
-      const page = byCursor.get(cursor);
-      if (!page) return null;
-      for (const thread of page.threads) threads.set(thread.id, thread);
-      if (!page.hasMore) return threads;
-      if (!page.nextCursor) return null;
-      cursor = page.nextCursor;
-    }
-  }
-
-  // Returns true when following nextCursor links from startCursor in pages reaches a page
-  // with hasMore=false without gaps, cycles, or revisiting any cursor in blockedCursors.
-  function hasIntactTail(pages, startCursor, blockedCursors = null) {
-    if (!startCursor) return false;
+  // Walks nextCursor links from startCursor over a Map (keyed by page.before) or array of
+  // pages, invoking onPage(page) for each visited page. Returns true only when the chain
+  // reaches a page with hasMore=false without gaps, cycles, or blocked cursors.
+  function walkThreadPageChain(pages, { startCursor = null, blockedCursors = null, onPage = null } = {}) {
     const byCursor = pages instanceof Map
       ? pages
       : new Map(pages.map((page) => [page.before, page]));
@@ -1642,10 +1621,31 @@
       visited.add(cursor);
       const page = byCursor.get(cursor);
       if (!page) return false;
+      if (onPage) onPage(page);
       if (!page.hasMore) return true;
       if (!page.nextCursor) return false;
       cursor = page.nextCursor;
     }
+  }
+
+  // pages: Map (keyed by page.before) or [{ before, nextCursor, hasMore, threads: [{ id, label }] }].
+  // Returns the full server thread list (Map id -> thread) only when the page chain from the
+  // first page to a page with hasMore=false was observed without gaps.
+  function threadListFromPages(pages) {
+    const threads = new Map();
+    const complete = walkThreadPageChain(pages, {
+      onPage(page) {
+        for (const thread of page.threads) threads.set(thread.id, thread);
+      },
+    });
+    return complete ? threads : null;
+  }
+
+  // Returns true when following nextCursor links from startCursor in pages reaches a page
+  // with hasMore=false without gaps, cycles, or revisiting any cursor in blockedCursors.
+  function hasIntactTail(pages, startCursor, blockedCursors = null) {
+    if (!startCursor) return false;
+    return walkThreadPageChain(pages, { startCursor, blockedCursors });
   }
 
   // Only a chat created within the last 180s counts as "about to get a title".
@@ -1656,31 +1656,20 @@
   // Walks the active null -> nextCursor chain and returns the page cursors holding
   // at least one recent untitled thread.
   function untitledPageCursors(pages, now = Date.now()) {
-    const byCursor = pages instanceof Map
-      ? pages
-      : new Map(pages.map((page) => [page.before, page]));
-    const visited = new Set();
     const cursors = [];
-    let cursor = null;
-
-    for (;;) {
-      if (visited.has(cursor)) return [];
-      visited.add(cursor);
-      const page = byCursor.get(cursor);
-      if (!page) return [];
-      if (page.threads.some((thread) => isRecentUntitledThread(thread, now))) {
-        cursors.push(page.before);
-      }
-      if (!page.hasMore) return cursors;
-      if (!page.nextCursor) return [];
-      cursor = page.nextCursor;
-    }
+    const complete = walkThreadPageChain(pages, {
+      onPage(page) {
+        if (page.threads.some((thread) => isRecentUntitledThread(thread, now))) {
+          cursors.push(page.before);
+        }
+      },
+    });
+    return complete ? cursors : [];
   }
 
   // Deterministic summary of the complete server thread list, or null when incomplete.
   function threadListSignature(pages) {
-    const list = pages instanceof Map ? [...pages.values()] : pages;
-    const server = threadListFromPages(list);
+    const server = threadListFromPages(pages);
     if (!server) return null;
     const parts = [];
     for (const thread of server.values()) {
@@ -5800,7 +5789,7 @@
       scanning: chatScanRunning,
       acting: chatActionDepth > 0,
       staleThreads: staleThreadIds.length,
-      threadChainComplete: Boolean(threadListFromPages([...threadPages.values()])),
+      threadChainComplete: Boolean(threadListFromPages(threadPages)),
       threadChainAttempts: chainAttempts,
       threadSyncInFlight: Boolean(activeThreadSync),
       hasApiSession: Boolean(apiSession),
@@ -12049,7 +12038,7 @@
   // still has no title (Zapia names it ~15 s after the first message).
   function serverLabelKeys() {
     if (serverKeysCache.version === threadsVersion) return serverKeysCache.keys;
-    const server = threadListFromPages([...threadPages.values()]);
+    const server = threadListFromPages(threadPages);
     const threads = server ? [...server.values()] : [];
     // Only a chat created within the last minutes counts as "about to get a title".
     const waiting = threads.some((thread) => isRecentUntitledThread(thread));
@@ -12074,7 +12063,7 @@
     if ((!allowDuringScan && chatScanRunning) || chatActionDepth > 0) return;
     const key = `${chatListVersion}:${threadsVersion}`;
     if (key === reconciledKey && !untitledRefreshPending) return;
-    const server = threadListFromPages([...threadPages.values()]);
+    const server = threadListFromPages(threadPages);
     const keys = server ? serverLabelKeys() : null;
     // Zapia delivers the generated title without refetching the list, so ask for only the
     // page(s) holding untitled recent threads (every 4 s, at most 40 times).
@@ -12508,7 +12497,7 @@
     staleCheckScheduled = true;
     later(() => {
       staleCheckScheduled = false;
-      const incomplete = !threadListFromPages([...threadPages.values()]);
+      const incomplete = !threadListFromPages(threadPages);
       (incomplete ? requestThreadChain() : Promise.resolve())
         .then(() => refreshStaleThreads())
         .catch((error) => {
@@ -12523,7 +12512,7 @@
   }
 
   async function refreshStaleThreads() {
-    const server = threadListFromPages([...threadPages.values()]);
+    const server = threadListFromPages(threadPages);
     const ids = server
       ? findStaleThreadIds(await readThreadCacheKeys(), new Set(server.keys()))
       : [];
@@ -12836,7 +12825,7 @@
   const STALE_PURGE_PREVIEW_LIMIT = 12;
 
   async function purgeStaleThreads() {
-    const server = threadListFromPages([...threadPages.values()]);
+    const server = threadListFromPages(threadPages);
     if (!server || !staleThreadIds.length || chatActionDepth > 0) return;
     const ids = [...staleThreadIds];
     const previewIds = ids.slice(0, STALE_PURGE_PREVIEW_LIMIT);
