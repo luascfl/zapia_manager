@@ -1075,8 +1075,9 @@
   const BASE64_PATTERN = /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/;
   const REPLY_STATUS_DB = 'threadreplystatusbox';
   const PENDING_POLL_INTERVAL_MS = 2000;
-  const PENDING_FULL_SCAN_IDLE_MS = 20_000;
   const UNLABELED_TITLE_MISS_TTL_MS = 10_000;
+  const NON_THREAD_PATH_SEGMENTS = new Set(['new', 'create', 'search', 'list']);
+  const THREAD_ID_PARAM_KEYS = ['thread_id', 'threadId', 'chat_id', 'chatId', 'pulsusNumber', 'pulsus_number'];
   const UTF8_DECODER = typeof TextDecoder === 'function' ? new TextDecoder('utf-8') : null;
 
   const CHAT_HEADER_BOTTOM = 70;
@@ -5039,6 +5040,8 @@
     createThreadCachePool,
     readPendingThreadIdsFromDb,
     readPendingStatusForIdsFromDb,
+    isThreadOrChatActivityRequest,
+    extractPendingCandidateThreadIds,
     readStaleThreadTitles,
     removeStaleThreadsFromCacheWithDb,
     bytesToBase64,
@@ -11542,6 +11545,7 @@
   let pendingRepliesInFlight = false;
   let lastFullPendingScanAt = 0;
   let pendingFullScanRequested = false;
+  const pendingCandidateThreadIds = new Set();
   let rawFetch = null;
   let activeThreadSync = null;
   let queuedThreadSync = null;
@@ -11579,7 +11583,9 @@
   function requestUrl(input) {
     try {
       const raw = typeof input === 'string' || input instanceof URL ? String(input) : input?.url;
-      return new URL(raw, location.href);
+      if (!raw) return null;
+      const base = typeof location !== 'undefined' && location?.href ? location.href : 'https://app.zapia.com';
+      return new URL(raw, base);
     } catch {
       return null;
     }
@@ -11743,8 +11749,26 @@
 
   async function readPendingThreadIdsFromDb(db, storeName = THREAD_CACHE_STORE) {
     const store = db.transaction(storeName, 'readonly').objectStore(storeName);
-    const [keys, values] = await Promise.all([idbRequest(store.getAllKeys()), idbRequest(store.getAll())]);
-    return new Set(keys.filter((key, index) => parseReplyStatus(values[index])));
+    return new Promise((resolve, reject) => {
+      const pending = new Set();
+      const request = store.openCursor();
+      request.onsuccess = (event) => {
+        try {
+          const cursor = event?.target?.result ?? request.result;
+          if (!cursor) {
+            resolve(pending);
+            return;
+          }
+          if (parseReplyStatus(cursor.value)) {
+            pending.add(cursor.key);
+          }
+          cursor.continue();
+        } catch (error) {
+          reject(error);
+        }
+      };
+      request.onerror = () => reject(request.error);
+    });
   }
 
   async function readPendingStatusForIdsFromDb(db, ids, storeName = THREAD_CACHE_STORE) {
@@ -12268,32 +12292,106 @@
     };
   }
 
+  function extractRouteThreadId(href = typeof location !== 'undefined' ? location?.href : null) {
+    if (!href) return null;
+    try {
+      const id = new URL(href, 'https://app.zapia.com').searchParams.get('pulsusNumber');
+      const trimmed = typeof id === 'string' ? id.trim() : '';
+      return trimmed || null;
+    } catch {
+      return null;
+    }
+  }
+
   function isThreadOrChatActivityRequest(input, init = null) {
     const url = requestUrl(input);
     if (!url || !/^\/api\/v\d+\//iu.test(url.pathname)) return false;
     const method = String(init?.method ?? input?.method ?? 'GET').toUpperCase();
-    if (method !== 'GET' && method !== 'HEAD') return true;
-    if (!/\/api\/v\d+\/(?:threads|chats?|messages)(?:\/|$)/iu.test(url.pathname)) return false;
-    if (/\/api\/v\d+\/threads$/iu.test(url.pathname) && url.searchParams.get('has_unread') === 'true') {
-      return false;
+    return method !== 'GET' && method !== 'HEAD' && method !== 'OPTIONS';
+  }
+
+  function extractPendingCandidateThreadIds(
+    input,
+    init = null,
+    href = typeof location !== 'undefined' ? location?.href : null,
+  ) {
+    const candidates = new Set();
+    const addCandidate = (value) => {
+      if (typeof value !== 'string') return;
+      const trimmed = value.trim();
+      if (trimmed) candidates.add(trimmed);
+    };
+
+    const url = requestUrl(input);
+    if (url) {
+      const pathMatch = url.pathname.match(/\/api\/v\d+\/(?:threads|chats?)\/([^/]+)/iu);
+      if (pathMatch?.[1]) {
+        let decoded = pathMatch[1];
+        try {
+          decoded = decodeURIComponent(pathMatch[1]);
+        } catch {
+          // Keep raw segment if percent-encoding is malformed.
+        }
+        if (!NON_THREAD_PATH_SEGMENTS.has(decoded.toLowerCase())) {
+          addCandidate(decoded);
+        }
+      }
+      for (const key of THREAD_ID_PARAM_KEYS) {
+        addCandidate(url.searchParams.get(key));
+      }
     }
-    return true;
+
+    const body = init?.body;
+    if (typeof body === 'string') {
+      try {
+        const parsed = JSON.parse(body);
+        if (parsed && typeof parsed === 'object') {
+          for (const key of THREAD_ID_PARAM_KEYS) {
+            addCandidate(parsed[key]);
+          }
+        }
+      } catch {
+        // Ignore non-JSON request payloads.
+      }
+    } else if (typeof URLSearchParams !== 'undefined' && body instanceof URLSearchParams) {
+      for (const key of THREAD_ID_PARAM_KEYS) {
+        addCandidate(body.get(key));
+      }
+    }
+
+    if (candidates.size === 0) {
+      addCandidate(extractRouteThreadId(href));
+    }
+
+    return [...candidates];
   }
 
   function markPendingDiscoveryNeeded() {
     if (!lifetime.signal.aborted) pendingFullScanRequested = true;
   }
 
+  function markPendingCandidatesNeeded(candidateIds) {
+    if (lifetime.signal.aborted) return;
+    let added = false;
+    for (const id of candidateIds ?? []) {
+      if (typeof id === 'string' && id.trim()) {
+        pendingCandidateThreadIds.add(id.trim());
+        added = true;
+      }
+    }
+    if (!added) {
+      markPendingDiscoveryNeeded();
+    }
+  }
+
   async function refreshPendingReplies({ forceFullScan = false } = {}) {
     if (lifetime.signal.aborted) return;
     if (forceFullScan) pendingFullScanRequested = true;
     if (pendingRepliesInFlight || document.hidden) return;
-    const now = Date.now();
     const needsFullScan = forceFullScan
       || pendingFullScanRequested
-      || lastFullPendingScanAt === 0
-      || (now - lastFullPendingScanAt >= PENDING_FULL_SCAN_IDLE_MS);
-    if (!needsFullScan && pendingThreadIds.size === 0) return;
+      || lastFullPendingScanAt === 0;
+    if (!needsFullScan && pendingCandidateThreadIds.size === 0 && pendingThreadIds.size === 0) return;
 
     pendingRepliesInFlight = true;
     try {
@@ -12301,10 +12399,14 @@
       try {
         if (needsFullScan) {
           pendingFullScanRequested = false;
+          pendingCandidateThreadIds.clear();
           next = await readPendingThreadIds();
           lastFullPendingScanAt = Date.now();
         } else {
-          next = await readPendingStatusForIds(pendingThreadIds);
+          const idsToCheck = new Set(pendingThreadIds);
+          for (const id of pendingCandidateThreadIds) idsToCheck.add(id);
+          pendingCandidateThreadIds.clear();
+          next = await readPendingStatusForIds(idsToCheck);
         }
       } catch (error) {
         if (!replyStatusWarned) {
@@ -12344,8 +12446,19 @@
       const promise = originalFetch.apply(this, args);
       captureApiSession(args[0]);
       if (isThreadOrChatActivityRequest(args[0], args[1])) {
-        markPendingDiscoveryNeeded();
-        promise.then(markPendingDiscoveryNeeded, () => {});
+        const dispatchCandidates = extractPendingCandidateThreadIds(args[0], args[1]);
+        promise.then(() => {
+          if (dispatchCandidates.length) {
+            markPendingCandidatesNeeded(dispatchCandidates);
+            return;
+          }
+          const routeThreadIdAtSettle = extractRouteThreadId();
+          if (routeThreadIdAtSettle) {
+            markPendingCandidatesNeeded([routeThreadIdAtSettle]);
+          } else {
+            markPendingDiscoveryNeeded();
+          }
+        }, () => {});
       }
       const request = threadsPageRequest(args[0]);
       if (request) {

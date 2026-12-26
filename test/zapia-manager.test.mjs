@@ -1600,7 +1600,18 @@ function createMockIdbDatabase(
         err.name = 'InvalidStateError';
         throw err;
       }
-      const txLog = { storeName: name, mode, gets: [], puts: [], deletes: [], maxConcurrentGets: 0 };
+      const txLog = {
+        storeName: name,
+        mode,
+        gets: [],
+        puts: [],
+        deletes: [],
+        maxConcurrentGets: 0,
+        getAllKeysCount: 0,
+        getAllCount: 0,
+        cursorScans: 0,
+        cursorRecordsRead: 0,
+      };
       transactions.push(txLog);
       let pendingGets = 0;
       const tx = {
@@ -1612,6 +1623,7 @@ function createMockIdbDatabase(
           assert.equal(requestedStore, storeName);
           return {
             getAllKeys() {
+              txLog.getAllKeysCount += 1;
               const req = { result: null, error: null, onsuccess: null, onerror: null };
               queueMicrotask(() => {
                 req.result = [...data.keys()];
@@ -1620,10 +1632,40 @@ function createMockIdbDatabase(
               return req;
             },
             getAll() {
+              txLog.getAllCount += 1;
               const req = { result: null, error: null, onsuccess: null, onerror: null };
               queueMicrotask(() => {
                 req.result = [...data.values()];
                 req.onsuccess?.();
+              });
+              return req;
+            },
+            openCursor() {
+              txLog.cursorScans += 1;
+              const req = { result: null, error: null, onsuccess: null, onerror: null };
+              const entries = [...data.entries()];
+              queueMicrotask(() => {
+                let index = 0;
+                let continued = true;
+                while (continued) {
+                  continued = false;
+                  if (index >= entries.length) {
+                    req.result = null;
+                    req.onsuccess?.({ target: req });
+                    break;
+                  }
+                  const [key, value] = entries[index];
+                  index += 1;
+                  txLog.cursorRecordsRead += 1;
+                  req.result = {
+                    key,
+                    value,
+                    continue() {
+                      continued = true;
+                    },
+                  };
+                  req.onsuccess?.({ target: req });
+                }
               });
               return req;
             },
@@ -6497,6 +6539,33 @@ function createThreadSyncSimHarness({
                     queueMicrotask(() => r.onsuccess?.());
                     return r;
                   },
+                  get(key) {
+                    const idx = keys.indexOf(key);
+                    const r = { onsuccess: null, onerror: null, result: idx >= 0 ? values[idx] : undefined };
+                    queueMicrotask(() => r.onsuccess?.());
+                    return r;
+                  },
+                  openCursor() {
+                    const r = { onsuccess: null, onerror: null, result: null };
+                    queueMicrotask(() => {
+                      let index = 0;
+                      let continued = true;
+                      while (continued) {
+                        continued = false;
+                        if (index >= keys.length) {
+                          r.result = null;
+                          r.onsuccess?.({ target: r });
+                          break;
+                        }
+                        const key = keys[index];
+                        const value = values[index];
+                        index += 1;
+                        r.result = { key, value, continue() { continued = true; } };
+                        r.onsuccess?.({ target: r });
+                      }
+                    });
+                    return r;
+                  },
                 };
               },
             };
@@ -10449,6 +10518,7 @@ test('adaptive pending-reply polling cuts 2000-record full scans to <=4/min, cle
   const idbStats = {
     replyGetAllKeys: 0,
     replyGetAll: 0,
+    replyCursorScans: 0,
     replyGets: 0,
     replyEntriesScanned: 0,
   };
@@ -10492,6 +10562,29 @@ test('adaptive pending-reply polling cuts 2000-record full scans to <=4/min, cle
                     idbStats.replyEntriesScanned += replyRecords.size;
                     const r = { onsuccess: null, onerror: null, result: [...replyRecords.values()] };
                     queueMicrotask(() => r.onsuccess?.());
+                    return r;
+                  },
+                  openCursor() {
+                    idbStats.replyCursorScans += 1;
+                    const r = { onsuccess: null, onerror: null, result: null };
+                    const entries = [...replyRecords.entries()];
+                    queueMicrotask(() => {
+                      let index = 0;
+                      let continued = true;
+                      while (continued) {
+                        continued = false;
+                        if (index >= entries.length) {
+                          r.result = null;
+                          r.onsuccess?.({ target: r });
+                          break;
+                        }
+                        const [key, value] = entries[index];
+                        index += 1;
+                        idbStats.replyEntriesScanned += 1;
+                        r.result = { key, value, continue() { continued = true; } };
+                        r.onsuccess?.({ target: r });
+                      }
+                    });
                     return r;
                   },
                   get(key) {
@@ -10564,71 +10657,71 @@ test('adaptive pending-reply polling cuts 2000-record full scans to <=4/min, cle
     await harness.timers.advanceAsync(60_000);
 
     assert.deepEqual([...api.getPendingThreadIds()].sort(), ['thread-0', 'thread-1']);
-    assert.ok(
-      idbStats.replyGetAllKeys <= 4,
-      `expected <= 4 full getAllKeys scans per minute, got ${idbStats.replyGetAllKeys}`,
+    assert.equal(idbStats.replyGetAllKeys, 0, 'full scans must use openCursor instead of getAllKeys');
+    assert.equal(idbStats.replyGetAll, 0, 'full scans must use openCursor instead of getAll');
+    assert.equal(
+      idbStats.replyCursorScans,
+      1,
+      `expected only 1 startup cursor scan per minute, got ${idbStats.replyCursorScans}`,
     );
     assert.ok(
-      idbStats.replyGetAll <= 4,
-      `expected <= 4 full getAll scans per minute, got ${idbStats.replyGetAll}`,
-    );
-    assert.ok(
-      idbStats.replyGets >= 40 && idbStats.replyGets <= 60,
+      idbStats.replyGets >= 50 && idbStats.replyGets <= 62,
       `expected targeted store.get calls scaling with 2 pending IDs, got ${idbStats.replyGets}`,
     );
     assert.ok(
-      idbStats.replyEntriesScanned < 18_000,
-      `expected >85% reduction from 120,000 entries/min, got ${idbStats.replyEntriesScanned}`,
+      idbStats.replyEntriesScanned < 2_200,
+      `expected >98% reduction from 120,000 entries/min, got ${idbStats.replyEntriesScanned}`,
     );
 
     // Complete thread-0: targeted store.get clears it within 2 seconds without a full scan.
-    const fullScansBeforeComplete = idbStats.replyGetAllKeys;
+    const fullScansBeforeComplete = idbStats.replyCursorScans;
     const getsBeforeComplete = idbStats.replyGets;
     replyRecords.set('thread-0', JSON.stringify({ status: 'completed' }));
     await harness.timers.advanceAsync(2_000);
     assert.deepEqual([...api.getPendingThreadIds()], ['thread-1']);
-    assert.equal(idbStats.replyGetAllKeys, fullScansBeforeComplete);
+    assert.equal(idbStats.replyCursorScans, fullScansBeforeComplete);
     assert.equal(idbStats.replyGets, getsBeforeComplete + 2);
 
-    // Complete thread-1: clears within 2 seconds, then idle ticks do zero IDB reads until backoff.
+    // Complete thread-1: clears within 2 seconds, then idle ticks (>20s) do zero IDB reads.
     replyRecords.set('thread-1', JSON.stringify({ status: 'completed' }));
     await harness.timers.advanceAsync(2_000);
     assert.deepEqual([...api.getPendingThreadIds()], []);
 
-    const fullScansAtIdle = idbStats.replyGetAllKeys;
+    const fullScansAtIdle = idbStats.replyCursorScans;
     const getsAtIdle = idbStats.replyGets;
-    await harness.timers.advanceAsync(10_000);
-    assert.equal(idbStats.replyGetAllKeys, fullScansAtIdle);
-    assert.equal(idbStats.replyGets, getsAtIdle);
-
-    // A reply started in another tab appears within one idle backoff interval (<= 20s).
     replyRecords.set('thread-500', JSON.stringify({ status: 'pending' }));
-    await harness.timers.advanceAsync(10_000);
-    assert.deepEqual([...api.getPendingThreadIds()], ['thread-500']);
+    await harness.timers.advanceAsync(26_000);
+    assert.equal(idbStats.replyCursorScans, fullScansAtIdle, 'idle polling >20s must perform 0 full scans');
+    assert.equal(idbStats.replyGets, getsAtIdle, 'idle polling with 0 pending threads must perform 0 point gets');
+    assert.deepEqual([...api.getPendingThreadIds()], []);
 
-    // Observed chat network activity triggers full discovery on the next 2s poll.
+    // Observed mutating request with thread ID uses targeted store.get on the next 2s poll (0 full scans).
     replyRecords.set('thread-600', JSON.stringify({ status: 'pending' }));
     await harness.sandbox.fetch('https://app.zapia.com/api/v1/threads/thread-600/messages', { method: 'POST' });
     await harness.timers.advanceAsync(2_000);
-    assert.deepEqual([...api.getPendingThreadIds()].sort(), ['thread-500', 'thread-600']);
+    assert.deepEqual([...api.getPendingThreadIds()], ['thread-600']);
+    assert.equal(idbStats.replyCursorScans, fullScansAtIdle, 'targeted write must not trigger a full scan');
+    assert.equal(idbStats.replyGets, getsAtIdle + 1, 'targeted write must check candidate ID via 1 store.get');
 
-    // While hidden, zero polls run; returning to visible triggers exactly 1 deduplicated full scan.
-    const scansBeforeHide = idbStats.replyGetAllKeys;
+    // While hidden, zero polls run; returning to visible triggers exactly 1 deduplicated full scan
+    // and reconciles thread-500 started in another tab.
+    const scansBeforeHide = idbStats.replyCursorScans;
     const getsBeforeHide = idbStats.replyGets;
     harness.document.hidden = true;
     harness.document.dispatchEvent({ type: 'visibilitychange' });
     await harness.timers.advanceAsync(30_000);
-    assert.equal(idbStats.replyGetAllKeys, scansBeforeHide);
+    assert.equal(idbStats.replyCursorScans, scansBeforeHide);
     assert.equal(idbStats.replyGets, getsBeforeHide);
 
     harness.document.hidden = false;
     harness.document.dispatchEvent({ type: 'visibilitychange' });
     await harness.timers.advanceAsync(0);
     assert.equal(
-      idbStats.replyGetAllKeys,
+      idbStats.replyCursorScans,
       scansBeforeHide + 1,
       'visibilitychange must trigger exactly 1 deduplicated full scan',
     );
+    assert.deepEqual([...api.getPendingThreadIds()].sort(), ['thread-500', 'thread-600']);
   } finally {
     harness.dispose();
   }
@@ -10692,6 +10785,27 @@ test('memoized titleKeysForUnlabeled decodes each unlabeled blob once per catalo
                     getAll() {
                       const r = { onsuccess: null, onerror: null, result: [...replyRecords.values()] };
                       queueMicrotask(() => r.onsuccess?.());
+                      return r;
+                    },
+                    openCursor() {
+                      const r = { onsuccess: null, onerror: null, result: null };
+                      const entries = [...replyRecords.entries()];
+                      queueMicrotask(() => {
+                        let index = 0;
+                        let continued = true;
+                        while (continued) {
+                          continued = false;
+                          if (index >= entries.length) {
+                            r.result = null;
+                            r.onsuccess?.({ target: r });
+                            break;
+                          }
+                          const [key, value] = entries[index];
+                          index += 1;
+                          r.result = { key, value, continue() { continued = true; } };
+                          r.onsuccess?.({ target: r });
+                        }
+                      });
                       return r;
                     },
                     get(key) {
@@ -13047,9 +13161,15 @@ test('fetchRecentAssistantTexts and fetchThreadMessages bypass observedFetch via
     assert.equal(discoveryCalls, 0);
     assert.equal(api.getPendingFullScanRequested(), false);
 
-    // External host fetch through window.fetch still triggers observedFetch & pending discovery
+    // External read-only GET through window.fetch must not trigger pending discovery
     await harness.window.fetch('https://api.zapia.com/api/v1/threads/thread-0/messages?limit=12');
-    assert.ok(discoveryCalls >= 2, `expected observedFetch to trigger discovery on dispatch and resolve, got ${discoveryCalls}`);
+    assert.equal(discoveryCalls, 0, 'read-only GET must not trigger full-scan discovery');
+    assert.equal(api.getPendingFullScanRequested(), false);
+
+    // External unaddressed mutating POST through window.fetch triggers pending discovery once after settlement
+    harness.location.href = 'https://app.zapia.com/chat';
+    await harness.window.fetch('https://api.zapia.com/api/v1/messages', { method: 'POST' });
+    assert.equal(discoveryCalls, 1, `expected unaddressed POST to trigger discovery once after settlement, got ${discoveryCalls}`);
     assert.equal(api.getPendingFullScanRequested(), true);
 
     // Fallback safety: when rawFetch is null, internal helpers fall back to window.fetch cleanly
@@ -13120,6 +13240,28 @@ test('requestTitleSuggestion collapses 15s streaming and 6s scroll bursts to <=1
                     stats.replyRecordsRead += replyRecords.size;
                     const r = { onsuccess: null, onerror: null, result: [...replyRecords.values()] };
                     queueMicrotask(() => r.onsuccess?.());
+                    return r;
+                  },
+                  openCursor() {
+                    const r = { onsuccess: null, onerror: null, result: null };
+                    const entries = [...replyRecords.entries()];
+                    queueMicrotask(() => {
+                      let index = 0;
+                      let continued = true;
+                      while (continued) {
+                        continued = false;
+                        if (index >= entries.length) {
+                          r.result = null;
+                          r.onsuccess?.({ target: r });
+                          break;
+                        }
+                        const [key, value] = entries[index];
+                        index += 1;
+                        stats.replyRecordsRead += 1;
+                        r.result = { key, value, continue() { continued = true; } };
+                        r.onsuccess?.({ target: r });
+                      }
+                    });
                     return r;
                   },
                   get(key) {
@@ -15464,5 +15606,467 @@ test('syncRowWorkingState skips t("rowAction.working") when isWorking is false a
     assert.equal(record.statusEl, null);
   } finally {
     env.sandbox.__zapiaManager.dispose();
+  }
+});
+
+test('readPendingThreadIdsFromDb scans threadreplystatusbox in a single openCursor pass reading each record once', async () => {
+  const entries = new Map([
+    ['t1', JSON.stringify({ status: 'pending' })],
+    ['t2', JSON.stringify(JSON.stringify({ status: 'pending', statusText: 'Analisando' }))],
+    ['t3', JSON.stringify({ status: 'completed' })],
+    ['t4', 'not-valid-json-pending'],
+    ['t5', null],
+  ]);
+  const db = createMockIdbDatabase(entries);
+
+  const pending = await manager.readPendingThreadIdsFromDb(db);
+  assert.deepEqual([...pending].sort(), ['t1', 't2']);
+  assert.equal(db._transactions.length, 1);
+  assert.equal(db._transactions[0].mode, 'readonly');
+  assert.equal(db._transactions[0].getAllKeysCount, 0, 'must not call getAllKeys()');
+  assert.equal(db._transactions[0].getAllCount, 0, 'must not call getAll()');
+  assert.equal(db._transactions[0].cursorScans, 1, 'must open exactly 1 cursor');
+  assert.equal(db._transactions[0].cursorRecordsRead, entries.size, 'must read each record at most once');
+
+  // Empty store resolves to an empty Set in 1 cursor pass with 0 records read.
+  const emptyDb = createMockIdbDatabase(new Map());
+  const emptyPending = await manager.readPendingThreadIdsFromDb(emptyDb);
+  assert.deepEqual([...emptyPending], []);
+  assert.equal(emptyDb._transactions[0].cursorScans, 1);
+  assert.equal(emptyDb._transactions[0].cursorRecordsRead, 0);
+});
+
+test('isThreadOrChatActivityRequest and extractPendingCandidateThreadIds restrict triggers to writes and extract target IDs', () => {
+  // Read-only GET, HEAD, and OPTIONS requests never trigger pending discovery.
+  assert.equal(manager.isThreadOrChatActivityRequest('https://app.zapia.com/api/v1/threads?limit=50'), false);
+  assert.equal(manager.isThreadOrChatActivityRequest('https://app.zapia.com/api/v1/threads/t1/messages?limit=12', { method: 'GET' }), false);
+  assert.equal(manager.isThreadOrChatActivityRequest('https://app.zapia.com/api/v1/chats/t1', { method: 'HEAD' }), false);
+  assert.equal(manager.isThreadOrChatActivityRequest('https://app.zapia.com/api/v1/messages', { method: 'OPTIONS' }), false);
+  assert.equal(manager.isThreadOrChatActivityRequest('https://app.zapia.com/static/app.js', { method: 'POST' }), false);
+
+  // Mutating API requests trigger pending discovery.
+  assert.equal(manager.isThreadOrChatActivityRequest('https://app.zapia.com/api/v1/threads/t1/messages', { method: 'POST' }), true);
+  assert.equal(manager.isThreadOrChatActivityRequest('https://app.zapia.com/api/v1/threads/t1/label', { method: 'PATCH' }), true);
+  assert.equal(manager.isThreadOrChatActivityRequest('https://app.zapia.com/api/v1/messages', { method: 'POST' }), true);
+  assert.equal(manager.isThreadOrChatActivityRequest({ url: 'https://app.zapia.com/api/v1/chats/t2', method: 'DELETE' }), true);
+
+  // Candidate ID extraction from path (URL-decoded), query params, JSON body, and active route fallback.
+  assert.deepEqual(
+    manager.extractPendingCandidateThreadIds(
+      'https://app.zapia.com/api/v1/threads/ape%40abc-123/messages',
+      { method: 'POST' },
+      'https://app.zapia.com/chat?pulsusNumber=other-thread',
+    ),
+    ['ape@abc-123'],
+  );
+  assert.deepEqual(
+    manager.extractPendingCandidateThreadIds(
+      'https://app.zapia.com/api/v1/messages?thread_id=thread-q1',
+      { method: 'POST' },
+      'https://app.zapia.com/chat',
+    ),
+    ['thread-q1'],
+  );
+  assert.deepEqual(
+    manager.extractPendingCandidateThreadIds(
+      'https://app.zapia.com/api/v1/messages',
+      { method: 'POST', body: JSON.stringify({ threadId: 'thread-body-1' }) },
+      'https://app.zapia.com/chat',
+    ),
+    ['thread-body-1'],
+  );
+  assert.deepEqual(
+    manager.extractPendingCandidateThreadIds(
+      'https://app.zapia.com/api/v1/messages',
+      { method: 'POST', body: JSON.stringify({ content: 'hello' }) },
+      'https://app.zapia.com/chat?pulsusNumber=thread-route-1',
+    ),
+    ['thread-route-1'],
+  );
+  // Non-thread path segment ('new') falls back to route or empty (unaddressed write).
+  assert.deepEqual(
+    manager.extractPendingCandidateThreadIds(
+      'https://app.zapia.com/api/v1/threads/new',
+      { method: 'POST' },
+      'https://app.zapia.com/chat',
+    ),
+    [],
+  );
+});
+
+test('pending-reply regression: GET browsing and >20s idle do 0 full scans; targeted writes, unaddressed writes, and visibilitychange work', async () => {
+  const startTime = 1_700_000_000_000;
+  const replyRecords = new Map();
+  for (let i = 0; i < 1000; i += 1) {
+    replyRecords.set(`thread-${i}`, JSON.stringify({ status: 'completed' }));
+  }
+
+  const stats = {
+    cursorScans: 0,
+    getAllKeys: 0,
+    getAll: 0,
+    gets: 0,
+    recordsRead: 0,
+    discoveryCalls: 0,
+  };
+
+  const makeMockIdb = () => ({
+    open(name) {
+      const req = {
+        onsuccess: null,
+        onerror: null,
+        onupgradeneeded: null,
+        result: {
+          objectStoreNames: { contains: () => true },
+          close() {},
+          transaction() {
+            return {
+              objectStore() {
+                if (name !== 'threadreplystatusbox') {
+                  return {
+                    getAllKeys() {
+                      const r = { onsuccess: null, onerror: null, result: [] };
+                      queueMicrotask(() => r.onsuccess?.());
+                      return r;
+                    },
+                    get() {
+                      const r = { onsuccess: null, onerror: null, result: undefined };
+                      queueMicrotask(() => r.onsuccess?.());
+                      return r;
+                    },
+                  };
+                }
+                return {
+                  getAllKeys() {
+                    stats.getAllKeys += 1;
+                    stats.recordsRead += replyRecords.size;
+                    const r = { onsuccess: null, onerror: null, result: [...replyRecords.keys()] };
+                    queueMicrotask(() => r.onsuccess?.());
+                    return r;
+                  },
+                  getAll() {
+                    stats.getAll += 1;
+                    stats.recordsRead += replyRecords.size;
+                    const r = { onsuccess: null, onerror: null, result: [...replyRecords.values()] };
+                    queueMicrotask(() => r.onsuccess?.());
+                    return r;
+                  },
+                  openCursor() {
+                    stats.cursorScans += 1;
+                    const r = { onsuccess: null, onerror: null, result: null };
+                    const entries = [...replyRecords.entries()];
+                    queueMicrotask(() => {
+                      let index = 0;
+                      let continued = true;
+                      while (continued) {
+                        continued = false;
+                        if (index >= entries.length) {
+                          r.result = null;
+                          r.onsuccess?.({ target: r });
+                          break;
+                        }
+                        const [key, value] = entries[index];
+                        index += 1;
+                        stats.recordsRead += 1;
+                        r.result = { key, value, continue() { continued = true; } };
+                        r.onsuccess?.({ target: r });
+                      }
+                    });
+                    return r;
+                  },
+                  get(key) {
+                    stats.gets += 1;
+                    stats.recordsRead += 1;
+                    const r = { onsuccess: null, onerror: null, result: replyRecords.get(key) };
+                    queueMicrotask(() => r.onsuccess?.());
+                    return r;
+                  },
+                };
+              },
+            };
+          },
+        },
+      };
+      queueMicrotask(() => req.onsuccess?.());
+      return req;
+    },
+  });
+
+  const harness = createUserscriptVmHarness({
+    vmMode: 'createContext',
+    url: 'https://app.zapia.com/chat?pulsusNumber=thread-10',
+    alwaysConnected: true,
+    disableQueries: true,
+    virtualTimers: { startTime },
+    dateMode: 'virtual',
+    fetch: () => Promise.resolve({
+      ok: true,
+      status: 200,
+      clone() { return this; },
+      async json() { return { threads: [], threads_pinned: [], has_more: false, next_cursor: null }; },
+    }),
+    sandboxOverrides: {
+      indexedDB: makeMockIdb(),
+      requestAnimationFrame: () => 1,
+      cancelAnimationFrame: () => {},
+    },
+    transformSource: (source) => source
+      .replace(
+        'function markPendingDiscoveryNeeded() {',
+        'function markPendingDiscoveryNeeded() { window.__testOnDiscovery?.();',
+      )
+      .replace(
+        'installThreadListObserver();',
+        `window.__testPendingReg = {
+          getPendingThreadIds: () => [...pendingThreadIds],
+          recordThreadsPages,
+        };
+        installThreadListObserver();`,
+      ),
+  });
+
+  try {
+    harness.sandbox.__testOnDiscovery = () => { stats.discoveryCalls += 1; };
+    const api = harness.sandbox.__testPendingReg;
+    api.recordThreadsPages([
+      {
+        request: { before: null, unreadOnly: false },
+        body: {
+          threads: [
+            { id: 'thread-10', label: 'Chat 10', unread_count: 0 },
+            { id: 'thread-20', label: 'Chat 20', unread_count: 0 },
+            { id: 'thread-30', label: 'Chat 30', unread_count: 0 },
+            { id: 'thread-40', label: 'Chat 40', unread_count: 0 },
+          ],
+          threads_pinned: [],
+          has_more: false,
+          next_cursor: null,
+        },
+      },
+    ]);
+
+    // Startup performs exactly 1 single-pass cursor scan (1,000 records, 0 getAllKeys/getAll).
+    await harness.timers.advanceAsync(0);
+    assert.equal(stats.cursorScans, 1);
+    assert.equal(stats.getAllKeys, 0);
+    assert.equal(stats.getAll, 0);
+    assert.equal(stats.recordsRead, 1000);
+
+    // Reset counters after startup.
+    stats.cursorScans = 0;
+    stats.gets = 0;
+    stats.recordsRead = 0;
+    stats.discoveryCalls = 0;
+
+    // 1. Read-only GET browsing (threads, chats, messages) triggers 0 full scans and 0 IDB reads.
+    for (let i = 0; i < 10; i += 1) {
+      await harness.sandbox.fetch(`https://app.zapia.com/api/v1/threads/thread-${i}/messages?limit=20`);
+      await harness.sandbox.fetch(`https://app.zapia.com/api/v1/chats/thread-${i}`);
+      await harness.sandbox.fetch('https://app.zapia.com/api/v1/threads?limit=50');
+    }
+    await harness.timers.advanceAsync(4_000);
+    assert.equal(stats.cursorScans, 0, 'GET browsing must invoke 0 full scans');
+    assert.equal(stats.gets, 0, 'GET browsing must invoke 0 point gets');
+    assert.equal(stats.discoveryCalls, 0);
+
+    // 2. Staying idle for 60s (>20s) with 0 pending threads invokes 0 full scans and 0 IDB reads.
+    await harness.timers.advanceAsync(60_000);
+    assert.equal(stats.cursorScans, 0, 'idle >20s with 0 pending must invoke 0 full scans');
+    assert.equal(stats.gets, 0);
+    assert.equal(stats.recordsRead, 0);
+
+    // 3. Mutating write with explicit thread ID uses targeted store.get within one 2s poll, then tracks until cleared.
+    replyRecords.set('thread-20', JSON.stringify({ status: 'pending' }));
+    await harness.sandbox.fetch('https://app.zapia.com/api/v1/threads/thread-20/messages', { method: 'POST' });
+    await harness.timers.advanceAsync(2_000);
+    assert.deepEqual([...api.getPendingThreadIds()], ['thread-20']);
+    assert.equal(stats.cursorScans, 0, 'targeted write must not invoke a full scan');
+    assert.equal(stats.gets, 1);
+
+    // Clears promptly via 2s targeted polling.
+    replyRecords.set('thread-20', JSON.stringify({ status: 'completed' }));
+    await harness.timers.advanceAsync(2_000);
+    assert.deepEqual([...api.getPendingThreadIds()], []);
+    assert.equal(stats.cursorScans, 0);
+    assert.equal(stats.gets, 2);
+
+    // 4. Mutating write without thread ID in URL falls back to active pulsusNumber route param (thread-10).
+    replyRecords.set('thread-10', JSON.stringify({ status: 'pending' }));
+    await harness.sandbox.fetch('https://app.zapia.com/api/v1/messages', { method: 'POST' });
+    await harness.timers.advanceAsync(2_000);
+    assert.deepEqual([...api.getPendingThreadIds()], ['thread-10']);
+    assert.equal(stats.cursorScans, 0, 'route pulsusNumber fallback must use targeted lookup without full scan');
+    replyRecords.set('thread-10', JSON.stringify({ status: 'completed' }));
+    await harness.timers.advanceAsync(2_000);
+    assert.deepEqual([...api.getPendingThreadIds()], []);
+
+    // 5. Unaddressed mutating write (no thread ID in request or route) triggers exactly 1 coalesced full scan.
+    harness.location.href = 'https://app.zapia.com/chat';
+    replyRecords.set('thread-30', JSON.stringify({ status: 'pending' }));
+    const scansBeforeUnaddressed = stats.cursorScans;
+    await harness.sandbox.fetch('https://app.zapia.com/api/v1/messages', { method: 'POST' });
+    await harness.sandbox.fetch('https://app.zapia.com/api/v1/messages', { method: 'POST' });
+    assert.equal(stats.discoveryCalls, 2, 'each settled unaddressed write flags discovery once, not twice');
+    await harness.timers.advanceAsync(2_000);
+    assert.equal(stats.cursorScans, scansBeforeUnaddressed + 1, 'multiple unaddressed writes coalesce to 1 full scan');
+    assert.deepEqual([...api.getPendingThreadIds()], ['thread-30']);
+
+    // 6. Returning to tab via visibilitychange reconciles replies created in another tab.
+    replyRecords.set('thread-40', JSON.stringify({ status: 'pending' }));
+    harness.document.hidden = true;
+    harness.document.dispatchEvent({ type: 'visibilitychange' });
+    harness.document.hidden = false;
+    harness.document.dispatchEvent({ type: 'visibilitychange' });
+    await harness.timers.advanceAsync(0);
+    assert.deepEqual([...api.getPendingThreadIds()].sort(), ['thread-30', 'thread-40']);
+  } finally {
+    harness.dispose();
+  }
+});
+
+test('benchmark: 1,000-record mock store cuts steady-state IDB reads by >95% across idle polling and read-only browsing', async () => {
+  const STORE_SIZE = 1000;
+  const IDLE_MS = 60_000;
+  const BROWSE_GET_COUNT = 20;
+
+  // Legacy baseline calculation (before this change):
+  // - Every full scan called getAllKeys() + getAll() = 2 * STORE_SIZE record reads.
+  // - 60s of idle polling at 20s idle full-scan interval = 3 idle full scans (6,000 reads).
+  // - 20 read-only GET requests, each calling markPendingDiscoveryNeeded() on start & resolve
+  //   spaced across poll ticks = at least 20 full scans (40,000 reads).
+  const legacyReadsPerFullScan = 2 * STORE_SIZE;
+  const legacyIdleFullScans = Math.floor(IDLE_MS / 20_000);
+  const legacyBrowseFullScans = BROWSE_GET_COUNT;
+  const legacySteadyStateReads = (legacyIdleFullScans + legacyBrowseFullScans) * legacyReadsPerFullScan;
+
+  const startTime = 1_700_000_000_000;
+  const replyRecords = new Map();
+  for (let i = 0; i < STORE_SIZE; i += 1) {
+    replyRecords.set(`thread-${i}`, JSON.stringify({ status: 'completed' }));
+  }
+
+  const afterStats = {
+    startupRecordsRead: 0,
+    steadyStateCursorScans: 0,
+    steadyStateGets: 0,
+    steadyStateRecordsRead: 0,
+  };
+  let phase = 'startup';
+
+  const makeMockIdb = () => ({
+    open(name) {
+      const req = {
+        onsuccess: null,
+        onerror: null,
+        onupgradeneeded: null,
+        result: {
+          objectStoreNames: { contains: () => true },
+          close() {},
+          transaction() {
+            return {
+              objectStore() {
+                if (name !== 'threadreplystatusbox') {
+                  return {
+                    getAllKeys() {
+                      const r = { onsuccess: null, onerror: null, result: [] };
+                      queueMicrotask(() => r.onsuccess?.());
+                      return r;
+                    },
+                    get() {
+                      const r = { onsuccess: null, onerror: null, result: undefined };
+                      queueMicrotask(() => r.onsuccess?.());
+                      return r;
+                    },
+                  };
+                }
+                return {
+                  openCursor() {
+                    if (phase === 'steady') afterStats.steadyStateCursorScans += 1;
+                    const r = { onsuccess: null, onerror: null, result: null };
+                    const entries = [...replyRecords.entries()];
+                    queueMicrotask(() => {
+                      let index = 0;
+                      let continued = true;
+                      while (continued) {
+                        continued = false;
+                        if (index >= entries.length) {
+                          r.result = null;
+                          r.onsuccess?.({ target: r });
+                          break;
+                        }
+                        const [key, value] = entries[index];
+                        index += 1;
+                        if (phase === 'startup') afterStats.startupRecordsRead += 1;
+                        else afterStats.steadyStateRecordsRead += 1;
+                        r.result = { key, value, continue() { continued = true; } };
+                        r.onsuccess?.({ target: r });
+                      }
+                    });
+                    return r;
+                  },
+                  get(key) {
+                    if (phase === 'steady') {
+                      afterStats.steadyStateGets += 1;
+                      afterStats.steadyStateRecordsRead += 1;
+                    }
+                    const r = { onsuccess: null, onerror: null, result: replyRecords.get(key) };
+                    queueMicrotask(() => r.onsuccess?.());
+                    return r;
+                  },
+                };
+              },
+            };
+          },
+        },
+      };
+      queueMicrotask(() => req.onsuccess?.());
+      return req;
+    },
+  });
+
+  const harness = createUserscriptVmHarness({
+    vmMode: 'createContext',
+    url: 'https://app.zapia.com/chat?pulsusNumber=thread-0',
+    alwaysConnected: true,
+    disableQueries: true,
+    virtualTimers: { startTime },
+    dateMode: 'virtual',
+    fetch: () => Promise.resolve({
+      ok: true,
+      status: 200,
+      clone() { return this; },
+      async json() { return { threads: [], threads_pinned: [], has_more: false, next_cursor: null }; },
+    }),
+    sandboxOverrides: {
+      indexedDB: makeMockIdb(),
+      requestAnimationFrame: () => 1,
+      cancelAnimationFrame: () => {},
+    },
+  });
+
+  try {
+    // Startup full scan: 1,000 reads (down 50% from legacy 2,000 reads).
+    await harness.timers.advanceAsync(0);
+    assert.equal(afterStats.startupRecordsRead, STORE_SIZE);
+    assert.equal(afterStats.startupRecordsRead, legacyReadsPerFullScan / 2);
+
+    // Steady state: 20 read-only GET browsing requests + 60s idle polling.
+    phase = 'steady';
+    for (let i = 0; i < BROWSE_GET_COUNT; i += 1) {
+      await harness.sandbox.fetch(`https://app.zapia.com/api/v1/threads/thread-${i}/messages?limit=20`);
+      await harness.timers.advanceAsync(2_000);
+    }
+    await harness.timers.advanceAsync(IDLE_MS);
+
+    const reductionRatio = 1 - (afterStats.steadyStateRecordsRead / legacySteadyStateReads);
+    assert.equal(afterStats.steadyStateCursorScans, 0, '0 steady-state full scans during idle + GET browsing');
+    assert.equal(afterStats.steadyStateGets, 0, '0 steady-state point gets with 0 pending threads');
+    assert.equal(afterStats.steadyStateRecordsRead, 0);
+    assert.ok(
+      reductionRatio > 0.95,
+      `expected >95% steady-state read reduction (before=${legacySteadyStateReads}, after=${afterStats.steadyStateRecordsRead})`,
+    );
+  } finally {
+    harness.dispose();
   }
 });
