@@ -1323,6 +1323,204 @@ test('mergeChatList tracks mid-list inserts and pinned toggles across firstUnpin
   ]);
 });
 
+test('createChatListMerger supports incremental add(), size tracking, and lazy items caching', () => {
+  const existing = [
+    { id: 'p1', title: 'P1', pinned: true, threadId: 't-p1' },
+    { id: 'u1', title: 'U1', pinned: false, threadId: 't-u1' },
+  ];
+  const merger = manager.createChatListMerger(existing);
+  assert.equal(merger.size, 2);
+
+  const initialItems = merger.items;
+  assert.notEqual(initialItems, existing);
+  assert.equal(merger.items, initialItems);
+
+  // Unchanged batch keeps the cached items array intact.
+  assert.equal(merger.add([{ id: 'u1', title: 'U1', pinned: false }]), 2);
+  assert.equal(merger.size, 2);
+  assert.equal(merger.items, initialItems);
+
+  // Inserting a new chat invalidates the cached array and updates size.
+  assert.equal(merger.add([{ id: 'u0', title: 'U0', pinned: false }]), 3);
+  assert.equal(merger.size, 3);
+  const afterInsert = merger.items;
+  assert.notEqual(afterInsert, initialItems);
+  assert.deepEqual(afterInsert.map((c) => c.id), ['p1', 'u0', 'u1']);
+  assert.equal(merger.items, afterInsert);
+
+  // Updating an existing chat invalidates the cached array without changing size.
+  assert.equal(merger.add([{ id: 'u1', title: 'U1 renamed', pinned: false }]), 3);
+  assert.equal(merger.size, 3);
+  const afterUpdate = merger.items;
+  assert.notEqual(afterUpdate, afterInsert);
+  assert.deepEqual(afterUpdate[2], { id: 'u1', title: 'U1 renamed', pinned: false, threadId: 't-u1' });
+  assert.deepEqual(existing.map((c) => c.title), ['P1', 'U1']);
+});
+
+test('createChatListMerger preserves first-occurrence indexing when existing contains duplicate ids', () => {
+  const existing = [
+    { id: 'a', title: 'A first', pinned: true, threadId: 't-a1' },
+    { id: 'b', title: 'B', pinned: false },
+    { id: 'a', title: 'A duplicate', pinned: false, threadId: 't-a2' },
+  ];
+  const merger = manager.createChatListMerger(existing);
+  assert.equal(merger.size, 3);
+
+  merger.add([
+    { id: 'p0', title: 'P0', pinned: true },
+    { id: 'a', title: 'A updated', pinned: false },
+    { id: 'n1', title: 'N1', pinned: false },
+  ]);
+
+  assert.equal(merger.size, 5);
+  assert.deepEqual(
+    merger.items.map((c) => [c.id, c.title, Boolean(c.pinned), c.threadId ?? null]),
+    [
+      ['p0', 'P0', true, null],
+      ['a', 'A updated', false, 't-a1'],
+      ['n1', 'N1', false, null],
+      ['b', 'B', false, null],
+      ['a', 'A duplicate', false, 't-a2'],
+    ],
+  );
+});
+
+test('createChatListMerger handles rapid pin toggles and matches reference array semantics', () => {
+  // Rapid pin/unpin sequence across multiple boundary transitions.
+  const merger = manager.createChatListMerger([
+    { id: 'p1', title: 'P1', pinned: true },
+    { id: 'p2', title: 'P2', pinned: true },
+    { id: 'p3', title: 'P3', pinned: true },
+    { id: 'u1', title: 'U1', pinned: false },
+  ]);
+
+  // Unpin p1 (moves boundary back to p1), then insert unpinned n1 after p1.
+  merger.add([
+    { id: 'p1', title: 'P1', pinned: false },
+    { id: 'n1', title: 'N1', pinned: false },
+  ]);
+  assert.deepEqual(merger.items.map((c) => c.id), ['p1', 'n1', 'p2', 'p3', 'u1']);
+
+  // Re-pin p1 (boundary advances to n1), then re-pin n1 (boundary skips p2, p3 to u1).
+  merger.add([
+    { id: 'p1', title: 'P1', pinned: true },
+    { id: 'n1', title: 'N1', pinned: true },
+    { id: 'n2', title: 'N2', pinned: false },
+  ]);
+  assert.deepEqual(merger.items.map((c) => c.id), ['p1', 'n1', 'p2', 'p3', 'n2', 'u1']);
+
+  // Pin n2 and u1 so all chats are pinned, then append an unpinned chat at tail.
+  merger.add([
+    { id: 'n2', title: 'N2', pinned: true },
+    { id: 'u1', title: 'U1', pinned: true },
+    { id: 'u2', title: 'U2', pinned: false },
+  ]);
+  assert.deepEqual(merger.items.map((c) => c.id), ['p1', 'n1', 'p2', 'p3', 'n2', 'u1', 'u2']);
+
+  // Reference array-based implementation to verify deterministic fuzz parity.
+  function referenceMerge(existing, batches) {
+    const items = [...existing];
+    const indexById = new Map();
+    let firstUnpinned = items.length;
+    for (let i = 0; i < items.length; i += 1) {
+      if (!indexById.has(items[i].id)) indexById.set(items[i].id, i);
+      if (firstUnpinned === items.length && !items[i].pinned) firstUnpinned = i;
+    }
+    for (const found of batches) {
+      let anchor = -1;
+      for (const chat of found) {
+        const at = indexById.get(chat.id);
+        if (at !== undefined) {
+          const current = items[at];
+          const prevPinned = Boolean(current.pinned);
+          const next = { ...current, ...chat };
+          const nextPinned = Boolean(next.pinned);
+          items[at] = next;
+          if (prevPinned !== nextPinned) {
+            if (!nextPinned) {
+              if (at < firstUnpinned) firstUnpinned = at;
+            } else if (at === firstUnpinned) {
+              let nextFirst = firstUnpinned + 1;
+              while (nextFirst < items.length && items[nextFirst].pinned) nextFirst += 1;
+              firstUnpinned = nextFirst;
+            }
+          }
+          anchor = at;
+          continue;
+        }
+        let position = anchor + 1;
+        if (!chat.pinned) position = Math.max(position, firstUnpinned);
+        items.splice(position, 0, chat);
+        indexById.set(chat.id, position);
+        for (let i = position + 1; i < items.length; i += 1) {
+          const id = items[i].id;
+          if (indexById.get(id) === i - 1) indexById.set(id, i);
+        }
+        if (position <= firstUnpinned && chat.pinned) firstUnpinned += 1;
+        anchor = position;
+      }
+    }
+    return items;
+  }
+
+  let seed = 0x5eed1234;
+  const nextRand = () => {
+    seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+    return seed / 0x100000000;
+  };
+
+  for (let trial = 0; trial < 25; trial += 1) {
+    const existing = Array.from({ length: 8 }, (_, idx) => ({
+      id: `c${idx % 6}`,
+      title: `Init ${idx}`,
+      pinned: nextRand() < 0.4,
+    }));
+    const batches = Array.from({ length: 12 }, (_, b) => Array.from({ length: 5 }, (_, k) => ({
+      id: `c${Math.floor(nextRand() * 18)}`,
+      title: `B${b}-${k}`,
+      pinned: nextRand() < 0.35,
+    })));
+
+    const actualMerger = manager.createChatListMerger(existing);
+    for (const batch of batches) {
+      actualMerger.add(batch);
+    }
+    const expected = referenceMerge(existing, batches);
+    assert.equal(actualMerger.size, expected.length);
+    assert.deepEqual(actualMerger.items, expected);
+  }
+});
+
+test('createChatListMerger scales linearly across a 4,000-chat upward scan', () => {
+  const total = 4000;
+  const windowSize = 25;
+  const step = 10;
+  const chats = Array.from({ length: total }, (_, i) => ({
+    id: `chat-${i}`,
+    title: `Chat ${i}`,
+    pinned: i < 5,
+  }));
+
+  const windows = [];
+  for (let start = total - windowSize; ; start = Math.max(0, start - step)) {
+    windows.push(chats.slice(start, start + windowSize));
+    if (start === 0) break;
+  }
+
+  const startMs = performance.now();
+  const merger = manager.createChatListMerger();
+  for (const win of windows) {
+    merger.add(win);
+  }
+  const merged = merger.items;
+  const elapsedMs = performance.now() - startMs;
+
+  assert.equal(merger.size, total);
+  assert.equal(merged.length, total);
+  assert.deepEqual(merged.map((c) => c.id), chats.map((c) => c.id));
+  assert.ok(elapsedMs < 200, `Expected 4,000-chat upward scan under 200ms, got ${elapsedMs.toFixed(1)}ms`);
+});
+
 test('chatRangeIds returns the inclusive range in list order, whichever way it was clicked', () => {
   const chats = ['a', 'b', 'c', 'd', 'e'].map((id) => ({ id }));
   assert.deepEqual(manager.chatRangeIds(chats, 'b', 'd'), ['b', 'c', 'd']);

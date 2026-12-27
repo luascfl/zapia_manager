@@ -1927,78 +1927,142 @@
   }
 
   function createChatListMerger(existing = []) {
-    const items = [...existing];
-    const indexById = new Map();
-    let firstUnpinned = items.length;
+    const nodeById = new Map();
+    let head = null;
+    let tail = null;
+    let firstUnpinnedNode = null;
+    let size = 0;
+    let cachedItems = null;
 
-    for (let i = 0; i < items.length; i += 1) {
-      const item = items[i];
-      if (!indexById.has(item.id)) indexById.set(item.id, i);
-      if (firstUnpinned === items.length && !item.pinned) {
-        firstUnpinned = i;
+    function insertBefore(node, beforeNode) {
+      if (!beforeNode) {
+        node.prev = tail;
+        node.next = null;
+        if (tail) {
+          tail.next = node;
+        } else {
+          head = node;
+        }
+        tail = node;
+      } else {
+        const prev = beforeNode.prev;
+        node.prev = prev;
+        node.next = beforeNode;
+        if (prev) {
+          prev.next = node;
+        } else {
+          head = node;
+        }
+        beforeNode.prev = node;
+      }
+      size += 1;
+    }
+
+    for (const item of existing) {
+      const inPinnedPrefix = firstUnpinnedNode === null && Boolean(item.pinned);
+      const node = {
+        chat: item,
+        prev: null,
+        next: null,
+        inPinnedPrefix,
+      };
+      insertBefore(node, null);
+      if (!nodeById.has(item.id)) nodeById.set(item.id, node);
+      if (firstUnpinnedNode === null && !item.pinned) {
+        firstUnpinnedNode = node;
       }
     }
 
-    return {
-      items,
-      merge(found) {
-        let anchor = -1;
+    function getItems() {
+      if (cachedItems) return cachedItems;
+      const list = new Array(size);
+      let index = 0;
+      for (let cursor = head; cursor; cursor = cursor.next) {
+        list[index] = cursor.chat;
+        index += 1;
+      }
+      cachedItems = list;
+      return list;
+    }
 
-        for (const chat of found) {
-          const at = indexById.get(chat.id);
+    function add(found) {
+      let anchor = null;
 
-          if (at !== undefined) {
-            const current = items[at];
-            if (!chatFieldsUnchanged(current, chat)) {
-              const prevPinned = Boolean(current.pinned);
-              // Keep what only the server list knows (thread id), refresh what the sidebar shows.
-              const next = { ...current, ...chat };
-              const nextPinned = Boolean(next.pinned);
-              items[at] = next;
+      for (const chat of found) {
+        const node = nodeById.get(chat.id);
 
-              if (prevPinned !== nextPinned) {
-                if (!nextPinned) {
-                  if (at < firstUnpinned) firstUnpinned = at;
-                } else if (at === firstUnpinned) {
-                  let nextFirst = firstUnpinned + 1;
-                  while (nextFirst < items.length && items[nextFirst].pinned) {
-                    nextFirst += 1;
+        if (node !== undefined) {
+          const current = node.chat;
+          if (!chatFieldsUnchanged(current, chat)) {
+            const prevPinned = Boolean(current.pinned);
+            // Keep what only the server list knows (thread id), refresh what the sidebar shows.
+            const next = { ...current, ...chat };
+            const nextPinned = Boolean(next.pinned);
+            node.chat = next;
+            cachedItems = null;
+
+            if (prevPinned !== nextPinned) {
+              if (!nextPinned) {
+                if (node.inPinnedPrefix) {
+                  let cursor = node;
+                  while (cursor && cursor !== firstUnpinnedNode) {
+                    cursor.inPinnedPrefix = false;
+                    cursor = cursor.next;
                   }
-                  firstUnpinned = nextFirst;
+                  firstUnpinnedNode = node;
                 }
-              }
-            }
-            anchor = at;
-            continue;
-          }
-
-          let position = anchor + 1;
-          if (!chat.pinned) {
-            // A chat that is not pinned never goes inside the pinned block at the top.
-            position = Math.max(position, firstUnpinned);
-          }
-
-          if (position === items.length) {
-            items.push(chat);
-            indexById.set(chat.id, position);
-          } else {
-            items.splice(position, 0, chat);
-            indexById.set(chat.id, position);
-            for (let i = position + 1; i < items.length; i += 1) {
-              const id = items[i].id;
-              if (indexById.get(id) === i - 1) {
-                indexById.set(id, i);
+              } else if (node === firstUnpinnedNode) {
+                node.inPinnedPrefix = true;
+                let cursor = node.next;
+                while (cursor && cursor.chat.pinned) {
+                  cursor.inPinnedPrefix = true;
+                  cursor = cursor.next;
+                }
+                firstUnpinnedNode = cursor;
               }
             }
           }
-
-          if (position <= firstUnpinned && chat.pinned) {
-            firstUnpinned += 1;
-          }
-          anchor = position;
+          anchor = node;
+          continue;
         }
 
-        return items;
+        const inOrBeforePinnedPrefix = anchor === null || anchor.inPinnedPrefix;
+        let beforeNode = anchor ? anchor.next : head;
+        if (!chat.pinned && inOrBeforePinnedPrefix) {
+          // A chat that is not pinned never goes inside the pinned block at the top.
+          beforeNode = firstUnpinnedNode;
+        }
+
+        const newNode = {
+          chat,
+          prev: null,
+          next: null,
+          inPinnedPrefix: Boolean(chat.pinned) && inOrBeforePinnedPrefix,
+        };
+        insertBefore(newNode, beforeNode);
+        nodeById.set(chat.id, newNode);
+        cachedItems = null;
+
+        if (!chat.pinned && beforeNode === firstUnpinnedNode) {
+          firstUnpinnedNode = newNode;
+        }
+        anchor = newNode;
+      }
+
+      return size;
+    }
+
+    return {
+      get size() {
+        return size;
+      },
+      get items() {
+        return getItems();
+      },
+      add,
+      merge(found) {
+        add(found);
+        return getItems();
       },
     };
   }
@@ -9134,9 +9198,9 @@
 
       for (;;) {
         if (signal.aborted) throw createAbortError('Chat scan canceled.');
-        merger.merge(collectSidebarChats());
-        if (merger.items.length !== scanFoundCount) {
-          scanFoundCount = merger.items.length;
+        merger.add(collectSidebarChats());
+        if (merger.size !== scanFoundCount) {
+          scanFoundCount = merger.size;
           renderManagerPanel();
         }
 
@@ -9145,19 +9209,19 @@
 
       for (;;) {
         if (signal.aborted) throw createAbortError('Chat scan canceled.');
-        merger.merge(collectSidebarChats());
-        if (merger.items.length !== scanFoundCount) {
-          scanFoundCount = merger.items.length;
+        merger.add(collectSidebarChats());
+        if (merger.size !== scanFoundCount) {
+          scanFoundCount = merger.size;
           renderManagerPanel();
         }
 
         if (!(await scrollSidebarStep(-SIDEBAR_SCROLL_STEP, signal))) break;
       }
 
-      merger.merge(collectSidebarChats());
-      scanFoundCount = merger.items.length;
+      merger.add(collectSidebarChats());
+      scanFoundCount = merger.size;
 
-      if (merger.items.length) {
+      if (merger.size) {
         setKnownChats(merger.items);
         catalogueComplete = true;
         pruneSelection();
@@ -9167,7 +9231,7 @@
     } catch (error) {
       if (error?.name === 'AbortError') {
         aborted = true;
-        if (merger.items.length) {
+        if (merger.size) {
           setKnownChats(mergeChatList(knownChats, merger.items));
           pruneSelection();
         }
