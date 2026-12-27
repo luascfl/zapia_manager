@@ -253,10 +253,12 @@
       'export.mediaImage': 'Imagem',
       'export.mediaGeneric': 'Mídia',
       'export.empty': '(sem mensagens)',
-      'copy.doneCopiedOne': 'Copiada 1 conversa, {messages} mensagens.',
-      'copy.doneCopiedMany': 'Copiadas {count} conversas, {messages} mensagens.',
-      'copy.donePreparedOne': 'Preparada 1 conversa, {messages} mensagens.',
-      'copy.donePreparedMany': 'Preparadas {count} conversas, {messages} mensagens.',
+      'copy.messageOne': 'mensagem',
+      'copy.messageMany': 'mensagens',
+      'copy.doneCopiedOne': 'Copiada 1 conversa, {messages} {messageLabel}.',
+      'copy.doneCopiedMany': 'Copiadas {count} conversas, {messages} {messageLabel}.',
+      'copy.donePreparedOne': 'Preparada 1 conversa, {messages} {messageLabel}.',
+      'copy.donePreparedMany': 'Preparadas {count} conversas, {messages} {messageLabel}.',
       'copy.skippedSuffix': ' Não encontradas no Zapia: {missing}.',
       'copy.failedSuffix': ' Falha em: {names}{more}. {reason}',
       'copy.allFailed': 'Não foi possível copiar o contexto. Falha em: {names}{more}. {reason}',
@@ -268,10 +270,12 @@
       'copy.diagnosticCopyFailed': 'Não foi possível copiar o relatório de diagnóstico.',
       'batch.verbPrefixing': 'Prefixando',
       'batch.pastPrefixed': 'Prefixadas',
+      'batch.pastPrefixedOne': 'Prefixada',
       'batch.verbRemovingPrefix': 'Removendo prefixo',
       'batch.pastRemovedPrefix': 'Prefixo removido de',
       'batch.verbDeleting': 'Excluindo',
       'batch.pastDeleted': 'Excluídas',
+      'batch.pastDeletedOne': 'Excluída',
       'batch.retryTooltip': 'Tentar novamente: {verb} conversas com falha',
       'batch.copyDiagnosticTooltip': 'Copiar relatório de diagnóstico da falha em lote',
       'batch.summaryOne': '{pastTense} 1 conversa.',
@@ -562,10 +566,12 @@
       'export.mediaImage': 'Image',
       'export.mediaGeneric': 'Media',
       'export.empty': '(no messages)',
-      'copy.doneCopiedOne': 'Copied 1 chat, {messages} messages.',
-      'copy.doneCopiedMany': 'Copied {count} chats, {messages} messages.',
-      'copy.donePreparedOne': 'Prepared 1 chat, {messages} messages.',
-      'copy.donePreparedMany': 'Prepared {count} chats, {messages} messages.',
+      'copy.messageOne': 'message',
+      'copy.messageMany': 'messages',
+      'copy.doneCopiedOne': 'Copied 1 chat, {messages} {messageLabel}.',
+      'copy.doneCopiedMany': 'Copied {count} chats, {messages} {messageLabel}.',
+      'copy.donePreparedOne': 'Prepared 1 chat, {messages} {messageLabel}.',
+      'copy.donePreparedMany': 'Prepared {count} chats, {messages} {messageLabel}.',
       'copy.skippedSuffix': ' Not found in Zapia: {missing}.',
       'copy.failedSuffix': ' Failed: {names}{more}. {reason}',
       'copy.allFailed': 'Could not copy context. Failed: {names}{more}. {reason}',
@@ -577,10 +583,12 @@
       'copy.diagnosticCopyFailed': 'Could not copy diagnostic report.',
       'batch.verbPrefixing': 'Prefixing',
       'batch.pastPrefixed': 'Prefixed',
+      'batch.pastPrefixedOne': 'Prefixed',
       'batch.verbRemovingPrefix': 'Removing prefix',
       'batch.pastRemovedPrefix': 'Removed prefix from',
       'batch.verbDeleting': 'Deleting',
       'batch.pastDeleted': 'Deleted',
+      'batch.pastDeletedOne': 'Deleted',
       'batch.retryTooltip': 'Retry {verb} failed chats',
       'batch.copyDiagnosticTooltip': 'Copy batch failure diagnostic report',
       'batch.summaryOne': '{pastTense} 1 chat.',
@@ -9253,6 +9261,7 @@
       resolvedLocale = locale.locale ?? 'en';
     }
     const canceled = Boolean(resolvedOptions?.canceled);
+    const pastTenseOne = resolvedOptions?.pastTenseOne || pastTense;
     const remaining = Math.max(0, total - done - failed.length);
 
     if (canceled) {
@@ -9293,7 +9302,7 @@
       return {
         kind: 'info',
         text: done === 1
-          ? t('batch.summaryOne', { pastTense }, resolvedLocale)
+          ? t('batch.summaryOne', { pastTense: pastTenseOne }, resolvedLocale)
           : t('batch.summaryMany', { pastTense, count: done }, resolvedLocale),
       };
     }
@@ -9317,6 +9326,7 @@
   // chats stay selected and recovery toasts carry the exact remaining or failed IDs plus preflight.
   async function runBatchAction(verb, pastTense, worker, options = {}) {
     const preflight = typeof options?.preflight === 'function' ? options.preflight : null;
+    const pastTenseOne = options?.pastTenseOne || null;
     const hasExplicitTargets = Array.isArray(options?.targetIds);
     const chatById = new Map(knownChats.map((chat) => [chat.id, chat]));
     let targetChats;
@@ -9450,7 +9460,10 @@
     const remaining = Math.max(0, ids.length - done - failed.length);
     const resumeIds = ids.filter((id) => !completedIds.has(id));
     const retryIds = failed.map((item) => item.id);
-    const result = summarizeBatch(pastTense, ids.length, done, failed, locale, { canceled });
+    const result = summarizeBatch(pastTense, ids.length, done, failed, locale, {
+      canceled,
+      ...(pastTenseOne ? { pastTenseOne } : {}),
+    });
     const actions = [];
     if (canceled && remaining > 0) {
       actions.push({
@@ -9461,6 +9474,7 @@
         onClick: () => runBatchAction(verb, pastTense, worker, {
           targetIds: resumeIds,
           preflight,
+          ...(pastTenseOne ? { pastTenseOne } : {}),
         }),
       });
     } else if (failed.length) {
@@ -9472,6 +9486,7 @@
         onClick: () => runBatchAction(verb, pastTense, worker, {
           targetIds: retryIds,
           preflight,
+          ...(pastTenseOne ? { pastTenseOne } : {}),
         }),
       });
     }
@@ -9508,6 +9523,7 @@
       t('batch.verbPrefixing'),
       t('batch.pastPrefixed'),
       (id) => rediscoverAndApply(id, prefix),
+      { pastTenseOne: t('batch.pastPrefixedOne') },
     );
   }
 
@@ -9541,7 +9557,10 @@
       t('batch.verbDeleting'),
       t('batch.pastDeleted'),
       rediscoverAndDelete,
-      { preflight: confirmDeleteBatch },
+      {
+        preflight: confirmDeleteBatch,
+        pastTenseOne: t('batch.pastDeletedOne'),
+      },
     );
   }
 
@@ -13659,7 +13678,7 @@
     messageCount = 0,
     failed = [],
     missing = [],
-    locale = 'pt-BR',
+    locale = 'en',
   } = {}) {
     const names = failed.slice(0, 3).map((item) => `"${item.title}"`).join(', ');
     const more = failed.length > 3 ? t('batch.moreFailed', { count: failed.length - 3 }, locale) : '';
@@ -13676,13 +13695,14 @@
     const doneKey = copied
       ? (sectionCount === 1 ? 'copy.doneCopiedOne' : 'copy.doneCopiedMany')
       : (sectionCount === 1 ? 'copy.donePreparedOne' : 'copy.donePreparedMany');
+    const messageLabel = t(messageCount === 1 ? 'copy.messageOne' : 'copy.messageMany', {}, locale);
     const failedSuffix = failed.length
       ? t('copy.failedSuffix', { names, more, reason }, locale)
       : '';
 
     return {
       kind: (missing.length || failed.length) ? 'warning' : 'info',
-      text: `${t(doneKey, { count: sectionCount, messages: messageCount }, locale)}${skipped}${failedSuffix}`,
+      text: `${t(doneKey, { count: sectionCount, messages: messageCount, messageLabel }, locale)}${skipped}${failedSuffix}`,
     };
   }
 
