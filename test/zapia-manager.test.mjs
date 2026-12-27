@@ -4280,15 +4280,27 @@ test('formatChatContext localizes role, media, and empty labels when locale is p
 
 test('summarizeBatch supports pt-BR localized summaries', () => {
   assert.deepEqual(
+    manager.summarizeBatch('Excluídas', 1, 1, [], 'pt-BR', { pastTenseOne: 'Excluída' }),
+    { kind: 'info', text: 'Excluída 1 conversa.' },
+  );
+  assert.deepEqual(
+    manager.summarizeBatch('Prefixadas', 1, 1, [], 'pt-BR', { pastTenseOne: 'Prefixada' }),
+    { kind: 'info', text: 'Prefixada 1 conversa.' },
+  );
+  assert.deepEqual(
     manager.summarizeBatch('Excluídas', 1, 1, [], 'pt-BR'),
     { kind: 'info', text: 'Excluídas 1 conversa.' },
   );
   assert.deepEqual(
-    manager.summarizeBatch('Excluídas', 3, 3, [], 'pt-BR'),
+    manager.summarizeBatch('Excluídas', 3, 3, [], 'pt-BR', { pastTenseOne: 'Excluída' }),
     { kind: 'info', text: 'Excluídas 3 conversas.' },
   );
+  assert.deepEqual(
+    manager.summarizeBatch('Prefixadas', 3, 3, [], 'pt-BR', { pastTenseOne: 'Prefixada' }),
+    { kind: 'info', text: 'Prefixadas 3 conversas.' },
+  );
   const failed = ['a', 'b', 'c', 'd'].map((title) => ({ id: title, title, message: 'Não foi possível abrir esta conversa agora.' }));
-  const partial = manager.summarizeBatch('Prefixadas', 6, 2, failed, 'pt-BR');
+  const partial = manager.summarizeBatch('Prefixadas', 6, 2, failed, 'pt-BR', { pastTenseOne: 'Prefixada' });
   assert.equal(partial.kind, 'warning');
   assert.equal(
     partial.text,
@@ -11753,6 +11765,56 @@ test('isBatchFatalCopyError, buildCopyContextSummary, and buildCopyDiagnosticRep
     'Could not copy context. Failed: "Chat A", "Chat B". Reason EN',
   );
 
+  // Singular, zero, and plural message counts in both locales and default English locale.
+  assert.deepEqual(
+    manager.buildCopyContextSummary({ copied: true, sectionCount: 1, messageCount: 0, locale: 'en' }),
+    { kind: 'info', text: 'Copied 1 chat, 0 messages.' },
+  );
+  assert.deepEqual(
+    manager.buildCopyContextSummary({ copied: true, sectionCount: 1, messageCount: 1, locale: 'en' }),
+    { kind: 'info', text: 'Copied 1 chat, 1 message.' },
+  );
+  assert.deepEqual(
+    manager.buildCopyContextSummary({ copied: false, sectionCount: 1, messageCount: 1, locale: 'en' }),
+    { kind: 'info', text: 'Prepared 1 chat, 1 message.' },
+  );
+  assert.deepEqual(
+    manager.buildCopyContextSummary({ copied: true, sectionCount: 2, messageCount: 1, locale: 'en' }),
+    { kind: 'info', text: 'Copied 2 chats, 1 message.' },
+  );
+  assert.deepEqual(
+    manager.buildCopyContextSummary({ copied: false, sectionCount: 2, messageCount: 1, locale: 'en' }),
+    { kind: 'info', text: 'Prepared 2 chats, 1 message.' },
+  );
+  assert.deepEqual(
+    manager.buildCopyContextSummary({ copied: true, sectionCount: 1, messageCount: 0, locale: 'pt-BR' }),
+    { kind: 'info', text: 'Copiada 1 conversa, 0 mensagens.' },
+  );
+  assert.deepEqual(
+    manager.buildCopyContextSummary({ copied: true, sectionCount: 1, messageCount: 1, locale: 'pt-BR' }),
+    { kind: 'info', text: 'Copiada 1 conversa, 1 mensagem.' },
+  );
+  assert.deepEqual(
+    manager.buildCopyContextSummary({ copied: false, sectionCount: 1, messageCount: 1, locale: 'pt-BR' }),
+    { kind: 'info', text: 'Preparada 1 conversa, 1 mensagem.' },
+  );
+  assert.deepEqual(
+    manager.buildCopyContextSummary({ copied: true, sectionCount: 2, messageCount: 1, locale: 'pt-BR' }),
+    { kind: 'info', text: 'Copiadas 2 conversas, 1 mensagem.' },
+  );
+  assert.deepEqual(
+    manager.buildCopyContextSummary({ copied: false, sectionCount: 2, messageCount: 1, locale: 'pt-BR' }),
+    { kind: 'info', text: 'Preparadas 2 conversas, 1 mensagem.' },
+  );
+  assert.deepEqual(
+    manager.buildCopyContextSummary({ copied: true, sectionCount: 1, messageCount: 1 }),
+    { kind: 'info', text: 'Copied 1 chat, 1 message.' },
+  );
+  assert.deepEqual(
+    manager.buildCopyContextSummary({ copied: true, sectionCount: 2, messageCount: 5 }),
+    { kind: 'info', text: 'Copied 2 chats, 5 messages.' },
+  );
+
   const report = manager.buildCopyDiagnosticReport({
     selectedCount: 6,
     copiedCount: 2,
@@ -15547,6 +15609,68 @@ test('prefix batch Retry after clearing selection retries only failed chats and 
 
     assert.deepEqual(attempts, ['c1', 'c2', 'c3', 'c2', 'c3']);
     assert.deepEqual([...hooks.selectedChatIds], ['c4']);
+  } finally {
+    env.sandbox.__zapiaManager.dispose();
+  }
+});
+
+test('runBatchAction forwards pastTenseOne into pt-BR retry toast so a single-chat retry stays singular', async () => {
+  const chats = [
+    { id: 'c1', threadId: 't1', title: 'Conversa 1', pinned: false },
+    { id: 'c2', threadId: 't2', title: 'Conversa 2', pinned: false },
+  ];
+  const env = bootUserscriptHarness(chats, {
+    initialLocalStorage: {
+      zapia_manager_preferences_v1: JSON.stringify({
+        locale: 'pt-BR',
+        prefixes: ['✔', '🟡'],
+        shortcuts: {
+          'prefix-check': { altKey: true, shiftKey: false, ctrlKey: false, metaKey: false, code: 'KeyC' },
+          'prefix-yellow': { altKey: true, shiftKey: false, ctrlKey: false, metaKey: false, code: 'KeyY' },
+          delete: { altKey: true, shiftKey: false, ctrlKey: false, metaKey: false, code: 'KeyX' },
+        },
+      }),
+    },
+    transformSource: (source) => source.replace(
+      'window.__zapiaManager = Object.freeze({',
+      `window.__ptRetryTest = {
+        runBatchAction,
+        selectedChatIds,
+        getActiveToasts: () => [...document.querySelectorAll('.zapia-manager-toast')],
+      };
+      window.__zapiaManager = Object.freeze({`,
+    ),
+  });
+
+  try {
+    const hooks = env.sandbox.__ptRetryTest;
+    let firstPass = true;
+
+    for (const id of ['c1', 'c2']) hooks.selectedChatIds.add(id);
+
+    await hooks.runBatchAction(
+      'Prefixando',
+      'Prefixadas',
+      async (id) => {
+        if (firstPass && id === 'c2') {
+          throw new Error('Falha temporária');
+        }
+      },
+      { pastTenseOne: 'Prefixada' },
+    );
+    firstPass = false;
+
+    const failToast = hooks.getActiveToasts().at(-1);
+    const retryBtn = [...failToast.querySelectorAll('button')].find(
+      (btn) => btn.textContent === 'Tentar novamente',
+    );
+    assert.ok(retryBtn, 'Expected pt-BR Retry button on failure toast');
+
+    retryBtn.click();
+    await new Promise((resolve) => setTimeout(resolve, 20));
+
+    const successToast = hooks.getActiveToasts().at(-1);
+    assert.match(successToast.textContent, /Prefixada 1 conversa\./);
   } finally {
     env.sandbox.__zapiaManager.dispose();
   }
