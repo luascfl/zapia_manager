@@ -9200,6 +9200,51 @@
     }, 2500);
   }
 
+  function beginPanelLockFocusPreservation() {
+    const panel = panelShell?.panel ?? null;
+    const active = typeof document !== 'undefined' ? document.activeElement : null;
+    const activeInPanel = Boolean(
+      panel
+      && panel.isConnected !== false
+      && active
+      && active !== document.body
+      && active !== document.documentElement
+      && panel.contains(active),
+    );
+    const snapshot = activeInPanel ? captureFocusSnapshot(panel, active) : null;
+    let fallbackElement = null;
+
+    return {
+      recordFallback() {
+        if (!snapshot || typeof document === 'undefined') return;
+        const current = document.activeElement;
+        if (
+          current
+          && current !== active
+          && current !== document.body
+          && current !== document.documentElement
+          && panelShell?.panel?.contains(current)
+        ) {
+          fallbackElement = current;
+        }
+      },
+      shouldRestore() {
+        if (!snapshot || !fallbackElement || typeof document === 'undefined') return false;
+        if (document.querySelector?.('dialog[open]')) return false;
+        return document.activeElement === fallbackElement;
+      },
+      restore(canRestore = true) {
+        if (!canRestore || !snapshot || !fallbackElement || typeof document === 'undefined') return null;
+        if (document.querySelector?.('dialog[open]')) return null;
+        const currentPanel = panelShell?.panel ?? null;
+        if (!currentPanel || currentPanel.isConnected === false) return null;
+        return restoreFocusSnapshot(currentPanel, snapshot, {
+          minimized: preferences.panel.minimized,
+        });
+      },
+    };
+  }
+
   async function runChatAction(task, { refresh = true, chatId = null, label = '' } = {}) {
     assertRuntimeActive();
     if (chatScanRunning) {
@@ -9212,6 +9257,7 @@
       throw createCodedError('ACTION_IN_PROGRESS', 'Wait for the current action to finish.');
     }
 
+    const lockFocus = beginPanelLockFocusPreservation();
     chatActionDepth += 1;
     activeRowAction = chatId || label
       ? { chatId, label: label || t('rowAction.working'), rowLabel: null }
@@ -9220,10 +9266,12 @@
     const previousActionCursors = activeActionCursors;
     activeActionCursors = actionCursors;
     renderManagerPanel();
+    lockFocus.recordFallback();
 
     try {
       await task();
     } finally {
+      const shouldRestoreFocus = lockFocus.shouldRestore();
       activeActionCursors = previousActionCursors;
       chatActionDepth -= 1;
       if (chatActionDepth === 0) activeRowAction = null;
@@ -9235,6 +9283,7 @@
         });
       }
       renderManagerPanel();
+      lockFocus.restore(shouldRestoreFocus);
     }
   }
 
@@ -9945,7 +9994,7 @@
     }, { role: 'menuitem', tabIndex: -1 });
 
     const copyContextItem = textButton(t('panel.copyContext'), t('panel.copyContextTooltip'), async () => {
-      closeRowMenu({ restoreFocus: false });
+      closeRowMenu({ restoreFocus: true });
       await copySelectedChatsContext([chat]);
     }, { role: 'menuitem', tabIndex: -1 });
 
@@ -9953,7 +10002,7 @@
       t('menu.prefix', { emoji: preferences.prefixes[0] }),
       t('menu.prefixTooltip', { emoji: preferences.prefixes[0] }),
       async () => {
-        closeRowMenu({ restoreFocus: false });
+        closeRowMenu({ restoreFocus: true });
         await runChatAction(async () => {
           await rediscoverAndApply(chat.id, `${preferences.prefixes[0]} `);
         }, { chatId: chat.id, label: t('rowAction.prefixing', { title: chat.title }) });
@@ -9965,7 +10014,7 @@
       t('menu.prefix', { emoji: preferences.prefixes[1] }),
       t('menu.prefixTooltip', { emoji: preferences.prefixes[1] }),
       async () => {
-        closeRowMenu({ restoreFocus: false });
+        closeRowMenu({ restoreFocus: true });
         await runChatAction(async () => {
           await rediscoverAndApply(chat.id, `${preferences.prefixes[1]} `);
         }, { chatId: chat.id, label: t('rowAction.prefixing', { title: chat.title }) });
@@ -9974,7 +10023,7 @@
     );
 
     const removePrefixItem = textButton(t('menu.removePrefix'), t('menu.removePrefixTooltip'), async () => {
-      closeRowMenu({ restoreFocus: false });
+      closeRowMenu({ restoreFocus: true });
       await runChatAction(async () => {
         await rediscoverAndRemovePrefix(chat.id);
       }, { chatId: chat.id, label: t('rowAction.removingPrefix', { title: chat.title }) });
@@ -13830,10 +13879,12 @@
         }
       }
 
+      const lockFocus = beginPanelLockFocusPreservation();
       try {
         copyProgress = `${completedChats}/${chats.length}`;
         copyState = { chatIndex: Math.min(chats.length, completedChats + 1), totalChats: chats.length, page: 1 };
         renderManagerPanel();
+        lockFocus.recordFallback();
         const workerCount = Math.min(COPY_CONTEXT_CONCURRENCY, jobs.length);
         await Promise.all(Array.from({ length: workerCount }, () => worker()));
         if (firstError) throw firstError;
@@ -13844,11 +13895,13 @@
           aborted = true;
         }
       } finally {
+        const shouldRestoreFocus = lockFocus.shouldRestore();
         cleanup();
         copyAbortController = null;
         copyState = null;
         copyProgress = '';
         renderManagerPanel();
+        lockFocus.restore(shouldRestoreFocus);
       }
 
       if (aborted) return;
