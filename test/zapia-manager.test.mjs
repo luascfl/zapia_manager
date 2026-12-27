@@ -18392,3 +18392,410 @@ test('readwrite transaction error and abort paths preserve fallback messages for
     (err) => err === abortErr,
   );
 });
+
+test('openRowMenu restores trigger focus and preserves focus across async locks for Copy context, Prefix, and Remove prefix', async () => {
+  const chats = [
+    { id: 'c1', threadId: 't1', title: '✔ API Webhook Timeout', pinned: false },
+    { id: 'c2', threadId: 't2', title: 'Workspace Seat Upgrade', pinned: false },
+  ];
+  let releaseFetch = null;
+  let fetchStartedResolve = null;
+  let fetchStarted = new Promise((resolve) => { fetchStartedResolve = resolve; });
+  let copiedText = '';
+
+  const env = bootUserscriptHarness(chats, {
+    fetchImpl: async (url) => {
+      if (String(url).includes('/messages')) {
+        fetchStartedResolve();
+        await new Promise((resolve) => { releaseFetch = resolve; });
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            messages: [{ role: 'user', message_type: 'TEXT', content: 'Webhook failed', sequence: 1 }],
+            has_more: false,
+          }),
+          clone() { return this; },
+        };
+      }
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({ threads: [], threads_pinned: [], has_more: false }),
+        clone() { return this; },
+      };
+    },
+    transformSource: (src) => src
+      .replace(
+        'await rediscoverAndApply(chat.id, `${preferences.prefixes[0]} `);',
+        'if (window.__pauseRowAction) await window.__pauseRowAction("prefix0", chat.id); else await rediscoverAndApply(chat.id, `${preferences.prefixes[0]} `);',
+      )
+      .replace(
+        'await rediscoverAndApply(chat.id, `${preferences.prefixes[1]} `);',
+        'if (window.__pauseRowAction) await window.__pauseRowAction("prefix1", chat.id); else await rediscoverAndApply(chat.id, `${preferences.prefixes[1]} `);',
+      )
+      .replace(
+        'await rediscoverAndRemovePrefix(chat.id);',
+        'if (window.__pauseRowAction) await window.__pauseRowAction("removePrefix", chat.id); else await rediscoverAndRemovePrefix(chat.id);',
+      ),
+  });
+  env.sandbox.navigator.clipboard.writeText = async (text) => { copiedText = text; };
+
+  const clickEl = (el) => el.dispatchEvent({
+    type: 'click',
+    bubbles: true,
+    preventDefault() {},
+    stopPropagation() {},
+  });
+
+  try {
+    const panel = env.doc.querySelector('[data-zapia-manager-panel]');
+    const trigger0 = panel.querySelector('[data-focus-key="row:menu:c1"]');
+    assert.ok(trigger0);
+
+    // Early error path: Copy context without apiSession keeps focus on row:menu:c1
+    trigger0.focus();
+    clickEl(trigger0);
+    let menu = env.doc.querySelector('.zapia-manager-row-menu');
+    assert.ok(menu);
+    let copyItem = [...menu.querySelectorAll('[role="menuitem"]')].find((el) => el.textContent === 'Copy context');
+    assert.ok(copyItem);
+    clickEl(copyItem);
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(env.doc.activeElement, trigger0);
+    assert.equal(env.doc.activeElement?.dataset?.focusKey, 'row:menu:c1');
+
+    // Establish apiSession for normal Copy context flow
+    await env.sandbox.fetch('https://app.zapia.com/api/v1/threads?contact_number=1&device_id=2&user_email=a@b.c&auth_token=tok');
+
+    // 1. Copy context: focus stays in panel while locked and returns to row:menu:c1 on unlock
+    trigger0.focus();
+    clickEl(trigger0);
+    menu = env.doc.querySelector('.zapia-manager-row-menu');
+    copyItem = [...menu.querySelectorAll('[role="menuitem"]')].find((el) => el.textContent === 'Copy context');
+    clickEl(copyItem);
+    await fetchStarted;
+    assert.equal(trigger0.disabled, true);
+    assert.notEqual(env.doc.activeElement, env.doc.body);
+    assert.equal(panel.contains(env.doc.activeElement), true);
+    releaseFetch();
+    await new Promise((resolve) => setTimeout(resolve, 25));
+    assert.equal(trigger0.disabled, false);
+    assert.equal(env.doc.activeElement, trigger0);
+    assert.equal(env.doc.activeElement?.dataset?.focusKey, 'row:menu:c1');
+    assert.match(copiedText, /API Webhook Timeout/);
+
+    // Helper to test paused runChatAction items (Prefix 0, Prefix 1, Remove prefix)
+    for (const label of ['✔ Prefix', '🟡 Prefix', 'Remove prefix']) {
+      let releaseAction = null;
+      let startedResolve = null;
+      const started = new Promise((resolve) => { startedResolve = resolve; });
+      env.sandbox.__pauseRowAction = async () => {
+        startedResolve();
+        await new Promise((resolve) => { releaseAction = resolve; });
+      };
+
+      trigger0.focus();
+      clickEl(trigger0);
+      menu = env.doc.querySelector('.zapia-manager-row-menu');
+      const item = [...menu.querySelectorAll('[role="menuitem"]')].find((el) => el.textContent === label);
+      assert.ok(item, `Expected menu item ${label}`);
+      clickEl(item);
+      await started;
+
+      assert.equal(trigger0.disabled, true, `${label} should lock row menu trigger`);
+      assert.notEqual(env.doc.activeElement, env.doc.body, `${label} must not drop focus to body`);
+      assert.equal(panel.contains(env.doc.activeElement), true, `${label} must keep focus in panel while locked`);
+
+      releaseAction();
+      await new Promise((resolve) => setTimeout(resolve, 25));
+      assert.equal(trigger0.disabled, false, `${label} should unlock row menu trigger`);
+      assert.equal(env.doc.activeElement, trigger0, `${label} must restore focus to row:menu:c1`);
+      assert.equal(env.doc.activeElement?.dataset?.focusKey, 'row:menu:c1');
+    }
+  } finally {
+    env.sandbox.__zapiaManager.dispose();
+  }
+});
+
+test('openRowMenu falls back deterministically when onlyUnprefixed removes the newly prefixed row', async () => {
+  const chats = [
+    { id: 'c1', threadId: 't1', title: 'Alpha Thread', pinned: false },
+    { id: 'c2', threadId: 't2', title: 'Beta Thread', pinned: false },
+  ];
+  const env = bootUserscriptHarness(chats, {
+    transformSource: (src) => src
+      .replace(
+        'await rediscoverAndApply(chat.id, `${preferences.prefixes[0]} `);',
+        `{
+          const next = knownChats.map((entry) => (
+            entry.id === chat.id ? { ...entry, title: \`\${preferences.prefixes[0]} \${entry.title}\` } : entry
+          ));
+          setKnownChats(next);
+        }`,
+      )
+      .replace(
+        'window.__zapiaManager = Object.freeze({',
+        `window.__focusTest = {
+          setOnlyUnprefixed: (value) => {
+            preferences = { ...preferences, view: { ...preferences.view, onlyUnprefixed: value } };
+            preferencesVersion += 1;
+            renderManagerPanel();
+          },
+        };
+        window.__zapiaManager = Object.freeze({`,
+      ),
+  });
+
+  const clickEl = (el) => el.dispatchEvent({
+    type: 'click',
+    bubbles: true,
+    preventDefault() {},
+    stopPropagation() {},
+  });
+
+  try {
+    env.sandbox.__focusTest.setOnlyUnprefixed(true);
+    const panel = env.doc.querySelector('[data-zapia-manager-panel]');
+    assert.equal(panel.querySelectorAll('.zapia-manager-chat-option').length, 2);
+
+    // Prefixing c1 removes it from the filtered list; focus should land on next visible row's menu button (row:menu:c2)
+    const trigger1 = panel.querySelector('[data-focus-key="row:menu:c1"]');
+    trigger1.focus();
+    clickEl(trigger1);
+    let menu = env.doc.querySelector('.zapia-manager-row-menu');
+    let prefix0 = [...menu.querySelectorAll('[role="menuitem"]')].find((el) => el.textContent === '✔ Prefix');
+    clickEl(prefix0);
+    await new Promise((resolve) => setTimeout(resolve, 25));
+
+    assert.equal(panel.querySelectorAll('.zapia-manager-chat-option').length, 1);
+    const trigger2 = panel.querySelector('[data-focus-key="row:menu:c2"]');
+    assert.ok(trigger2);
+    assert.equal(env.doc.activeElement, trigger2);
+    assert.equal(env.doc.activeElement?.dataset?.focusKey, 'row:menu:c2');
+
+    // Prefixing the last remaining visible row c2 leaves 0 rows; focus must stay in the panel on a toolbar fallback
+    clickEl(trigger2);
+    menu = env.doc.querySelector('.zapia-manager-row-menu');
+    prefix0 = [...menu.querySelectorAll('[role="menuitem"]')].find((el) => el.textContent === '✔ Prefix');
+    clickEl(prefix0);
+    await new Promise((resolve) => setTimeout(resolve, 25));
+
+    assert.equal(panel.querySelectorAll('.zapia-manager-chat-option').length, 0);
+    assert.notEqual(env.doc.activeElement, env.doc.body);
+    assert.equal(panel.contains(env.doc.activeElement), true);
+  } finally {
+    env.sandbox.__zapiaManager.dispose();
+  }
+});
+
+test('openRowMenu Copy context clipboard fallback opens showContextDialog and returns focus to row:menu:<chatId> on close', async () => {
+  const chats = [
+    { id: 'c1', threadId: 't1', title: 'Clipboard Fallback Chat', pinned: false },
+  ];
+  const env = bootUserscriptHarness(chats, {
+    fetchImpl: async (url) => {
+      if (String(url).includes('/messages')) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            messages: [{ role: 'user', message_type: 'TEXT', content: 'Context body', sequence: 1 }],
+            has_more: false,
+          }),
+          clone() { return this; },
+        };
+      }
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({ threads: [], threads_pinned: [], has_more: false }),
+        clone() { return this; },
+      };
+    },
+  });
+  env.sandbox.navigator.clipboard.writeText = async () => {
+    throw new Error('Clipboard denied');
+  };
+
+  const clickEl = (el) => el.dispatchEvent({
+    type: 'click',
+    bubbles: true,
+    preventDefault() {},
+    stopPropagation() {},
+  });
+
+  try {
+    await env.sandbox.fetch('https://app.zapia.com/api/v1/threads?contact_number=1&device_id=2&user_email=a@b.c&auth_token=tok');
+    const panel = env.doc.querySelector('[data-zapia-manager-panel]');
+    const trigger = panel.querySelector('[data-focus-key="row:menu:c1"]');
+    trigger.focus();
+    clickEl(trigger);
+
+    const menu = env.doc.querySelector('.zapia-manager-row-menu');
+    const copyItem = [...menu.querySelectorAll('[role="menuitem"]')].find((el) => el.textContent === 'Copy context');
+    clickEl(copyItem);
+    await new Promise((resolve) => setTimeout(resolve, 25));
+
+    const dialog = env.doc.querySelector('dialog[open].zapia-manager-context-dialog');
+    assert.ok(dialog, 'Expected fallback context dialog to open on clipboard error');
+    const closeBtn = [...dialog.querySelectorAll('button')].find((btn) => btn.textContent === 'Close');
+    assert.ok(closeBtn);
+    clickEl(closeBtn);
+
+    assert.equal(env.doc.querySelector('dialog[open].zapia-manager-context-dialog'), null);
+    assert.equal(env.doc.activeElement, trigger);
+    assert.equal(env.doc.activeElement?.dataset?.focusKey, 'row:menu:c1');
+  } finally {
+    env.sandbox.__zapiaManager.dispose();
+  }
+});
+
+test('async lock unlock does not steal focus when user moves focus manually or a modal dialog is open, and Rename keeps restoreFocus: false', async () => {
+  const chats = [
+    { id: 'c1', threadId: 't1', title: '✔ Focus Guard Chat', pinned: false },
+    { id: 'c2', threadId: 't2', title: 'Second Chat', pinned: false },
+  ];
+  let releaseFetch = null;
+  let fetchStartedResolve = null;
+  let fetchStarted = new Promise((resolve) => { fetchStartedResolve = resolve; });
+
+  const env = bootUserscriptHarness(chats, {
+    fetchImpl: async (url) => {
+      if (String(url).includes('/messages')) {
+        fetchStartedResolve();
+        await new Promise((resolve) => { releaseFetch = resolve; });
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            messages: [{ role: 'user', message_type: 'TEXT', content: 'Hello', sequence: 1 }],
+            has_more: false,
+          }),
+          clone() { return this; },
+        };
+      }
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({ threads: [], threads_pinned: [], has_more: false }),
+        clone() { return this; },
+      };
+    },
+    transformSource: (src) => src
+      .replace(
+        'await rediscoverAndApply(chat.id, `${preferences.prefixes[0]} `);',
+        'if (window.__pauseAction) await window.__pauseAction(); else await rediscoverAndApply(chat.id, `${preferences.prefixes[0]} `);',
+      )
+      .replace(
+        'const row = await openChatForAction(chat.id);',
+        'if (window.__pauseRename) { await window.__pauseRename(); return; } const row = await openChatForAction(chat.id);',
+      ),
+  });
+  env.sandbox.navigator.clipboard.writeText = async () => {};
+
+  const clickEl = (el) => el.dispatchEvent({
+    type: 'click',
+    bubbles: true,
+    preventDefault() {},
+    stopPropagation() {},
+  });
+
+  try {
+    await env.sandbox.fetch('https://app.zapia.com/api/v1/threads?contact_number=1&device_id=2&user_email=a@b.c&auth_token=tok');
+    const panel = env.doc.querySelector('[data-zapia-manager-panel]');
+    const trigger = panel.querySelector('[data-focus-key="row:menu:c1"]');
+    const unprefixedBtn = panel.querySelector('[data-focus-key="filter:unprefixed"]');
+    assert.ok(trigger);
+    assert.ok(unprefixedBtn);
+
+    // 1. Manual focus movement during runChatAction prevents stealing focus on unlock
+    let releaseAction = null;
+    let startedResolve = null;
+    let started = new Promise((resolve) => { startedResolve = resolve; });
+    env.sandbox.__pauseAction = async () => {
+      startedResolve();
+      await new Promise((resolve) => { releaseAction = resolve; });
+    };
+
+    trigger.focus();
+    clickEl(trigger);
+    let menu = env.doc.querySelector('.zapia-manager-row-menu');
+    let prefix0 = [...menu.querySelectorAll('[role="menuitem"]')].find((el) => el.textContent === '✔ Prefix');
+    clickEl(prefix0);
+    await started;
+
+    // User tabs to another control while action is in flight
+    unprefixedBtn.focus();
+    assert.equal(env.doc.activeElement, unprefixedBtn);
+    releaseAction();
+    await new Promise((resolve) => setTimeout(resolve, 25));
+    assert.equal(env.doc.activeElement, unprefixedBtn);
+
+    // 2. Open modal dialog prevents stealing focus on unlock
+    started = new Promise((resolve) => { startedResolve = resolve; });
+    env.sandbox.__pauseAction = async () => {
+      startedResolve();
+      await new Promise((resolve) => { releaseAction = resolve; });
+    };
+    trigger.focus();
+    clickEl(trigger);
+    menu = env.doc.querySelector('.zapia-manager-row-menu');
+    prefix0 = [...menu.querySelectorAll('[role="menuitem"]')].find((el) => el.textContent === '✔ Prefix');
+    clickEl(prefix0);
+    await started;
+
+    const modal = env.doc.createElement('dialog');
+    const modalBtn = env.doc.createElement('button');
+    modal.append(modalBtn);
+    env.doc.body.append(modal);
+    modal.showModal();
+    modalBtn.focus();
+    releaseAction();
+    await new Promise((resolve) => setTimeout(resolve, 25));
+    assert.equal(env.doc.activeElement, modalBtn);
+    modal.close();
+    modal.remove();
+
+    // 3. Manual focus movement during Copy context prevents stealing focus on unlock
+    trigger.focus();
+    clickEl(trigger);
+    menu = env.doc.querySelector('.zapia-manager-row-menu');
+    const copyItem = [...menu.querySelectorAll('[role="menuitem"]')].find((el) => el.textContent === 'Copy context');
+    clickEl(copyItem);
+    await fetchStarted;
+    unprefixedBtn.focus();
+    assert.equal(env.doc.activeElement, unprefixedBtn);
+    releaseFetch();
+    await new Promise((resolve) => setTimeout(resolve, 25));
+    assert.equal(env.doc.activeElement, unprefixedBtn);
+
+    // 4. Rename keeps closeRowMenu({ restoreFocus: false }) and does not steal focus back to row:menu:c1
+    const nativeInput = env.doc.createElement('input');
+    env.doc.body.append(nativeInput);
+    let releaseRename = null;
+    const renameStarted = new Promise((resolve) => {
+      env.sandbox.__pauseRename = async () => {
+        resolve();
+        await new Promise((res) => { releaseRename = res; });
+        nativeInput.focus();
+      };
+    });
+
+    trigger.focus();
+    clickEl(trigger);
+    menu = env.doc.querySelector('.zapia-manager-row-menu');
+    const renameItem = [...menu.querySelectorAll('[role="menuitem"]')].find((el) => el.textContent === 'Rename');
+    assert.ok(renameItem);
+    clickEl(renameItem);
+    await renameStarted;
+    assert.equal(env.doc.activeElement, env.doc.body);
+    releaseRename();
+    await new Promise((resolve) => setTimeout(resolve, 25));
+    assert.equal(env.doc.activeElement, nativeInput);
+    assert.notEqual(env.doc.activeElement, trigger);
+  } finally {
+    env.sandbox.__zapiaManager.dispose();
+  }
+});
+
