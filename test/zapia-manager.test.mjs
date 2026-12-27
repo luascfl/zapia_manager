@@ -9440,7 +9440,10 @@ test('Settings dialog renders Stale cache backup section conditionally, clears b
     env.sandbox.localStorage.setItem = originalSetItem;
 
     assert.equal(dialog.open, true, 'Settings dialog must remain open on QuotaExceededError');
-    assert.match(dialog.querySelector('.zapia-manager-dialog-alert').textContent, /browser storage is full/i);
+    const quotaStatus = dialog.querySelector('.zapia-manager-dialog-status');
+    assert.ok(quotaStatus, 'Settings dialog must show inline warning status on QuotaExceededError');
+    assert.equal(quotaStatus.classList.contains('zapia-manager-toast-warning'), true);
+    assert.match(quotaStatus.textContent, /browser storage is full/i);
 
     // 4. Restore backup -> confirms with showConfirmDialog, restores into IDB, clears key, reloads page
     backupButtons = backupSection.querySelectorAll('button');
@@ -11606,8 +11609,8 @@ test('Settings dialog hidden-chat restore falls back in memory, removes row, shi
 
       const actionsNode = dialog.querySelector('[data-zapia-manager-live-actions]');
       assert.ok(actionsNode, 'modal live actions container should exist');
-      assert.equal(actionsNode.hidden, false);
-      assert.equal(actionsNode.querySelectorAll('.zapia-manager-toast-action').length, 1);
+      assert.equal(actionsNode.hidden, true, 'redundant Open settings action must be omitted when Settings is already open and no backup exists');
+      assert.equal(actionsNode.querySelectorAll('.zapia-manager-toast-action').length, 0);
       assert.equal(env.doc.querySelectorAll('.zapia-manager-toast.zapia-manager-toast-warning').length, 0, 'actionable warning must route into open modal dialog instead of behind it');
     } finally {
       env.sandbox.localStorage.setItem = origSetItem;
@@ -18392,3 +18395,312 @@ test('readwrite transaction error and abort paths preserve fallback messages for
     (err) => err === abortErr,
   );
 });
+
+test('Settings dialog guards against stacking duplicate modals and focuses the open dialog', () => {
+  const env = bootUserscriptHarness([
+    { id: 'c1', threadId: 't1', title: 'Alpha', pinned: false },
+  ], {
+    setupDom: (doc) => { doc.documentElement.lang = 'en'; },
+  });
+  const clickEl = (el) => el.dispatchEvent({
+    type: 'click',
+    bubbles: true,
+    preventDefault() {},
+    stopPropagation() {},
+  });
+
+  try {
+    const trigger = env.doc.querySelector('.zapia-manager-settings-trigger');
+    assert.ok(trigger);
+    clickEl(trigger);
+    const openDialogs = env.doc.querySelectorAll('dialog[open].zapia-manager-settings');
+    assert.equal(openDialogs.length, 1);
+    const firstDialog = openDialogs[0];
+
+    trigger.focus();
+    assert.equal(env.doc.activeElement, trigger);
+    clickEl(trigger);
+
+    assert.equal(env.doc.querySelectorAll('dialog[open].zapia-manager-settings').length, 1, 'must not stack a second Settings modal');
+    assert.equal(env.doc.querySelector('dialog[open].zapia-manager-settings'), firstDialog);
+    assert.equal(env.doc.activeElement, firstDialog, 're-invoking Settings must focus the existing open dialog');
+  } finally {
+    env.sandbox.__zapiaManager.dispose();
+  }
+});
+
+test('Settings Save under QuotaExceededError applies in memory, removes backup section on Clear backup & retry, and suppresses Open settings when storage stays full', () => {
+  const chats = [
+    { id: 'c1', threadId: 't1', title: 'Alpha', pinned: false },
+  ];
+  const sampleBase64 = manager.bytesToBase64(new TextEncoder().encode('backup-bytes'));
+  const backupPayload = JSON.stringify({
+    savedAt: '2026-12-20T15:30:00.000Z',
+    entries: [{ id: 'stale-1', base64: sampleBase64 }],
+  });
+  const env = bootUserscriptHarness(chats, {
+    setupDom: (doc) => { doc.documentElement.lang = 'en'; },
+    initialLocalStorage: {
+      [manager.STALE_BACKUP_KEY]: backupPayload,
+    },
+  });
+  const clickEl = (el) => el.dispatchEvent({
+    type: 'click',
+    bubbles: true,
+    preventDefault() {},
+    stopPropagation() {},
+  });
+
+  try {
+    const trigger = env.doc.querySelector('.zapia-manager-settings-trigger');
+    const origSetItem = env.sandbox.localStorage.setItem;
+    let quotaBlocked = true;
+    env.sandbox.localStorage.setItem = (key, value) => {
+      if (quotaBlocked && key === 'zapia_manager_preferences_v1') {
+        const err = new Error('Storage quota exceeded');
+        err.name = 'QuotaExceededError';
+        throw err;
+      }
+      return origSetItem.call(env.sandbox.localStorage, key, value);
+    };
+
+    // 1. Open Settings, edit first prefix emoji, Save under QuotaExceededError
+    clickEl(trigger);
+    const dialog = env.doc.querySelector('dialog[open].zapia-manager-settings');
+    assert.ok(dialog);
+    const backupSection = dialog.querySelector('.zapia-manager-settings-backup-section');
+    assert.ok(backupSection);
+    const restoreBackupBtn = [...backupSection.querySelectorAll('button')]
+      .find((btn) => btn.textContent === 'Restore backup');
+    assert.ok(restoreBackupBtn);
+
+    const emojiInputs = dialog.querySelectorAll('.zapia-manager-settings-field input');
+    emojiInputs[0].value = '🔥';
+
+    const saveBtn = dialog.querySelector('[data-zapia-manager-settings-save]');
+    assert.ok(saveBtn);
+    clickEl(saveBtn);
+
+    // Dialog stays open, edits apply in memory, and inline warning offers Clear backup & retry
+    assert.equal(dialog.open, true, 'Settings must stay open on quota fallback');
+    const statusNode = dialog.querySelector('.zapia-manager-dialog-status');
+    assert.equal(statusNode.classList.contains('zapia-manager-toast-warning'), true);
+    assert.match(statusNode.textContent, /Browser storage is full/i);
+    const actionsNode = dialog.querySelector('[data-zapia-manager-live-actions]');
+    assert.equal(actionsNode.hidden, false);
+    const clearRetryBtn = [...actionsNode.querySelectorAll('.zapia-manager-toast-action')]
+      .find((btn) => btn.textContent === 'Clear backup & retry');
+    assert.ok(clearRetryBtn, 'inline warning must show Clear backup & retry when backup exists');
+
+    // Runtime UI reflects the in-memory prefix immediately
+    const panel = env.doc.querySelector('[data-zapia-manager-panel]');
+    const firstPrefixBtn = panel.querySelector('.zapia-manager-chat-prefix-btn, .zapia-manager-batch-btn, button');
+    assert.ok(firstPrefixBtn);
+    assert.ok(panel.textContent.includes('🔥') || [...panel.querySelectorAll('button')].some((b) => b.textContent.includes('🔥')));
+
+    // 2. Focus inside backup section, click Clear backup & retry while storage STILL fails:
+    // backup section must be removed, focus moves to Save, and warning omits Open settings.
+    restoreBackupBtn.focus();
+    assert.equal(env.doc.activeElement, restoreBackupBtn);
+    clickEl(clearRetryBtn);
+
+    assert.equal(dialog.querySelector('.zapia-manager-settings-backup-section'), null, 'backup section must be removed after Clear backup & retry');
+    assert.equal(env.doc.activeElement, saveBtn, 'focus must move to Save when removed backup section held focus');
+    assert.equal(env.sandbox.localStorage.getItem(manager.STALE_BACKUP_KEY), null);
+    assert.equal(actionsNode.hidden, true, 'must omit Open settings when Settings is open and backup is gone');
+    assert.equal(actionsNode.querySelectorAll('.zapia-manager-toast-action').length, 0);
+
+    // 3. Re-seed backup, re-open Settings, edit prefix again, and persist via manual Clear backup
+    dialog.close();
+    env.sandbox.localStorage.setItem(manager.STALE_BACKUP_KEY, backupPayload);
+    clickEl(trigger);
+    const dialog2 = env.doc.querySelector('dialog[open].zapia-manager-settings');
+    assert.ok(dialog2);
+    const emojiInputs2 = dialog2.querySelectorAll('.zapia-manager-settings-field input');
+    emojiInputs2[0].value = '⭐';
+    const saveBtn2 = dialog2.querySelector('[data-zapia-manager-settings-save]');
+    clickEl(saveBtn2);
+    assert.equal(dialog2.open, true);
+
+    quotaBlocked = false;
+    const clearBackupBtn = [...dialog2.querySelectorAll('.zapia-manager-settings-backup-section button')]
+      .find((btn) => btn.textContent === 'Clear backup');
+    assert.ok(clearBackupBtn);
+    clickEl(clearBackupBtn);
+
+    assert.equal(dialog2.querySelector('.zapia-manager-settings-backup-section'), null);
+    assert.equal(env.doc.activeElement, saveBtn2);
+    const persisted = JSON.parse(env.sandbox.localStorage.getItem('zapia_manager_preferences_v1'));
+    assert.equal(persisted.prefixes[0], '⭐', 'manual Clear backup must persist pending form edits');
+  } finally {
+    env.sandbox.__zapiaManager.dispose();
+  }
+});
+
+test('restoreStaleThreadsToCacheWithDb attaches stable error codes and Settings localizes restore errors in pt-BR with fallback for unknown errors', async () => {
+  // 1. Verify error codes and English default messages across all coded failure paths
+  const emptyStorage = { getItem: () => null, removeItem() {} };
+  await assert.rejects(
+    () => manager.restoreStaleThreadsToCacheWithDb(createMockIdbDatabase(), { storage: emptyStorage }),
+    (err) => err.code === 'NO_BACKUP' && /No stale-cache backup found\./.test(err.message),
+  );
+
+  const throwingStorage = {
+    getItem() { throw new Error('SecurityError'); },
+    removeItem() {},
+  };
+  await assert.rejects(
+    () => manager.restoreStaleThreadsToCacheWithDb(createMockIdbDatabase(), { storage: throwingStorage }),
+    (err) => err.code === 'BACKUP_READ_FAILED' && /could not be read/i.test(err.message),
+  );
+
+  const corruptedStorage = { getItem: () => '{bad-json', removeItem() {} };
+  await assert.rejects(
+    () => manager.restoreStaleThreadsToCacheWithDb(createMockIdbDatabase(), { storage: corruptedStorage }),
+    (err) => err.code === 'BACKUP_CORRUPTED' && /corrupted or unreadable/i.test(err.message),
+  );
+
+  const invalidRecordsStorage = {
+    getItem: () => JSON.stringify({ savedAt: '2026-12-20T15:30:00.000Z', entries: [{ id: '', base64: 'AQID' }] }),
+    removeItem() {},
+  };
+  await assert.rejects(
+    () => manager.restoreStaleThreadsToCacheWithDb(createMockIdbDatabase(), { storage: invalidRecordsStorage }),
+    (err) => err.code === 'BACKUP_INVALID_RECORDS' && /invalid chat records/i.test(err.message),
+  );
+
+  const validBackup = JSON.stringify({
+    savedAt: '2026-12-20T15:30:00.000Z',
+    entries: [{ id: 'thread-1', base64: manager.bytesToBase64(new Uint8Array([1, 2, 3])) }],
+  });
+  const makeTxFailDb = (event, txError = null) => ({
+    transaction() {
+      const tx = {
+        oncomplete: null,
+        onerror: null,
+        onabort: null,
+        error: null,
+        objectStore: () => ({ put() {} }),
+      };
+      queueMicrotask(() => {
+        tx.error = txError;
+        tx[event]?.();
+      });
+      return tx;
+    },
+  });
+
+  await assert.rejects(
+    () => manager.restoreStaleThreadsToCacheWithDb(makeTxFailDb('onerror', null), {
+      storage: { getItem: () => validBackup, removeItem() {} },
+    }),
+    (err) => err.code === 'BACKUP_WRITE_FAILED' && /Failed to restore backup into Zapia cache\./.test(err.message),
+  );
+
+  await assert.rejects(
+    () => manager.restoreStaleThreadsToCacheWithDb(makeTxFailDb('onabort', null), {
+      storage: { getItem: () => validBackup, removeItem() {} },
+    }),
+    (err) => err.code === 'BACKUP_WRITE_ABORTED' && /Backup restore transaction was aborted\./.test(err.message),
+  );
+
+  // 2. PT-BR Settings restore dialog localizes coded errors and falls back for unexpected IDB errors
+  let nextTxFailure = { event: 'onerror', txError: null };
+  const pooledFailDb = {
+    objectStoreNames: { contains: (name) => name === 'box' },
+    transaction() {
+      const { event, txError } = nextTxFailure;
+      const tx = {
+        oncomplete: null,
+        onerror: null,
+        onabort: null,
+        error: null,
+        objectStore: () => ({ put() {} }),
+      };
+      queueMicrotask(() => {
+        tx.error = txError;
+        tx[event]?.();
+      });
+      return tx;
+    },
+    close() {},
+  };
+  const env = bootUserscriptHarness([
+    { id: 'c1', threadId: 't1', title: 'Alpha', pinned: false },
+  ], {
+    setupDom: (doc) => { doc.documentElement.lang = 'pt-BR'; },
+    initialLocalStorage: {
+      zapia_manager_preferences_v1: JSON.stringify({
+        locale: 'pt-BR',
+        prefixes: ['✔', '🟡'],
+        shortcuts: {
+          'prefix-check': { altKey: true, shiftKey: false, ctrlKey: false, metaKey: false, code: 'KeyC' },
+          'prefix-yellow': { altKey: true, shiftKey: false, ctrlKey: false, metaKey: false, code: 'KeyY' },
+          delete: { altKey: true, shiftKey: false, ctrlKey: false, metaKey: false, code: 'KeyX' },
+        },
+      }),
+      [manager.STALE_BACKUP_KEY]: validBackup,
+    },
+    indexedDB: {
+      open() {
+        const req = { result: pooledFailDb, error: null, onupgradeneeded: null, onsuccess: null, onerror: null };
+        queueMicrotask(() => req.onsuccess?.());
+        return req;
+      },
+    },
+  });
+  const clickEl = (el) => el.dispatchEvent({
+    type: 'click',
+    bubbles: true,
+    preventDefault() {},
+    stopPropagation() {},
+  });
+
+  try {
+    clickEl(env.doc.querySelector('.zapia-manager-settings-trigger'));
+    const dialog = env.doc.querySelector('dialog[open].zapia-manager-settings');
+    assert.ok(dialog);
+    const restoreBtn = [...dialog.querySelectorAll('.zapia-manager-settings-backup-section button')]
+      .find((btn) => btn.textContent === 'Restaurar cópia');
+    assert.ok(restoreBtn);
+
+    const runRestoreAttempt = async () => {
+      clickEl(restoreBtn);
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      const confirmDialog = env.doc.querySelector('dialog[open].zapia-manager-confirm-dialog');
+      assert.ok(confirmDialog);
+      const confirmBtn = [...confirmDialog.querySelectorAll('button')]
+        .find((btn) => btn.textContent === 'Restaurar cópia');
+      assert.ok(confirmBtn);
+      clickEl(confirmBtn);
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    };
+
+    // Coded BACKUP_WRITE_FAILED -> localized PT-BR message
+    await runRestoreAttempt();
+    const alertNode = dialog.querySelector('.zapia-manager-dialog-alert');
+    assert.equal(
+      alertNode.textContent,
+      'Não foi possível restaurar a cópia: Falha ao restaurar a cópia no cache do Zapia.',
+    );
+
+    // Coded BACKUP_WRITE_ABORTED -> localized PT-BR message
+    nextTxFailure = { event: 'onabort', txError: null };
+    await runRestoreAttempt();
+    assert.equal(
+      alertNode.textContent,
+      'Não foi possível restaurar a cópia: A transação de restauração da cópia foi cancelada.',
+    );
+
+    // Unexpected IndexedDB error without a known backup error code -> falls back to error.message
+    nextTxFailure = { event: 'onerror', txError: new Error('Unexpected disk I/O failure') };
+    await runRestoreAttempt();
+    assert.equal(
+      alertNode.textContent,
+      'Não foi possível restaurar a cópia: Unexpected disk I/O failure',
+    );
+  } finally {
+    env.sandbox.__zapiaManager.dispose();
+  }
+});
+

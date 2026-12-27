@@ -225,6 +225,12 @@
       'settings.restoreBackupCancelTooltip': 'Cancelar restauração da cópia',
       'settings.restoreBackupConfirmTooltip': 'Restaurar conversas salvas e recarregar',
       'settings.restoreBackupFailed': 'Não foi possível restaurar a cópia: {reason}',
+      'settings.restoreBackupError.noBackup': 'Nenhuma cópia de segurança do cache obsoleto foi encontrada.',
+      'settings.restoreBackupError.readFailed': 'Não foi possível ler a cópia de segurança do cache obsoleto.',
+      'settings.restoreBackupError.corrupted': 'A cópia de segurança do cache obsoleto está corrompida ou ilegível.',
+      'settings.restoreBackupError.invalidRecords': 'A cópia de segurança do cache obsoleto contém registros de conversa inválidos.',
+      'settings.restoreBackupError.writeFailed': 'Falha ao restaurar a cópia no cache do Zapia.',
+      'settings.restoreBackupError.writeAborted': 'A transação de restauração da cópia foi cancelada.',
       'settings.clearBackup': 'Limpar cópia',
       'settings.clearBackupTooltip': 'Excluir a cópia de segurança do cache obsoleto do armazenamento do navegador',
       'settings.clearBackupAnnounce': 'Cópia de segurança do cache obsoleto removida do armazenamento do navegador.',
@@ -534,6 +540,12 @@
       'settings.restoreBackupCancelTooltip': 'Cancel backup restore',
       'settings.restoreBackupConfirmTooltip': 'Restore backed-up chats and reload',
       'settings.restoreBackupFailed': 'Could not restore backup: {reason}',
+      'settings.restoreBackupError.noBackup': 'No stale-cache backup found.',
+      'settings.restoreBackupError.readFailed': 'The stored stale-cache backup could not be read.',
+      'settings.restoreBackupError.corrupted': 'The stored stale-cache backup is corrupted or unreadable.',
+      'settings.restoreBackupError.invalidRecords': 'The stored stale-cache backup contains invalid chat records.',
+      'settings.restoreBackupError.writeFailed': 'Failed to restore backup into Zapia cache.',
+      'settings.restoreBackupError.writeAborted': 'Backup restore transaction was aborted.',
       'settings.clearBackup': 'Clear backup',
       'settings.clearBackupTooltip': 'Delete the stored stale-cache backup from browser storage',
       'settings.clearBackupAnnounce': 'Cleared stale-cache backup from browser storage.',
@@ -6926,11 +6938,48 @@
     return result;
   }
 
+  function findOpenSettingsDialog(doc = typeof document !== 'undefined' ? document : null) {
+    if (!doc?.querySelectorAll) return null;
+    const openDialogs = [...doc.querySelectorAll('dialog[open].zapia-manager-settings')];
+    for (let i = openDialogs.length - 1; i >= 0; i -= 1) {
+      const candidate = openDialogs[i];
+      if (
+        !candidate.classList?.contains('zapia-manager-confirm-dialog')
+        && !candidate.classList?.contains('zapia-manager-context-dialog')
+      ) {
+        return candidate;
+      }
+    }
+    return null;
+  }
+
+  function syncClearedBackupInOpenSettingsDialog(doc = typeof document !== 'undefined' ? document : null) {
+    const openSettingsDialog = findOpenSettingsDialog(doc);
+    if (!openSettingsDialog) return;
+    const backupSection = openSettingsDialog.querySelector?.('.zapia-manager-settings-backup-section');
+    if (!backupSection) return;
+    const activeEl = doc?.activeElement ?? null;
+    const sectionHeldFocus = Boolean(
+      activeEl && (activeEl === backupSection || backupSection.contains?.(activeEl)),
+    );
+    backupSection.remove();
+    if (sectionHeldFocus) {
+      const saveBtn = openSettingsDialog.querySelector?.('[data-zapia-manager-settings-save]')
+        || [...(openSettingsDialog.querySelectorAll?.('.zapia-manager-settings-actions button') ?? [])].at(-1)
+        || null;
+      focusIfAvailable(saveBtn, doc);
+    }
+  }
+
   function retrySaveAfterClearingBackup() {
+    let backupCleared = false;
     try {
-      clearStaleThreadBackup(window.localStorage);
+      backupCleared = Boolean(clearStaleThreadBackup(window.localStorage));
     } catch {
       // Proceed to retry persistence even if clearing the backup key throws.
+    }
+    if (backupCleared) {
+      syncClearedBackupInOpenSettingsDialog(document);
     }
     const retryResult = persistInMemoryPreferences();
     if (retryResult.ok) {
@@ -6943,7 +6992,10 @@
 
   function showStorageFallbackWarning(saveResult, customMessage = null) {
     const hasBackup = Boolean(inspectStaleThreadBackup(window.localStorage));
-    const actionKind = hasBackup ? 'clear-backup' : 'open-settings';
+    const hasOpenSettingsDialog = Boolean(findOpenSettingsDialog(document));
+    const actionKind = hasBackup
+      ? 'clear-backup'
+      : (hasOpenSettingsDialog ? 'none' : 'open-settings');
     const message = customMessage || (
       saveResult?.code === 'QUOTA_EXCEEDED'
         ? t('storage.sessionOnlyQuota')
@@ -6970,16 +7022,18 @@
             retrySaveAfterClearingBackup();
           },
         }
-      : {
-          label: t('storage.openSettings'),
-          title: t('storage.openSettingsTooltip'),
-          onClick: () => {
-            activeStorageWarningNotice = null;
-            configurePreferences();
-          },
-        };
+      : (hasOpenSettingsDialog
+          ? null
+          : {
+              label: t('storage.openSettings'),
+              title: t('storage.openSettingsTooltip'),
+              onClick: () => {
+                activeStorageWarningNotice = null;
+                configurePreferences();
+              },
+            });
 
-    const noticeId = toast(message, 'warning', { action });
+    const noticeId = toast(message, 'warning', action ? { action } : {});
     if (noticeId !== null) {
       activeStorageWarningNotice = { id: noticeId, key: dedupeKey };
     }
@@ -8181,6 +8235,12 @@
   }
 
   function configurePreferences() {
+    const existingSettingsDialog = findOpenSettingsDialog(document);
+    if (existingSettingsDialog) {
+      focusIfAvailable(existingSettingsDialog, document);
+      return;
+    }
+
     const managed = createManagedDialog({
       title: t('settings.title'),
     });
@@ -8405,28 +8465,27 @@
 
         const wasSettingsTrigger = managed.getTrigger()?.classList?.contains('zapia-manager-settings-trigger');
 
-        const saveResult = savePreferences(
-          {
-            ...preferences,
-            locale: languageSelect.value,
-            prefixes,
-            shortcuts,
-            copy: { includeActivity: includeActivity.checked },
-            notifications: {
-              ...preferences.notifications,
-              autoHideInfo: autoHideInfo.checked,
-              autoHide: autoHideInfo.checked,
-            },
+        const saveResult = applyPreferenceUpdate({
+          ...preferences,
+          locale: languageSelect.value,
+          prefixes,
+          shortcuts,
+          copy: { includeActivity: includeActivity.checked },
+          notifications: {
+            ...preferences.notifications,
+            autoHideInfo: autoHideInfo.checked,
+            autoHide: autoHideInfo.checked,
           },
-          window.localStorage,
-        );
-        if (!saveResult.ok) {
-          managed.announce(saveResult.message, 'error');
-          return;
-        }
-        markPreferencesPersisted();
+        });
         notificationCenter.setAutoHideInfo(autoHideInfo.checked);
         syncManagedSurfaceLanguages(activeLocale(), document);
+
+        if (!saveResult.persisted) {
+          mountControls({ forceRender: true });
+          applyChatIdButtonPlan(readChatIdButtonPlan());
+          syncChatInfoTitleCopyButton();
+          return;
+        }
 
         closeRowMenu();
         managed.close();
@@ -8438,6 +8497,7 @@
         }
       },
     );
+    save.dataset.zapiaManagerSettingsSave = 'true';
 
     let backupSection = null;
     const staleBackup = inspectStaleThreadBackup(window.localStorage);
@@ -8493,7 +8553,7 @@
             restoreBackupBtn.disabled = !staleBackup.valid || staleBackup.entryCount === 0;
             clearBackupBtn.disabled = false;
             managed.announce(
-              t('settings.restoreBackupFailed', { reason: error?.message || t('error.unknown') }),
+              t('settings.restoreBackupFailed', { reason: formatBackupRestoreErrorReason(error) }),
               'error',
             );
             return;
@@ -12821,14 +12881,42 @@
     });
   }
 
-  function idbWriteTransaction(db, storeName, run, { errorMessage = null, abortMessage = null } = {}) {
+  const BACKUP_ERROR_I18N_KEYS = Object.freeze({
+    NO_BACKUP: 'settings.restoreBackupError.noBackup',
+    BACKUP_READ_FAILED: 'settings.restoreBackupError.readFailed',
+    BACKUP_CORRUPTED: 'settings.restoreBackupError.corrupted',
+    BACKUP_INVALID_RECORDS: 'settings.restoreBackupError.invalidRecords',
+    BACKUP_WRITE_FAILED: 'settings.restoreBackupError.writeFailed',
+    BACKUP_WRITE_ABORTED: 'settings.restoreBackupError.writeAborted',
+  });
+
+  function formatBackupRestoreErrorReason(error, translate = t) {
+    const key = error?.code && Object.prototype.hasOwnProperty.call(BACKUP_ERROR_I18N_KEYS, error.code)
+      ? BACKUP_ERROR_I18N_KEYS[error.code]
+      : null;
+    if (key) return translate(key);
+    return error?.message || translate('error.unknown');
+  }
+
+  function idbWriteTransaction(db, storeName, run, {
+    errorMessage = null,
+    errorCode = null,
+    abortMessage = null,
+    abortCode = null,
+  } = {}) {
     return new Promise((resolve, reject) => {
       const tx = db.transaction(storeName, 'readwrite');
       const store = tx.objectStore(storeName);
       run(store, tx);
       tx.oncomplete = () => resolve();
-      tx.onerror = () => reject(tx.error || (errorMessage ? new Error(errorMessage) : tx.error));
-      tx.onabort = () => reject(tx.error || (abortMessage ? new Error(abortMessage) : tx.error));
+      tx.onerror = () => reject(
+        tx.error
+        || (errorMessage ? (errorCode ? createCodedError(errorCode, errorMessage) : new Error(errorMessage)) : tx.error),
+      );
+      tx.onabort = () => reject(
+        tx.error
+        || (abortMessage ? (abortCode ? createCodedError(abortCode, abortMessage) : new Error(abortMessage)) : tx.error),
+      );
     });
   }
 
@@ -13040,8 +13128,8 @@
     }
   }
 
-  function createInvalidStaleThreadBackup(error, byteSize = 0) {
-    return {
+  function createInvalidStaleThreadBackup(error, byteSize = 0, errorCode = null) {
+    const result = {
       exists: true,
       valid: false,
       savedAt: null,
@@ -13050,6 +13138,14 @@
       entries: [],
       error,
     };
+    if (errorCode) {
+      Object.defineProperty(result, 'errorCode', {
+        value: errorCode,
+        enumerable: false,
+        configurable: true,
+      });
+    }
+    return result;
   }
 
   function inspectStaleThreadBackup(
@@ -13061,7 +13157,7 @@
     try {
       raw = storage.getItem(backupKey);
     } catch {
-      return createInvalidStaleThreadBackup('The stored stale-cache backup could not be read.');
+      return createInvalidStaleThreadBackup('The stored stale-cache backup could not be read.', 0, 'BACKUP_READ_FAILED');
     }
     if (raw === null || raw === undefined) return null;
 
@@ -13080,7 +13176,7 @@
         || Number.isNaN(Date.parse(parsed.savedAt))
         || !Array.isArray(parsed.entries)
       ) {
-        return createInvalidStaleThreadBackup('The stored stale-cache backup is corrupted or unreadable.', byteSize);
+        return createInvalidStaleThreadBackup('The stored stale-cache backup is corrupted or unreadable.', byteSize, 'BACKUP_CORRUPTED');
       }
 
       for (const entry of parsed.entries) {
@@ -13092,7 +13188,7 @@
           || typeof entry.base64 !== 'string'
           || !BASE64_PATTERN.test(entry.base64)
         ) {
-          return createInvalidStaleThreadBackup('The stored stale-cache backup contains invalid chat records.', byteSize);
+          return createInvalidStaleThreadBackup('The stored stale-cache backup contains invalid chat records.', byteSize, 'BACKUP_INVALID_RECORDS');
         }
       }
 
@@ -13106,7 +13202,7 @@
         error: null,
       };
     } catch {
-      return createInvalidStaleThreadBackup('The stored stale-cache backup is corrupted or unreadable.', byteSize);
+      return createInvalidStaleThreadBackup('The stored stale-cache backup is corrupted or unreadable.', byteSize, 'BACKUP_CORRUPTED');
     }
   }
 
@@ -13126,10 +13222,13 @@
   } = {}) {
     const backup = inspectStaleThreadBackup(storage, { backupKey });
     if (!backup) {
-      throw new Error('No stale-cache backup found.');
+      throw createCodedError('NO_BACKUP', 'No stale-cache backup found.');
     }
     if (!backup.valid) {
-      throw new Error(backup.error || 'The stored stale-cache backup is corrupted or unreadable.');
+      throw createCodedError(
+        backup.errorCode || 'BACKUP_CORRUPTED',
+        backup.error || 'The stored stale-cache backup is corrupted or unreadable.',
+      );
     }
     const decoded = backup.entries.map((entry) => ({
       id: entry.id,
@@ -13145,7 +13244,9 @@
       },
       {
         errorMessage: 'Failed to restore backup into Zapia cache.',
+        errorCode: 'BACKUP_WRITE_FAILED',
         abortMessage: 'Backup restore transaction was aborted.',
+        abortCode: 'BACKUP_WRITE_ABORTED',
       },
     );
     clearStaleThreadBackup(storage, { backupKey });
