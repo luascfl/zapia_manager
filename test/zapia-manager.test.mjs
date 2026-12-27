@@ -18392,3 +18392,430 @@ test('readwrite transaction error and abort paths preserve fallback messages for
     (err) => err === abortErr,
   );
 });
+
+function createDeferred() {
+  let resolve;
+  let reject;
+  const promise = new Promise((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return { promise, resolve, reject };
+}
+
+function createRunThreadChainHarness({ fetchImpl, wrapRecordThreadsPages = false } = {}) {
+  const harness = createUserscriptVmHarness({
+    vmMode: 'createContext',
+    transformSource: (source) => {
+      let next = source;
+      if (wrapRecordThreadsPages) {
+        next = next.replace(
+          'function recordThreadsPages(entries) {',
+          'function recordThreadsPages(entries) {\n    window.__recordedThreadBatches.push(entries.map((entry) => entry.request.before));',
+        );
+      }
+      return next.replace(
+        'installThreadListObserver();',
+        `window.__recordedThreadBatches = [];
+        window.__testConcurrentChain = {
+          fetchThreadChain,
+          threadPages,
+          getApiSession: () => apiSession,
+          abortLifetime: () => lifetime.abort(),
+        };
+        installThreadListObserver();`,
+      );
+    },
+    alwaysConnected: true,
+    disableQueries: true,
+    fetch: fetchImpl,
+    sandboxOverrides: {
+      requestAnimationFrame: () => 1,
+      cancelAnimationFrame: () => {},
+    },
+  });
+
+  const seedSession = async () => {
+    const url = 'https://app.zapia.com/api/v1/threads?contact_number=1&device_id=2&user_email=a@b.c&auth_token=tok&limit=50';
+    await harness.sandbox.fetch(url);
+    await new Promise((resolve) => setTimeout(resolve, 0));
+  };
+
+  return {
+    harness,
+    api: harness.sandbox.__testConcurrentChain,
+    getRecordedBatches: () => Array.from(harness.sandbox.__recordedThreadBatches, (batch) => Array.from(batch)),
+    seedSession,
+    dispose: harness.dispose,
+  };
+}
+
+test('runThreadChain fetches targeted cursors with concurrency capped at 4 and preserves startCursors merge order', async () => {
+  let seeded = false;
+  let inFlight = 0;
+  let maxConcurrent = 0;
+  const pendingByCursor = new Map();
+  const requestedCursors = [];
+
+  const env = createRunThreadChainHarness({
+    wrapRecordThreadsPages: true,
+    fetchImpl: (input, init = {}) => {
+      const url = new URL(String(input), 'https://app.zapia.com');
+      const before = url.searchParams.get('before');
+      if (!seeded) {
+        seeded = true;
+        return Promise.resolve({
+          ok: true,
+          status: 200,
+          json: async () => ({ threads: [], threads_pinned: [], has_more: false, next_cursor: null }),
+        });
+      }
+
+      inFlight += 1;
+      if (inFlight > maxConcurrent) maxConcurrent = inFlight;
+      requestedCursors.push(before);
+      const deferred = createDeferred();
+      pendingByCursor.set(before, { deferred, signal: init?.signal ?? null });
+      return deferred.promise.finally(() => {
+        inFlight -= 1;
+      });
+    },
+  });
+
+  try {
+    await env.seedSession();
+    const cursors = ['c0', 'c1', 'c2', 'c3', 'c4', 'c5', 'c6', 'c7', 'c8', 'c9', 'c2', 'c5'];
+    const runPromise = env.api.fetchThreadChain({ targetCursors: cursors, incremental: true });
+
+    // Exactly 4 workers should start immediately with the first 4 unique cursors.
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    assert.equal(inFlight, 4);
+    assert.equal(maxConcurrent, 4);
+    assert.deepEqual(requestedCursors, ['c0', 'c1', 'c2', 'c3']);
+
+    // Resolve out-of-order: c3, c1, c2, c0, then remaining cursors in reverse order.
+    const resolveCursor = (cursor) => {
+      const entry = pendingByCursor.get(cursor);
+      assert.ok(entry, `expected cursor ${cursor} to be in flight`);
+      pendingByCursor.delete(cursor);
+      entry.deferred.resolve({
+        ok: true,
+        status: 200,
+        json: async () => ({
+          threads: [{ id: `thread_${cursor}`, label: `Chat ${cursor}`, created_at: '2026-01-01T00:00:00Z' }],
+          threads_pinned: [],
+          has_more: false,
+          next_cursor: null,
+        }),
+      });
+    };
+
+    for (const cursor of ['c3', 'c1', 'c2', 'c0']) {
+      resolveCursor(cursor);
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    }
+    assert.equal(maxConcurrent, 4);
+
+    // Drain remaining cursors in reverse order of arrival.
+    while (pendingByCursor.size > 0) {
+      const next = [...pendingByCursor.keys()].at(-1);
+      resolveCursor(next);
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    }
+
+    await runPromise;
+
+    assert.equal(maxConcurrent, 4, 'concurrency must remain capped at 4');
+    assert.equal(requestedCursors.length, 10, 'duplicate cursors must be deduplicated');
+
+    const lastBatch = env.getRecordedBatches().at(-1);
+    assert.deepEqual(
+      lastBatch,
+      ['c0', 'c1', 'c2', 'c3', 'c4', 'c5', 'c6', 'c7', 'c8', 'c9'],
+      'recordThreadsPages must receive pages in deterministic startCursors order despite out-of-order responses',
+    );
+  } finally {
+    env.dispose();
+  }
+});
+
+test('runThreadChain enforces shared 20-page cap and prevents duplicate fetches on cursor collision', async () => {
+  let seeded = false;
+  const requested = [];
+
+  const env = createRunThreadChainHarness({
+    fetchImpl: (input) => {
+      const url = new URL(String(input), 'https://app.zapia.com');
+      const before = url.searchParams.get('before');
+      if (!seeded) {
+        seeded = true;
+        return Promise.resolve({
+          ok: true,
+          status: 200,
+          json: async () => ({ threads: [], threads_pinned: [], has_more: false, next_cursor: null }),
+        });
+      }
+      requested.push(before);
+      // Every cursor points to a fresh next cursor, except c0 collides with c1.
+      const nextCursor = before === 'c0' ? 'c1' : `${before}_next`;
+      return Promise.resolve({
+        ok: true,
+        status: 200,
+        json: async () => ({
+          threads: [{ id: `t_${before}`, label: `Chat ${before}`, created_at: '2026-01-01T00:00:00Z' }],
+          threads_pinned: [],
+          has_more: true,
+          next_cursor: nextCursor,
+        }),
+      });
+    },
+  });
+
+  try {
+    await env.seedSession();
+    const cursors = Array.from({ length: 25 }, (_, i) => `c${i}`);
+    await env.api.fetchThreadChain({ targetCursors: cursors, incremental: false });
+
+    assert.equal(requested.length, 20, 'total requests across concurrent workers must never exceed 20');
+    assert.equal(new Set(requested).size, requested.length, 'no cursor may be fetched more than once');
+  } finally {
+    env.dispose();
+  }
+});
+
+test('runThreadChain preserves intact tail stopping across concurrent targetCursors using per-cursor chainVisited', async () => {
+  let seeded = false;
+  const requested = [];
+
+  const env = createRunThreadChainHarness({
+    fetchImpl: (input) => {
+      const url = new URL(String(input), 'https://app.zapia.com');
+      const before = url.searchParams.get('before');
+      if (!seeded) {
+        seeded = true;
+        return Promise.resolve({
+          ok: true,
+          status: 200,
+          json: async () => ({
+            threads: [{ id: 't0', label: 'Chat 0', created_at: '2026-01-01T00:00:00Z' }],
+            threads_pinned: [],
+            has_more: true,
+            next_cursor: 'c1',
+          }),
+        });
+      }
+      requested.push(before);
+      const nextMap = {
+        c1: { next_cursor: 'c2', has_more: true },
+        c2: { next_cursor: 'c3', has_more: true },
+        c3: { next_cursor: 'c4', has_more: true },
+        c4: { next_cursor: null, has_more: false },
+      };
+      const meta = nextMap[before] ?? { next_cursor: null, has_more: false };
+      return Promise.resolve({
+        ok: true,
+        status: 200,
+        json: async () => ({
+          threads: [{ id: `t_${before}`, label: `Updated ${before}`, created_at: '2026-01-01T00:00:00Z' }],
+          threads_pinned: [],
+          has_more: meta.has_more,
+          next_cursor: meta.next_cursor,
+        }),
+      });
+    },
+  });
+
+  try {
+    await env.seedSession();
+    // Pre-populate intact cached chain: null -> c1 -> c2 -> c3 -> c4 (hasMore: false).
+    env.api.threadPages.set('c1', { before: 'c1', nextCursor: 'c2', hasMore: true, threads: [] });
+    env.api.threadPages.set('c2', { before: 'c2', nextCursor: 'c3', hasMore: true, threads: [] });
+    env.api.threadPages.set('c3', { before: 'c3', nextCursor: 'c4', hasMore: true, threads: [] });
+    env.api.threadPages.set('c4', { before: 'c4', nextCursor: null, hasMore: false, threads: [] });
+
+    // Concurrently refresh c1 and c3; c1's intact tail walks c2 -> c3 -> c4 and must NOT be blocked by c3's worker.
+    await env.api.fetchThreadChain({ targetCursors: ['c1', 'c3'], incremental: true });
+
+    assert.deepEqual(
+      requested.slice().sort(),
+      ['c1', 'c3'],
+      'concurrent workers must stop at intact cached tails without fetching c2 or c4',
+    );
+  } finally {
+    env.dispose();
+  }
+});
+
+test('runThreadChain fails fast and aborts sibling requests on HTTP 401, HTTP 500, and network errors', async () => {
+  for (const { label, failC1, matchError, expectSessionCleared } of [
+    {
+      label: 'HTTP 401',
+      failC1: () => Promise.resolve({ ok: false, status: 401, json: async () => ({}) }),
+      matchError: (error) => error?.code === 'SESSION_EXPIRED',
+      expectSessionCleared: true,
+    },
+    {
+      label: 'HTTP 500',
+      failC1: () => Promise.resolve({ ok: false, status: 500, json: async () => ({}) }),
+      matchError: (error) => error?.code === 'THREADS_HTTP_ERROR',
+      expectSessionCleared: false,
+    },
+    {
+      label: 'network failure',
+      failC1: () => Promise.reject(new TypeError('Failed to fetch')),
+      matchError: (error) => error instanceof TypeError && error.message === 'Failed to fetch',
+      expectSessionCleared: false,
+    },
+  ]) {
+    let seeded = false;
+    let abortedSiblings = 0;
+    const requested = [];
+
+    const env = createRunThreadChainHarness({
+      fetchImpl: (input, init = {}) => {
+        const url = new URL(String(input), 'https://app.zapia.com');
+        const before = url.searchParams.get('before');
+        if (!seeded) {
+          seeded = true;
+          return Promise.resolve({
+            ok: true,
+            status: 200,
+            json: async () => ({ threads: [], threads_pinned: [], has_more: false, next_cursor: null }),
+          });
+        }
+        requested.push(before);
+        if (before === 'c1') return failC1();
+        return new Promise((resolve, reject) => {
+          const sig = init?.signal;
+          const onAbort = () => {
+            abortedSiblings += 1;
+            reject(new DOMException('Aborted', 'AbortError'));
+          };
+          if (sig?.aborted) {
+            onAbort();
+            return;
+          }
+          sig?.addEventListener('abort', onAbort, { once: true });
+        });
+      },
+    });
+
+    try {
+      await env.seedSession();
+      await assert.rejects(
+        () => env.api.fetchThreadChain({ targetCursors: ['c0', 'c1', 'c2', 'c3', 'c4', 'c5'], incremental: true }),
+        matchError,
+      );
+      assert.equal(abortedSiblings, 3, `expected 3 in-flight siblings to be aborted on ${label}`);
+      assert.equal(requested.length, 4, `expected queued cursors c4/c5 not to start after ${label}`);
+      assert.equal(Boolean(env.api.getApiSession()), !expectSessionCleared);
+    } finally {
+      env.dispose();
+    }
+  }
+});
+
+test('runThreadChain rejects with AbortError on caller AbortSignal and returns cleanly without recording on lifetime abort', async () => {
+  // 1. Caller AbortSignal cancellation
+  {
+    let seeded = false;
+    let abortedRequests = 0;
+    const env = createRunThreadChainHarness({
+      fetchImpl: (input, init = {}) => {
+        if (!seeded) {
+          seeded = true;
+          return Promise.resolve({
+            ok: true,
+            status: 200,
+            json: async () => ({ threads: [], threads_pinned: [], has_more: false, next_cursor: null }),
+          });
+        }
+        return new Promise((resolve, reject) => {
+          const sig = init?.signal;
+          const onAbort = () => {
+            abortedRequests += 1;
+            reject(new DOMException('Aborted', 'AbortError'));
+          };
+          if (sig?.aborted) {
+            onAbort();
+            return;
+          }
+          sig?.addEventListener('abort', onAbort, { once: true });
+        });
+      },
+    });
+
+    try {
+      await env.seedSession();
+      const callerController = new AbortController();
+      const promise = env.api.fetchThreadChain({
+        targetCursors: ['c0', 'c1', 'c2', 'c3'],
+        incremental: true,
+        signal: callerController.signal,
+      });
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      callerController.abort();
+      await assert.rejects(() => promise, (error) => error?.name === 'AbortError');
+      assert.equal(abortedRequests, 4, 'all in-flight worker fetches should be aborted by caller signal');
+    } finally {
+      env.dispose();
+    }
+  }
+
+  // 2. Lifetime signal abort returns cleanly without throwing or recording partial pages
+  {
+    let seeded = false;
+    const pendingByCursor = new Map();
+    const env = createRunThreadChainHarness({
+      wrapRecordThreadsPages: true,
+      fetchImpl: (input, init = {}) => {
+        const url = new URL(String(input), 'https://app.zapia.com');
+        const before = url.searchParams.get('before');
+        if (!seeded) {
+          seeded = true;
+          return Promise.resolve({
+            ok: true,
+            status: 200,
+            json: async () => ({ threads: [], threads_pinned: [], has_more: false, next_cursor: null }),
+          });
+        }
+        const deferred = createDeferred();
+        pendingByCursor.set(before, deferred);
+        init?.signal?.addEventListener('abort', () => {
+          deferred.reject(new DOMException('Aborted', 'AbortError'));
+        }, { once: true });
+        return deferred.promise;
+      },
+    });
+
+    try {
+      await env.seedSession();
+      const batchesBefore = env.getRecordedBatches().length;
+      const promise = env.api.fetchThreadChain({ targetCursors: ['c0', 'c1'], incremental: true });
+      await new Promise((resolve) => setTimeout(resolve, 0));
+
+      // Resolve c0 so there is a partial fetched page before lifetime aborts.
+      pendingByCursor.get('c0').resolve({
+        ok: true,
+        status: 200,
+        json: async () => ({
+          threads: [{ id: 't_c0', label: 'Chat c0', created_at: '2026-01-01T00:00:00Z' }],
+          threads_pinned: [],
+          has_more: false,
+          next_cursor: null,
+        }),
+      });
+      await new Promise((resolve) => setTimeout(resolve, 0));
+
+      env.api.abortLifetime();
+      await assert.doesNotReject(() => promise);
+      assert.equal(
+        env.getRecordedBatches().length,
+        batchesBefore,
+        'lifetime abort must not record partial pages',
+      );
+    } finally {
+      env.dispose();
+    }
+  }
+});

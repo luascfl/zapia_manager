@@ -12105,10 +12105,12 @@
     return titleIndex().byId.has(id);
   }
 
+  const THREAD_REFRESH_CONCURRENCY = 4;
+
   // Follows the paginated thread list with single-flight deduplication, optional targeted
-  // page cursors, and incremental stopping once next_cursor reconnects to an intact cached tail.
-  // Self-initiated fetches bypass the window.fetch observer so each page is parsed once and
-  // recorded in a single batch at sync completion.
+  // page cursors (fetched with bounded concurrency), and incremental stopping once next_cursor
+  // reconnects to an intact cached tail. Self-initiated fetches bypass the window.fetch observer
+  // so each page is parsed once and recorded in a single batch at sync completion.
   function runThreadChain({
     targetCursors = null,
     incremental = false,
@@ -12123,61 +12125,121 @@
     if (resetAttempts) chainAttempts = 0;
     lastThreadListRefresh = Date.now();
 
-    const startCursors = targetCursors?.length ? [...targetCursors] : [null];
-    const fetchedEntries = [];
+    const startCursors = [];
+    if (targetCursors?.length) {
+      const seenStartCursors = new Set();
+      for (const cursor of targetCursors) {
+        if (seenStartCursors.has(cursor)) continue;
+        seenStartCursors.add(cursor);
+        startCursors.push(cursor);
+      }
+    } else {
+      startCursors.push(null);
+    }
+
+    const entriesByCursor = new Array(startCursors.length);
     const visited = new Set();
-    const activeSignal = signal ?? lifetime.signal;
+    const { controller: chainController, cleanup: cleanupLifetimeSignal } = createLinkedAbortController();
+    let cleanupCallerSignal = null;
+    if (signal) {
+      const onCallerAbort = () => chainController.abort(signal.reason ?? createAbortError('Chat scan canceled.'));
+      if (signal.aborted) {
+        onCallerAbort();
+      } else {
+        signal.addEventListener('abort', onCallerAbort, { once: true });
+        cleanupCallerSignal = () => signal.removeEventListener('abort', onCallerAbort);
+      }
+    }
 
     const promise = (async () => {
       let pagesFetched = 0;
       let totalThreads = 0;
-      try {
-        for (const startCursor of startCursors) {
-          let before = startCursor;
-          while (pagesFetched < 20) {
-            if (signal?.aborted) throw createAbortError('Chat scan canceled.');
+      let nextCursorIndex = 0;
+      let firstError = null;
+
+      async function worker() {
+        while (!chainController.signal.aborted) {
+          if (pagesFetched >= 20) return;
+          const cursorIndex = nextCursorIndex;
+          if (cursorIndex >= startCursors.length) return;
+          nextCursorIndex += 1;
+
+          const cursorEntries = [];
+          entriesByCursor[cursorIndex] = cursorEntries;
+          const chainVisited = new Set();
+          let before = startCursors[cursorIndex];
+
+          try {
+            while (!chainController.signal.aborted) {
+              if (pagesFetched >= 20) break;
+              if (visited.has(before)) break;
+              visited.add(before);
+              chainVisited.add(before);
+              pagesFetched += 1;
+
+              const url = new URL('/api/v1/threads', apiSession.origin);
+              for (const [name, value] of Object.entries(apiSession.params)) {
+                url.searchParams.set(name, value);
+              }
+              url.searchParams.set('limit', '50');
+              if (before) url.searchParams.set('before', before);
+
+              const response = await fetchFn.call(window, url, { signal: chainController.signal });
+              if (chainController.signal.aborted) return;
+              if (response.status === 401 || response.status === 403) {
+                apiSession = null;
+                throw createCodedError(
+                  'SESSION_EXPIRED',
+                  'Zapia rejected the saved session. Open any chat once and try again.',
+                  { status: response.status, before },
+                );
+              }
+              if (!response.ok) {
+                throw createCodedError(
+                  'THREADS_HTTP_ERROR',
+                  `Zapia answered ${response.status} while loading the chat list.`,
+                  { status: response.status, before },
+                );
+              }
+              const body = await response.json();
+              if (chainController.signal.aborted) return;
+              cursorEntries.push({ request: { before, unreadOnly: false }, body });
+              if (Array.isArray(body.threads)) {
+                totalThreads += body.threads.length;
+                onProgress?.(totalThreads);
+              }
+              if (!body.has_more || !body.next_cursor) break;
+              if (incremental && hasIntactTail(threadPages, body.next_cursor, chainVisited)) break;
+              before = body.next_cursor;
+            }
+          } catch (error) {
             if (lifetime.signal.aborted) return;
-            if (visited.has(before)) break;
-            visited.add(before);
-
-            const url = new URL('/api/v1/threads', apiSession.origin);
-            for (const [name, value] of Object.entries(apiSession.params)) {
-              url.searchParams.set(name, value);
-            }
-            url.searchParams.set('limit', '50');
-            if (before) url.searchParams.set('before', before);
-
-            const response = await fetchFn.call(window, url, { signal: activeSignal });
-            pagesFetched += 1;
-            if (response.status === 401 || response.status === 403) {
-              apiSession = null;
-              throw createCodedError(
-                'SESSION_EXPIRED',
-                'Zapia rejected the saved session. Open any chat once and try again.',
-                { status: response.status, before },
-              );
-            }
-            if (!response.ok) {
-              throw createCodedError(
-                'THREADS_HTTP_ERROR',
-                `Zapia answered ${response.status} while loading the chat list.`,
-                { status: response.status, before },
-              );
-            }
-            const body = await response.json();
-            fetchedEntries.push({ request: { before, unreadOnly: false }, body });
-            if (Array.isArray(body.threads)) {
-              totalThreads += body.threads.length;
-              onProgress?.(totalThreads);
-            }
-            if (!body.has_more || !body.next_cursor) break;
-            if (incremental && hasIntactTail(threadPages, body.next_cursor, visited)) break;
-            before = body.next_cursor;
+            if (signal?.aborted && !firstError) return;
+            if (chainController.signal.aborted && firstError) return;
+            if (!firstError) firstError = error;
+            if (!chainController.signal.aborted) chainController.abort(error);
+            return;
           }
         }
+      }
+
+      try {
+        const workerCount = Math.min(THREAD_REFRESH_CONCURRENCY, startCursors.length);
+        await Promise.all(Array.from({ length: workerCount }, () => worker()));
+        if (lifetime.signal.aborted) return;
+        if (firstError) throw firstError;
+        if (signal?.aborted) throw createAbortError('Chat scan canceled.');
       } finally {
-        if (!lifetime.signal.aborted && fetchedEntries.length) {
-          recordThreadsPages(fetchedEntries);
+        cleanupCallerSignal?.();
+        cleanupLifetimeSignal();
+        if (!lifetime.signal.aborted) {
+          const fetchedEntries = [];
+          for (const entries of entriesByCursor) {
+            if (entries?.length) fetchedEntries.push(...entries);
+          }
+          if (fetchedEntries.length) {
+            recordThreadsPages(fetchedEntries);
+          }
         }
         if (activeThreadSync === promise) activeThreadSync = null;
         if (queuedThreadSync) {
