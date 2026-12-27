@@ -18392,3 +18392,272 @@ test('readwrite transaction error and abort paths preserve fallback messages for
     (err) => err === abortErr,
   );
 });
+
+test('single-chat unread and pending updates patch only dirty rows with zero catalogue rebuilds or full reconciliations when unread filter is inactive', async () => {
+  const chats = [
+    { id: 'chat-a', title: 'Alpha Chat', pinned: false, threadId: 'thread-a' },
+    { id: 'chat-b', title: 'Beta Chat', pinned: false, threadId: 'thread-b' },
+    { id: 'chat-c', title: 'Gamma Chat', pinned: false, threadId: 'thread-c' },
+    { id: 'chat-title-only', title: 'Title Only Chat', pinned: false },
+  ];
+
+  const counts = {
+    baseCatalogueRebuilds: 0,
+    catalogueViewCalls: 0,
+    reconcileRowsCalls: 0,
+    statusPatchCalls: 0,
+  };
+  const resetCounts = () => {
+    counts.baseCatalogueRebuilds = 0;
+    counts.catalogueViewCalls = 0;
+    counts.reconcileRowsCalls = 0;
+    counts.statusPatchCalls = 0;
+  };
+
+  let mockPendingIds = new Set();
+  const makePendingIdb = () => ({
+    open() {
+      const req = {};
+      queueMicrotask(() => {
+        req.result = {
+          objectStoreNames: { contains: () => true },
+          transaction() {
+            return {
+              objectStore() {
+                return {
+                  openCursor() {
+                    const cursorReq = {};
+                    const ids = [...mockPendingIds];
+                    let index = 0;
+                    const emitNext = () => {
+                      queueMicrotask(() => {
+                        if (index >= ids.length) {
+                          cursorReq.result = null;
+                          cursorReq.onsuccess?.({ target: cursorReq });
+                          return;
+                        }
+                        const key = ids[index];
+                        index += 1;
+                        cursorReq.result = {
+                          key,
+                          value: JSON.stringify({ status: 'pending' }),
+                          continue: emitNext,
+                        };
+                        cursorReq.onsuccess?.({ target: cursorReq });
+                      });
+                    };
+                    emitNext();
+                    return cursorReq;
+                  },
+                  get(id) {
+                    const getReq = {};
+                    queueMicrotask(() => {
+                      getReq.result = mockPendingIds.has(id)
+                        ? JSON.stringify({ status: 'pending' })
+                        : JSON.stringify({ status: 'done' });
+                      getReq.onsuccess?.({ target: getReq });
+                    });
+                    return getReq;
+                  },
+                };
+              },
+            };
+          },
+          close() {},
+        };
+        req.onsuccess?.();
+      });
+      return req;
+    },
+  });
+
+  const env = bootUserscriptHarness(chats, {
+    indexedDB: makePendingIdb(),
+    transformSource: (src) => src
+      .replace(
+        'const visibleKnownChats = excludeHiddenChats(knownChats, preferences.hiddenChats);',
+        'globalThis.__statusPatchProbe?.onBaseCatalogueRebuild(); const visibleKnownChats = excludeHiddenChats(knownChats, preferences.hiddenChats);',
+      )
+      .replace(
+        'function catalogueView(chats, filters, prefixes, view) {',
+        'function catalogueView(chats, filters, prefixes, view) { globalThis.__statusPatchProbe?.onCatalogueView();',
+      )
+      .replace(
+        'function reconcileChatListRows(shell, chats, busy) {',
+        'function reconcileChatListRows(shell, chats, busy) { globalThis.__statusPatchProbe?.onReconcileRows();',
+      )
+      .replace(
+        'function syncRowStatusIndicators(record, chat, isWorking, localeChanged = false) {',
+        'function syncRowStatusIndicators(record, chat, isWorking, localeChanged = false) { globalThis.__statusPatchProbe?.onStatusPatch();',
+      )
+      .replace(
+        'dispose: disposeRuntime,',
+        `dispose: disposeRuntime,
+        __statusPatchApi: () => ({
+          baseCatalogueCacheKey,
+          statusCacheKey,
+          recordThreadsPage,
+          syncOpenThreadRead,
+          refreshPendingReplies,
+          renderManagerPanel,
+          shouldRenderManagerPanel,
+          setActiveRowAction: (action) => { activeRowAction = action; },
+          setUnreadFilter: (enabled) => {
+            if (enabled) activeFilters.add('unread');
+            else activeFilters.delete('unread');
+            filtersVersion += 1;
+          },
+          selectChat: (id) => { selectedChatIds.add(id); },
+          clearSelection: () => { selectedChatIds.clear(); },
+          getPanelShell: () => panelShell,
+        }),`,
+      ),
+  });
+
+  env.sandbox.__statusPatchProbe = {
+    onBaseCatalogueRebuild: () => { counts.baseCatalogueRebuilds += 1; },
+    onCatalogueView: () => { counts.catalogueViewCalls += 1; },
+    onReconcileRows: () => { counts.reconcileRowsCalls += 1; },
+    onStatusPatch: () => { counts.statusPatchCalls += 1; },
+  };
+
+  try {
+    const api = env.sandbox.__zapiaManager.__statusPatchApi();
+    for (let i = 0; i < 8; i += 1) await Promise.resolve();
+    api.renderManagerPanel();
+    assert.equal(api.shouldRenderManagerPanel(), false, 'panel should be clean after initial render');
+
+    const panel = env.doc.querySelector('[data-zapia-manager-panel]');
+    const getRow = (id) => panel.querySelector(`[data-chat-id="${id}"]`);
+
+    // 1. Single-chat unread update with unread filter inactive:
+    //    baseCatalogueCacheKey must remain unchanged and 0 rebuilds / 0 reconciliations must occur.
+    const baseKeyBefore = api.baseCatalogueCacheKey();
+    const statusKeyBefore = api.statusCacheKey();
+    resetCounts();
+
+    api.recordThreadsPage(
+      { before: null, unreadOnly: true },
+      {
+        threads: [{ id: 'thread-a', label: 'Alpha Chat', unread_count: 3 }],
+        threads_pinned: [],
+        has_more: false,
+        next_cursor: null,
+      },
+    );
+
+    assert.equal(api.baseCatalogueCacheKey(), baseKeyBefore, 'baseCatalogueCacheKey must omit status versions when unread filter is off');
+    assert.notEqual(api.statusCacheKey(), statusKeyBefore, 'statusCacheKey must change on unread update');
+    assert.equal(api.shouldRenderManagerPanel(), true, 'shouldRenderManagerPanel must invalidate on unread update');
+
+    api.renderManagerPanel();
+    assert.equal(counts.baseCatalogueRebuilds, 0, 'unread update must trigger 0 baseCatalogueChats rebuilds');
+    assert.equal(counts.catalogueViewCalls, 0, 'unread update must trigger 0 catalogueView calls');
+    assert.equal(counts.reconcileRowsCalls, 0, 'unread update must trigger 0 reconcileChatListRows calls');
+    assert.equal(counts.statusPatchCalls, 1, 'unread update must patch only the single dirty row');
+    assert.equal(getRow('chat-a').querySelector('.zapia-manager-unread span[aria-hidden="true"]')?.textContent, '3');
+    assert.equal(getRow('chat-b').querySelector('.zapia-manager-unread'), null);
+
+    // 2. Clearing unread via syncOpenThreadRead patches only that row with 0 rebuilds/reconciliations.
+    resetCounts();
+    env.sandbox.location.href = 'https://app.zapia.com/chat?pulsusNumber=thread-a';
+    const cleared = api.syncOpenThreadRead();
+    assert.equal(cleared, true);
+    assert.equal(counts.baseCatalogueRebuilds, 0);
+    assert.equal(counts.catalogueViewCalls, 0);
+    assert.equal(counts.reconcileRowsCalls, 0);
+    assert.equal(counts.statusPatchCalls, 1);
+    assert.equal(getRow('chat-a').querySelector('.zapia-manager-unread'), null);
+
+    // 3. Single-chat pending-reply start & completion via refreshPendingReplies:
+    //    0 rebuilds / 0 reconciliations, and only 1 row patched per transition.
+    resetCounts();
+    mockPendingIds = new Set(['thread-b']);
+    await api.refreshPendingReplies({ forceFullScan: true });
+    assert.equal(api.baseCatalogueCacheKey(), baseKeyBefore, 'baseCatalogueCacheKey must stay unchanged on pending update');
+    assert.equal(counts.baseCatalogueRebuilds, 0, 'pending start must trigger 0 baseCatalogueChats rebuilds');
+    assert.equal(counts.catalogueViewCalls, 0, 'pending start must trigger 0 catalogueView calls');
+    assert.equal(counts.reconcileRowsCalls, 0, 'pending start must trigger 0 reconcileChatListRows calls');
+    assert.equal(counts.statusPatchCalls, 1, 'pending start must patch only the affected row');
+    assert.ok(getRow('chat-b').querySelector('.zapia-manager-pending'), 'pending spinner should render on Beta Chat');
+    assert.equal(getRow('chat-a').querySelector('.zapia-manager-pending'), null);
+
+    resetCounts();
+    mockPendingIds = new Set();
+    await api.refreshPendingReplies();
+    assert.equal(counts.baseCatalogueRebuilds, 0, 'pending clear must trigger 0 baseCatalogueChats rebuilds');
+    assert.equal(counts.catalogueViewCalls, 0, 'pending clear must trigger 0 catalogueView calls');
+    assert.equal(counts.reconcileRowsCalls, 0, 'pending clear must trigger 0 reconcileChatListRows calls');
+    assert.equal(counts.statusPatchCalls, 1, 'pending clear must patch only the affected row');
+    assert.equal(getRow('chat-b').querySelector('.zapia-manager-pending'), null, 'pending spinner should clear on Beta Chat');
+
+    // 4. Working-row precedence: activeRowAction hides badge/spinner during status updates
+    //    and restores live status once activeRowAction clears.
+    api.setActiveRowAction({ chatId: 'chat-c', rowLabel: 'Renaming…' });
+    api.renderManagerPanel();
+    resetCounts();
+    api.recordThreadsPage(
+      { before: null, unreadOnly: true },
+      {
+        threads: [{ id: 'thread-c', label: 'Gamma Chat', unread_count: 4 }],
+        threads_pinned: [],
+        has_more: false,
+        next_cursor: null,
+      },
+    );
+    api.renderManagerPanel();
+    assert.equal(counts.reconcileRowsCalls, 0);
+    assert.equal(getRow('chat-c').querySelector('.zapia-manager-unread'), null, 'working row must hide unread badge');
+
+    api.setActiveRowAction(null);
+    api.renderManagerPanel();
+    assert.equal(getRow('chat-c').querySelector('.zapia-manager-unread span[aria-hidden="true"]')?.textContent, '4', 'clearing working state must restore live unread count');
+
+    // 5. Title-matched row updates badge when threadsVersion changes without rebuilding baseCatalogueChats or reconciling rows.
+    resetCounts();
+    api.recordThreadsPage(
+      { before: null, unreadOnly: false },
+      {
+        threads: [
+          { id: 'thread-title', label: 'Title Only Chat', unread_count: 2, created_at: '2026-01-01T00:00:00Z' },
+        ],
+        threads_pinned: [],
+        has_more: false,
+        next_cursor: null,
+      },
+    );
+    api.renderManagerPanel();
+    assert.equal(counts.baseCatalogueRebuilds, 0, 'threadsVersion bump with unread filter off must not rebuild baseCatalogueChats');
+    assert.equal(counts.reconcileRowsCalls, 0, 'threadsVersion bump with unread filter off must not call reconcileChatListRows');
+    assert.equal(getRow('chat-title-only').querySelector('.zapia-manager-unread span[aria-hidden="true"]')?.textContent, '2');
+
+    // 6. With unread filter active, baseCatalogueCacheKey includes status versions and
+    //    status changes add/remove rows, update empty state, and update selection counts.
+    api.setUnreadFilter(true);
+    api.selectChat('chat-c');
+    api.renderManagerPanel();
+    const unreadFilterKeyBefore = api.baseCatalogueCacheKey();
+    assert.equal(panel.querySelectorAll('.zapia-manager-chat-option').length, 2, 'chat-c and chat-title-only should be shown');
+
+    resetCounts();
+    api.recordThreadsPage(
+      { before: null, unreadOnly: true },
+      {
+        threads: [],
+        threads_pinned: [],
+        has_more: false,
+        next_cursor: null,
+      },
+    );
+    assert.notEqual(api.baseCatalogueCacheKey(), unreadFilterKeyBefore, 'baseCatalogueCacheKey must include status versions when unread filter is active');
+    api.renderManagerPanel();
+    assert.equal(counts.baseCatalogueRebuilds, 1, 'unread filter active must rebuild baseCatalogueChats on status change');
+    assert.equal(counts.reconcileRowsCalls, 1, 'unread filter active must reconcile rows on status change');
+    assert.equal(panel.querySelectorAll('.zapia-manager-chat-option').length, 0, 'all rows removed when no unread/pending chats remain');
+    assert.ok(panel.querySelector('.zapia-manager-empty'), 'empty state should render when unread list becomes empty');
+    assert.match(panel.querySelector('.zapia-manager-selection-count').textContent, /0/, 'selection bar count should update to 0 visible selected');
+  } finally {
+    env.sandbox.__zapiaManager.dispose();
+  }
+});
+
