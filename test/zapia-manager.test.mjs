@@ -1572,6 +1572,150 @@ test('writeClipboardText uses navigator.clipboard first and falls back to execCo
     }),
     /Clipboard unavailable/,
   );
+
+  // Restores focus to the invoking control on both successful and failing execCommand('copy') runs.
+  const dom = createFakeDom();
+  const dialog = dom.createElement('dialog');
+  const copyBtn = dom.createElement('button');
+  copyBtn.textContent = 'Copy';
+  dialog.append(copyBtn);
+  dom.body.append(dialog);
+  dialog.showModal();
+  copyBtn.focus();
+  assert.equal(dom.activeElement, copyBtn);
+
+  let activeDuringExec = null;
+  dom.execCommand = (cmd) => {
+    assert.equal(cmd, 'copy');
+    activeDuringExec = dom.activeElement;
+    return true;
+  };
+  await manager.writeClipboardText('copied via fallback', {
+    clipboard: { writeText: async () => { throw new Error('NotAllowedError'); } },
+    doc: dom,
+    container: dialog,
+  });
+  assert.equal(activeDuringExec?.tagName, 'TEXTAREA');
+  assert.equal(dom.activeElement, copyBtn, 'focus must return to invoking button after successful fallback copy');
+
+  dom.execCommand = () => false;
+  await assert.rejects(
+    () => manager.writeClipboardText('failed fallback', {
+      clipboard: { writeText: async () => { throw new Error('NotAllowedError'); } },
+      doc: dom,
+      container: dialog,
+    }),
+    /Clipboard unavailable/,
+  );
+  assert.equal(dom.activeElement, copyBtn, 'focus must return to invoking button when execCommand returns false');
+
+  dom.execCommand = () => { throw new Error('CopyDenied'); };
+  await assert.rejects(
+    () => manager.writeClipboardText('throwing fallback', {
+      clipboard: { writeText: async () => { throw new Error('NotAllowedError'); } },
+      doc: dom,
+      container: dialog,
+    }),
+    /CopyDenied/,
+  );
+  assert.equal(dom.activeElement, copyBtn, 'focus must return to invoking button when execCommand throws');
+
+  // Safely skips restoring focus when previousFocus is body, disabled, or disconnected.
+  dom.activeElement = dom.body;
+  dom.execCommand = () => true;
+  await manager.writeClipboardText('body focus', {
+    clipboard: { writeText: async () => { throw new Error('NotAllowedError'); } },
+    doc: dom,
+    container: dialog,
+  });
+  assert.equal(dom.activeElement, dom.body);
+
+  const disabledBtn = dom.createElement('button');
+  disabledBtn.disabled = true;
+  dialog.append(disabledBtn);
+  dom.activeElement = disabledBtn;
+  await manager.writeClipboardText('disabled focus', {
+    clipboard: { writeText: async () => { throw new Error('NotAllowedError'); } },
+    doc: dom,
+    container: dialog,
+  });
+  assert.equal(dom.activeElement, dom.body);
+  assert.equal(disabledBtn.focusCount, 0);
+});
+
+test('createManagedDialog live-region clearing relocates focus when focused action buttons are removed', () => {
+  const doc = createFakeDom();
+  const managed = manager.createManagedDialog({
+    title: 'Dialog title',
+    doc,
+    onProtect: null,
+  });
+
+  const disabledBtn = doc.createElement('button');
+  disabledBtn.disabled = true;
+  const hiddenBtn = doc.createElement('button');
+  hiddenBtn.hidden = true;
+  const ariaHiddenBtn = doc.createElement('button');
+  ariaHiddenBtn.setAttribute('aria-hidden', 'true');
+  const negativeTabIndexBtn = doc.createElement('button');
+  negativeTabIndexBtn.setAttribute('tabindex', '-1');
+  const closeBtn = doc.createElement('button');
+  closeBtn.textContent = 'Close';
+  const copyBtn = doc.createElement('button');
+  copyBtn.textContent = 'Copy';
+
+  managed.dialog.append(
+    managed.heading,
+    disabledBtn,
+    hiddenBtn,
+    ariaHiddenBtn,
+    negativeTabIndexBtn,
+    managed.feedback,
+    closeBtn,
+    copyBtn,
+  );
+  managed.open();
+
+  // When focus is inside actionsNode, announce() clears actionsNode and moves focus to the first eligible control.
+  const inlineAction = doc.createElement('button');
+  inlineAction.textContent = 'Copy diagnostic';
+  managed.actionsNode.append(inlineAction);
+  managed.actionsNode.hidden = false;
+  inlineAction.focus();
+  assert.equal(doc.activeElement, inlineAction);
+
+  managed.announce('Copied diagnostic report to clipboard.', 'info');
+  assert.equal(managed.actionsNode.children.length, 0);
+  assert.equal(managed.actionsNode.hidden, true);
+  assert.equal(doc.activeElement, closeBtn, 'announce must move focus from removed inline action to remaining dialog control');
+
+  // When focus is already on another dialog control, announce() does not move focus.
+  copyBtn.focus();
+  managed.announce('Copied context.', 'info');
+  assert.equal(doc.activeElement, copyBtn);
+
+  // When focus is inside actionsNode, clearFeedback() also relocates focus inside the dialog.
+  const secondAction = doc.createElement('button');
+  secondAction.textContent = 'Retry';
+  managed.actionsNode.append(secondAction);
+  managed.actionsNode.hidden = false;
+  secondAction.focus();
+  assert.equal(doc.activeElement, secondAction);
+
+  managed.clearFeedback();
+  assert.equal(managed.actionsNode.children.length, 0);
+  assert.equal(managed.actionsNode.hidden, true);
+  assert.equal(doc.activeElement, closeBtn, 'clearFeedback must move focus from removed inline action to remaining dialog control');
+
+  // When no remaining focusable controls exist, clearing actionsNode does not throw or manually focus doc.body.
+  closeBtn.remove();
+  copyBtn.remove();
+  const lonelyAction = doc.createElement('button');
+  managed.actionsNode.append(lonelyAction);
+  managed.actionsNode.hidden = false;
+  lonelyAction.focus();
+  assert.doesNotThrow(() => managed.clearFeedback());
+  assert.equal(managed.actionsNode.hidden, true);
 });
 
 test('formatProgressBanner reports scan counts, per-page copy progress, batch progress, and row actions', () => {
@@ -18200,7 +18344,10 @@ test('copySelectedChatsContext routes actionable failure toasts into open showCo
     assert.equal(modalActions[0].textContent, 'Retry failed');
     assert.equal(modalActions[1].textContent, 'Copy diagnostic');
 
-    // Click Copy diagnostic inside the open modal dialog: uses openDialog as container and clears stale inline buttons.
+    // Click Copy diagnostic inside the open modal dialog while focused: uses openDialog as container,
+    // clears stale inline buttons, and keeps focus inside the open dialog.
+    modalActions[1].focus();
+    assert.equal(env.doc.activeElement, modalActions[1]);
     modalActions[1].dispatchEvent({ type: 'click', bubbles: true, preventDefault() {}, stopPropagation() {} });
     await new Promise((resolve) => setTimeout(resolve, 25));
 
@@ -18211,6 +18358,23 @@ test('copySelectedChatsContext routes actionable failure toasts into open showCo
     assert.match(statusNode.textContent, /Copied diagnostic report to clipboard\./);
     assert.equal(actionsNode.children.length, 0, 'follow-up status must clear stale inline action buttons');
     assert.equal(actionsNode.hidden, true);
+    assert.equal(contextDialog.contains(env.doc.activeElement), true, 'focus must stay inside open context dialog after Copy diagnostic clears live-region actions');
+    assert.equal(env.doc.activeElement.isConnected, true);
+    assert.notEqual(env.doc.activeElement, env.doc.body);
+
+    // Click Copy inside the open modal dialog while focused: fallback textarea removal must restore focus to Copy.
+    const dialogButtons = contextDialog.querySelectorAll('.zapia-manager-settings-actions button');
+    const dialogCopyBtn = dialogButtons.find((btn) => btn.textContent === 'Copy');
+    assert.ok(dialogCopyBtn, 'expected Copy button inside context dialog');
+    dialogCopyBtn.focus();
+    assert.equal(env.doc.activeElement, dialogCopyBtn);
+    dialogCopyBtn.dispatchEvent({ type: 'click', bubbles: true, preventDefault() {}, stopPropagation() {} });
+    await new Promise((resolve) => setTimeout(resolve, 25));
+
+    assert.equal(execCopyParents.length, 2);
+    assert.equal(execCopyParents[1], contextDialog, 'context Copy fallback textarea must mount inside open dialog');
+    assert.equal(env.doc.activeElement, dialogCopyBtn, 'focus must return to Copy button after clipboard fallback cleanup');
+    assert.equal(contextDialog.contains(env.doc.activeElement), true);
 
     // Close dialog, trigger another partial failure with clipboard blocked, then click Retry failed inside modal.
     contextDialog.close();
