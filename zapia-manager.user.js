@@ -5963,6 +5963,7 @@
     cancelChatInfoTitleCopyFrame();
     lastChatInfoCopyLeft = null;
     lastChatInfoCopyTop = null;
+    lastChatInfoCopySyncKey = null;
     notificationCenter.dispose();
     for (const id of ownedTimeouts) window.clearTimeout(id);
     for (const id of ownedIntervals) window.clearInterval(id);
@@ -7144,6 +7145,17 @@
   let chatInfoTitleCopyFrameId = null;
   let lastChatInfoCopyLeft = null;
   let lastChatInfoCopyTop = null;
+  let lastChatInfoCopySyncKey = null;
+
+  function readChatInfoCopySyncKey() {
+    return [
+      semanticsRevision,
+      location.href,
+      `${window.innerWidth}x${window.innerHeight}`,
+      activeLocale(),
+      chatInfoTitleCopyButton?.isConnected ? '1' : '0',
+    ].join('\0');
+  }
 
   function cancelChatInfoTitleCopyFrame() {
     if (chatInfoTitleCopyFrameId === null) return;
@@ -7173,6 +7185,7 @@
     cancelChatInfoTitleCopyFrame();
     lastChatInfoCopyLeft = null;
     lastChatInfoCopyTop = null;
+    lastChatInfoCopySyncKey = null;
     if (!chatInfoTitleCopyButton) return;
     chatInfoTitleCopyButton.remove();
     chatInfoTitleCopyButton = null;
@@ -7191,8 +7204,16 @@
     }
   }
 
-  function syncChatInfoTitleCopyButton() {
+  function syncChatInfoTitleCopyButton({ force = true } = {}) {
     if (lifetime.signal.aborted) return;
+    if (
+      !force
+      && chatInfoTitleCopyButton?.isConnected
+      && layoutGeometryCache.chatInfoTitle?.node?.isConnected
+      && readChatInfoCopySyncKey() === lastChatInfoCopySyncKey
+    ) {
+      return;
+    }
     const entry = getCachedChatInfoTitle();
     const node = entry?.node ?? null;
     if (!node) {
@@ -7250,6 +7271,7 @@
         lastChatInfoCopyTop = nextTop;
       }
     }
+    lastChatInfoCopySyncKey = readChatInfoCopySyncKey();
   }
 
   function installChatInfoTitleCopy() {
@@ -7288,8 +7310,8 @@
       event.stopImmediatePropagation();
     }, { capture: true, signal: lifetime.signal });
 
-    window.addEventListener('resize', syncChatInfoTitleCopyButton, { passive: true, signal: lifetime.signal });
-    window.addEventListener('popstate', syncChatInfoTitleCopyButton, { signal: lifetime.signal });
+    window.addEventListener('resize', () => syncChatInfoTitleCopyButton(), { passive: true, signal: lifetime.signal });
+    window.addEventListener('popstate', () => syncChatInfoTitleCopyButton(), { signal: lifetime.signal });
     document.addEventListener('visibilitychange', () => {
       if (document.hidden) cancelChatInfoTitleCopyFrame();
     }, { signal: lifetime.signal });
@@ -12549,7 +12571,10 @@
       if (stopped || signal?.aborted || doc?.hidden || inFlight) return false;
       inFlight = true;
       try {
-        await task(context);
+        const result = task(context);
+        if (result && typeof result.then === 'function') {
+          await result;
+        }
       } catch {
         // Task handles its own error reporting; keep the scheduler alive.
       } finally {
@@ -13958,6 +13983,11 @@
     }
   }
 
+  function clearOwnedInterval(id) {
+    window.clearInterval(id);
+    ownedIntervals.delete(id);
+  }
+
   function installVisibilitySync() {
     document.addEventListener('visibilitychange', () => {
       if (lifetime.signal.aborted) return;
@@ -13967,7 +13997,6 @@
         return;
       }
       lastSyncLoopKey = null;
-      reconcileCatalogue();
       syncLoop();
     }, { signal: lifetime.signal });
   }
@@ -13983,9 +14012,19 @@
     notificationCenter.mount();
     installChatInfoTitleCopy();
     if (isChatInfoPath(location.pathname)) {
-      every(() => {
-        if (!document.hidden) syncChatInfoTitleCopyButton();
-      }, 500);
+      const chatInfoPoller = createVisibilityPoller(
+        (context) => syncChatInfoTitleCopyButton({
+          force: context?.reason === 'visibilitychange',
+        }),
+        500,
+        {
+          doc: document,
+          signal: lifetime.signal,
+          setIntervalFn: every,
+          clearIntervalFn: clearOwnedInterval,
+        },
+      );
+      chatInfoPoller.start();
       return;
     }
 
@@ -14004,16 +14043,21 @@
         doc: document,
         signal: lifetime.signal,
         setIntervalFn: every,
-        clearIntervalFn: (id) => {
-          window.clearInterval(id);
-          ownedIntervals.delete(id);
-        },
+        clearIntervalFn: clearOwnedInterval,
       },
     );
     pendingRepliesPoller.start();
-    every(() => {
-      if (!document.hidden) reconcileCatalogue();
-    }, 1000);
+    const catalogueReconcilePoller = createVisibilityPoller(
+      () => reconcileCatalogue(),
+      1000,
+      {
+        doc: document,
+        signal: lifetime.signal,
+        setIntervalFn: every,
+        clearIntervalFn: clearOwnedInterval,
+      },
+    );
+    catalogueReconcilePoller.start();
     if (knownChats.length) renderManagerPanel();
     installSidebarWheelGuard();
     installVisibilitySync();

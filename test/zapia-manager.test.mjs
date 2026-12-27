@@ -18392,3 +18392,225 @@ test('readwrite transaction error and abort paths preserve fallback messages for
     (err) => err === abortErr,
   );
 });
+
+test('boot gates /chat reconcileCatalogue and pendingReplies intervals on visibility without duplicate resume work', () => {
+  const harness = createUserscriptVmHarness({
+    vmMode: 'createContext',
+    pathname: '/chat',
+    virtualTimers: true,
+    transformSource(source) {
+      return source.replace(
+        'function reconcileCatalogue({ allowDuringScan = false } = {}) {',
+        'function reconcileCatalogue({ allowDuringScan = false } = {}) {\n    window.__reconcileCalls = (window.__reconcileCalls || 0) + 1;',
+      );
+    },
+  });
+
+  try {
+    const api = harness.sandbox.__zapiaManager;
+    assert.equal(api.status().intervals, 2, 'visible /chat boot should register pendingReplies and reconcileCatalogue intervals');
+    assert.equal(harness.timers.intervals.size, 2);
+    const intervals1000 = [...harness.timers.intervals.values()].filter((iv) => iv.delay === 1000);
+    assert.equal(intervals1000.length, 1);
+
+    // Hiding the tab clears both intervals from ownedIntervals and prevents ticks while hidden
+    harness.sandbox.__reconcileCalls = 0;
+    harness.setHidden(true);
+    harness.document.dispatchEvent(new Event('visibilitychange'));
+    assert.equal(api.status().intervals, 0, 'hiding /chat tab must clear all ownedIntervals');
+    assert.equal(harness.timers.intervals.size, 0);
+
+    harness.timers.advanceSync(5000);
+    assert.equal(harness.sandbox.__reconcileCalls, 0, 'reconcileCatalogue must not run while document.hidden is true');
+
+    // Returning to foreground restores both intervals and triggers exactly 1 immediate reconcileCatalogue
+    harness.setHidden(false);
+    harness.document.dispatchEvent(new Event('visibilitychange'));
+    assert.equal(api.status().intervals, 2, 'returning to foreground must restore both intervals');
+    assert.equal(harness.timers.intervals.size, 2);
+    assert.equal(
+      harness.sandbox.__reconcileCalls,
+      1,
+      'visibilitychange resume must invoke reconcileCatalogue once without duplicate work in installVisibilitySync',
+    );
+
+    // Visible 1000ms interval tick triggers reconcileCatalogue normally
+    harness.sandbox.__reconcileCalls = 0;
+    harness.timers.advanceSync(1000);
+    assert.equal(harness.sandbox.__reconcileCalls, 1);
+
+    // Disposing runtime cleans up all intervals
+    api.dispose();
+    assert.equal(api.status().intervals, 0);
+    assert.equal(harness.timers.intervals.size, 0);
+  } finally {
+    harness.dispose();
+  }
+});
+
+test('boot gates /chat-info 500ms poller on visibility and skips idle getBoundingClientRect reads', () => {
+  let headingRectCalls = 0;
+  let buttonRectCalls = 0;
+  let hookRectCalls = 0;
+  let heading = null;
+
+  const harness = createUserscriptVmHarness({
+    vmMode: 'createContext',
+    pathname: '/chat-info',
+    defaultRect: { left: 0, top: 0, right: 280, bottom: 768, width: 280, height: 768 },
+    virtualTimers: true,
+    hooks: {
+      onRect: () => { hookRectCalls += 1; },
+    },
+    setupDom({ document }) {
+      heading = document.createElement('h1');
+      heading.textContent = 'Quarterly Review';
+      heading.getBoundingClientRect = () => {
+        headingRectCalls += 1;
+        return { left: 320, top: 16, right: 540, bottom: 44, width: 220, height: 28 };
+      };
+      document.body.append(heading);
+    },
+  });
+
+  try {
+    const api = harness.sandbox.__zapiaManager;
+    const copyButton = harness.document.querySelector('.zapia-manager-chat-info-copy-button');
+    assert.ok(copyButton, 'floating Copy title button should mount on /chat-info');
+    assert.equal(api.status().intervals, 1, 'visible /chat-info boot should register 500ms visibility poller');
+    assert.equal(harness.timers.intervals.size, 1);
+
+    const origButtonRect = copyButton.getBoundingClientRect.bind(copyButton);
+    copyButton.getBoundingClientRect = () => {
+      buttonRectCalls += 1;
+      return origButtonRect();
+    };
+
+    const resetCounts = () => {
+      headingRectCalls = 0;
+      buttonRectCalls = 0;
+      hookRectCalls = 0;
+    };
+
+    // 10 idle visible 500ms ticks perform zero getBoundingClientRect() calls
+    resetCounts();
+    harness.timers.advanceSync(5000);
+    assert.equal(headingRectCalls, 0, 'idle visible /chat-info ticks must not read heading geometry');
+    assert.equal(buttonRectCalls, 0, 'idle visible /chat-info ticks must not read button geometry');
+    assert.equal(hookRectCalls, 0, 'idle visible /chat-info ticks must perform zero getBoundingClientRect calls');
+
+    // Hiding the tab clears the 500ms interval from ownedIntervals
+    harness.setHidden(true);
+    harness.document.dispatchEvent(new Event('visibilitychange'));
+    assert.equal(api.status().intervals, 0, 'hiding /chat-info tab must clear ownedIntervals');
+    assert.equal(harness.timers.intervals.size, 0);
+
+    resetCounts();
+    harness.timers.advanceSync(2000);
+    assert.equal(buttonRectCalls, 0);
+    assert.equal(hookRectCalls, 0);
+
+    // Returning to foreground restores the interval and triggers an immediate full sync
+    harness.setHidden(false);
+    harness.document.dispatchEvent(new Event('visibilitychange'));
+    assert.equal(api.status().intervals, 1, 'returning to foreground must restore 500ms interval');
+    assert.equal(harness.timers.intervals.size, 1);
+    assert.ok(buttonRectCalls >= 1, 'visibilitychange resume must run a full sync');
+
+    // Subsequent idle ticks skip again
+    resetCounts();
+    harness.timers.advanceSync(1500);
+    assert.equal(buttonRectCalls, 0);
+    assert.equal(hookRectCalls, 0);
+
+    // resize and popstate trigger full syncs
+    resetCounts();
+    harness.window.dispatchEvent(new Event('resize'));
+    assert.ok(buttonRectCalls >= 1, 'resize must trigger a full sync');
+
+    resetCounts();
+    harness.window.dispatchEvent(new Event('popstate'));
+    assert.ok(buttonRectCalls >= 1, 'popstate must trigger a full sync');
+
+    // layoutGeometryObserver mutation triggers a full sync
+    const geometryObserver = harness.observers.find((obs) => obs.connected);
+    assert.ok(geometryObserver);
+    resetCounts();
+    heading.textContent = 'Updated Quarterly Review';
+    geometryObserver.cb([{ type: 'characterData', target: heading }]);
+    harness.timers.advanceSync(500);
+    assert.ok(headingRectCalls >= 1, 'observer mutation must invalidate cached title and re-read geometry');
+    assert.ok(buttonRectCalls >= 1, 'observer mutation must trigger button re-sync');
+
+    // Disconnecting the button triggers recovery on the next visible tick
+    copyButton.remove();
+    assert.equal(harness.document.querySelector('.zapia-manager-chat-info-copy-button'), null);
+    harness.timers.advanceSync(500);
+    assert.ok(
+      harness.document.querySelector('.zapia-manager-chat-info-copy-button'),
+      'missing button must be recreated on next visible 500ms tick',
+    );
+
+    // Client-side route change without DOM mutation triggers sync and removes the button
+    harness.sandbox.location.pathname = '/chat';
+    harness.sandbox.location.href = 'https://app.zapia.com/chat';
+    harness.timers.advanceSync(500);
+    assert.equal(
+      harness.document.querySelector('.zapia-manager-chat-info-copy-button'),
+      null,
+      'route change away from /chat-info must remove the copy button on next tick',
+    );
+
+    // Disposing runtime cleans up the poller interval
+    api.dispose();
+    assert.equal(api.status().intervals, 0);
+    assert.equal(harness.timers.intervals.size, 0);
+  } finally {
+    harness.dispose();
+  }
+});
+
+test('/chat-info visibility poller continues checking when booting before heading mounts and skips once mounted', () => {
+  let hookRectCalls = 0;
+  const harness = createUserscriptVmHarness({
+    vmMode: 'createContext',
+    pathname: '/chat-info',
+    defaultRect: { left: 0, top: 0, right: 280, bottom: 768, width: 280, height: 768 },
+    virtualTimers: true,
+    hooks: {
+      onRect: () => { hookRectCalls += 1; },
+    },
+  });
+
+  try {
+    const api = harness.sandbox.__zapiaManager;
+    assert.equal(harness.document.querySelector('.zapia-manager-chat-info-copy-button'), null);
+    assert.equal(api.status().intervals, 1);
+
+    // Heading mounts asynchronously after boot
+    const heading = harness.document.createElement('h1');
+    heading.textContent = 'Delayed Heading';
+    heading.getBoundingClientRect = () => ({ left: 320, top: 16, right: 540, bottom: 44, width: 220, height: 28 });
+    harness.document.body.append(heading);
+    const geometryObserver = harness.observers.find((obs) => obs.connected);
+    assert.ok(geometryObserver);
+    geometryObserver.cb([{
+      type: 'childList',
+      target: harness.document.body,
+      addedNodes: [heading],
+      removedNodes: [],
+    }]);
+
+    harness.timers.advanceSync(500);
+    const copyButton = harness.document.querySelector('.zapia-manager-chat-info-copy-button');
+    assert.ok(copyButton, 'copy button should mount once heading appears');
+
+    // Once mounted, idle ticks skip layout reads
+    hookRectCalls = 0;
+    harness.timers.advanceSync(2500);
+    assert.equal(hookRectCalls, 0, 'idle ticks after late heading mount must perform zero getBoundingClientRect calls');
+  } finally {
+    harness.dispose();
+  }
+});
+
