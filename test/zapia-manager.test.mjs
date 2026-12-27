@@ -4016,6 +4016,9 @@ test('installStyles scopes WCAG color tokens to root containers and meets AA con
     '.zapia-manager-settings',
     '.zapia-manager-settings input',
     '.zapia-manager-settings input[aria-invalid="true"]',
+    '.zapia-manager-dialog-notice',
+    '.zapia-manager-dialog-notice.zapia-manager-toast-warning',
+    '.zapia-manager-dialog-notice.zapia-manager-dialog-notice-error',
     '.zapia-manager-dialog-status:not(:empty)',
     '.zapia-manager-dialog-status.zapia-manager-toast-warning:not(:empty)',
     '.zapia-manager-dialog-alert:not(:empty)',
@@ -11596,19 +11599,27 @@ test('Settings dialog hidden-chat restore falls back in memory, removes row, shi
       assert.equal(panel.querySelectorAll('.zapia-manager-chat-option').length, 1, 'restored chat should reappear in the panel');
       assert.equal(panel.querySelector('.zapia-manager-chat-option').dataset.chatId, 'c1');
 
+      const noticeNode = dialog.querySelector('[data-zapia-manager-live-notice]');
+      const noticeMessageNode = dialog.querySelector('[data-zapia-manager-live-notice-message]');
+      assert.ok(noticeNode, 'persistent modal notice container should exist');
+      assert.equal(noticeNode.hidden, false);
+      assert.equal(noticeNode.classList.contains('zapia-manager-toast-warning'), true);
+      assert.match(noticeMessageNode.textContent, /Restored "Alpha" for this session only because browser storage is full\./);
+
       const statusNode = dialog.querySelector('.zapia-manager-dialog-status');
-      assert.ok(statusNode, 'status live region should exist');
-      assert.equal(statusNode.classList.contains('zapia-manager-toast-warning'), true);
-      assert.match(statusNode.textContent, /Restored "Alpha" for this session only because browser storage is full\./);
+      assert.equal(statusNode?.textContent.trim() ?? '', '', 'transient status should not duplicate persistent notice text');
 
       const alertNode = dialog.querySelector('.zapia-manager-dialog-alert');
       assert.equal(alertNode?.textContent.trim() ?? '', '', 'error alert should remain empty for session-only fallback');
 
       const actionsNode = dialog.querySelector('[data-zapia-manager-live-actions]');
       assert.ok(actionsNode, 'modal live actions container should exist');
+      assert.equal(noticeNode.contains(actionsNode), true, 'actions container should live inside persistent notice');
       assert.equal(actionsNode.hidden, false);
       assert.equal(actionsNode.querySelectorAll('.zapia-manager-toast-action').length, 1);
       assert.equal(env.doc.querySelectorAll('.zapia-manager-toast.zapia-manager-toast-warning').length, 0, 'actionable warning must route into open modal dialog instead of behind it');
+      const notificationsBtn = panel.querySelector('.zapia-manager-view-options-notifications');
+      assert.match(notificationsBtn?.textContent ?? '', /\(3\)/, 'modal warning should be logged in Notification History after 2 hide toasts');
     } finally {
       env.sandbox.localStorage.setItem = origSetItem;
     }
@@ -15173,8 +15184,12 @@ test('unhideChat routes through applyPreferenceUpdate for Settings restore, Retr
     assert.equal(api.getHasUnsaved(), true);
     assert.equal(panel.querySelectorAll('.zapia-manager-chat-option').length, 2, 'c1 must reappear in the panel');
 
-    const statusNode = dialog.querySelector('.zapia-manager-dialog-status');
-    assert.match(statusNode.textContent, /Restored "Alpha Chat" for this session only because browser storage is full\./);
+    const noticeNode = dialog.querySelector('[data-zapia-manager-live-notice]');
+    const noticeMessageNode = dialog.querySelector('[data-zapia-manager-live-notice-message]');
+    assert.ok(noticeNode, 'persistent modal notice container must exist');
+    assert.equal(noticeNode.hidden, false);
+    assert.match(noticeMessageNode.textContent, /Restored "Alpha Chat" for this session only because browser storage is full\./);
+    assert.equal(dialog.querySelector('.zapia-manager-dialog-status')?.textContent.trim() ?? '', '', 'transient status must not duplicate persistent notice text');
 
     assert.equal(env.doc.querySelector('.zapia-manager-toast.zapia-manager-toast-warning'), null, 'actionable warning toast must route into open Settings dialog instead of toastContainer');
     const actionsNode = dialog.querySelector('[data-zapia-manager-live-actions]');
@@ -18190,37 +18205,59 @@ test('copySelectedChatsContext routes actionable failure toasts into open showCo
     assert.ok(contextDialog, 'expected showContextDialog to open when clipboard write fails');
     assert.equal(env.doc.querySelector('.zapia-manager-toast-container .zapia-manager-toast-warning'), null, 'actionable toast must not render behind modal in toastContainer');
 
+    const noticeNode = contextDialog.querySelector('[data-zapia-manager-live-notice]');
+    const noticeMessageNode = contextDialog.querySelector('[data-zapia-manager-live-notice-message]');
     const statusNode = contextDialog.querySelector('[data-zapia-manager-live-status]');
     const actionsNode = contextDialog.querySelector('[data-zapia-manager-live-actions]');
-    assert.match(statusNode.textContent, /Prepared 1 chat, 1 message/);
-    assert.match(statusNode.textContent, /"Beta"/);
+    assert.ok(noticeNode, 'expected persistent modal notice container');
+    assert.equal(noticeNode.hidden, false);
+    assert.equal(noticeNode.classList.contains('zapia-manager-toast-warning'), true);
+    assert.match(noticeMessageNode.textContent, /Prepared 1 chat, 1 message/);
+    assert.match(noticeMessageNode.textContent, /"Beta"/);
+    assert.equal(statusNode.textContent.trim(), '', 'transient status should start empty when persistent notice renders');
     assert.equal(actionsNode.hidden, false);
     const modalActions = actionsNode.querySelectorAll('.zapia-manager-toast-action');
     assert.equal(modalActions.length, 2);
     assert.equal(modalActions[0].textContent, 'Retry failed');
     assert.equal(modalActions[1].textContent, 'Copy diagnostic');
 
-    // Click Copy diagnostic inside the open modal dialog: uses openDialog as container and clears stale inline buttons.
-    modalActions[1].dispatchEvent({ type: 'click', bubbles: true, preventDefault() {}, stopPropagation() {} });
+    // Click Copy inside showContextDialog: transient status announces copy without erasing persistent notice or action buttons.
+    const dialogCopyBtn = [...contextDialog.querySelectorAll('.zapia-manager-settings-actions button')]
+      .find((btn) => btn.textContent === 'Copy');
+    assert.ok(dialogCopyBtn, 'expected Copy button inside showContextDialog');
+    dialogCopyBtn.dispatchEvent({ type: 'click', bubbles: true, preventDefault() {}, stopPropagation() {} });
     await new Promise((resolve) => setTimeout(resolve, 25));
 
     assert.equal(execCopyParents.length, 1);
-    assert.equal(execCopyParents[0], contextDialog, 'writeClipboardText fallback textarea must mount inside open dialog');
-    const diagnostic = JSON.parse(execCopiedValues[0]);
+    assert.equal(execCopyParents[0], contextDialog);
+    assert.match(statusNode.textContent, /Copied to the clipboard\./);
+    assert.equal(noticeNode.hidden, false, 'clicking Copy must preserve persistent failure notice');
+    assert.match(noticeMessageNode.textContent, /"Beta"/);
+    assert.equal(actionsNode.hidden, false, 'clicking Copy must preserve inline recovery buttons');
+    assert.equal(actionsNode.querySelectorAll('.zapia-manager-toast-action').length, 2);
+
+    // Click Copy diagnostic inside the open modal dialog: uses openDialog as container, updates transient status, and preserves persistent notice & Retry failed.
+    modalActions[1].dispatchEvent({ type: 'click', bubbles: true, preventDefault() {}, stopPropagation() {} });
+    await new Promise((resolve) => setTimeout(resolve, 25));
+
+    assert.equal(execCopyParents.length, 2);
+    assert.equal(execCopyParents[1], contextDialog, 'writeClipboardText fallback textarea must mount inside open dialog');
+    const diagnostic = JSON.parse(execCopiedValues[1]);
     assert.deepEqual(diagnostic.counts, { selected: 2, copied: 1, failed: 1, missing: 0, messages: 1 });
     assert.match(statusNode.textContent, /Copied diagnostic report to clipboard\./);
-    assert.equal(actionsNode.children.length, 0, 'follow-up status must clear stale inline action buttons');
-    assert.equal(actionsNode.hidden, true);
+    assert.equal(noticeNode.hidden, false, 'Copy diagnostic must preserve persistent failure notice');
+    assert.match(noticeMessageNode.textContent, /"Beta"/);
+    assert.equal(actionsNode.hidden, false, 'Copy diagnostic must preserve Retry failed and Copy diagnostic buttons');
+    assert.equal(actionsNode.querySelectorAll('.zapia-manager-toast-action').length, 2);
+    assert.equal(actionsNode.querySelectorAll('.zapia-manager-toast-action')[0].textContent, 'Retry failed');
 
-    // Close dialog, trigger another partial failure with clipboard blocked, then click Retry failed inside modal.
-    contextDialog.close();
-    fetchedThreads.length = 0;
-    copyBtn.dispatchEvent({ type: 'click', bubbles: true });
-    await new Promise((resolve) => setTimeout(resolve, 40));
+    // Verify modal toasts were recorded in Notification History.
+    const notificationsBtn = panel.querySelector('.zapia-manager-view-options-notifications');
+    assert.ok(notificationsBtn, 'expected Notification History button in View Options');
+    assert.match(notificationsBtn.textContent, /\(2\)/, 'both modal toasts should be recorded in Notification History');
 
-    const secondDialog = env.doc.querySelector('dialog[open].zapia-manager-context-dialog');
-    assert.ok(secondDialog);
-    const retryBtn = secondDialog.querySelector('[data-zapia-manager-live-actions] .zapia-manager-toast-action');
+    // Click Retry failed directly from the preserved persistent notice: clears notice, closes dialog, and retries only failed chats.
+    const retryBtn = actionsNode.querySelectorAll('.zapia-manager-toast-action')[0];
     assert.equal(retryBtn.textContent, 'Retry failed');
 
     failBeta = false;
@@ -18229,6 +18266,8 @@ test('copySelectedChatsContext routes actionable failure toasts into open showCo
     retryBtn.dispatchEvent({ type: 'click', bubbles: true, preventDefault() {}, stopPropagation() {} });
     await new Promise((resolve) => setTimeout(resolve, 40));
 
+    assert.equal(noticeNode.hidden, true, 'Retry failed with dismissOnClick must clear persistent notice');
+    assert.equal(actionsNode.children.length, 0);
     assert.equal(env.doc.querySelector('dialog[open].zapia-manager-context-dialog'), null, 'Retry failed must close open context dialog');
     assert.deepEqual(fetchedThreads, ['thread-1'], 'Retry failed must retry only failed chats');
     assert.equal(clipboardWrites.length, 1);
@@ -18392,3 +18431,134 @@ test('readwrite transaction error and abort paths preserve fallback messages for
     (err) => err === abortErr,
   );
 });
+
+test('createNotificationCenter.recordModalNotice logs history, tracks active modal notices without touching toastStack, and invokes onDismiss', () => {
+  const doc = createFakeDom();
+  let stateChanges = 0;
+  const center = manager.createNotificationCenter({
+    doc,
+    locale: 'en',
+    onStateChange: () => { stateChanges += 1; },
+  });
+
+  try {
+    center.mount();
+    let dismissedCount = 0;
+    const id = center.recordModalNotice('Modal warning message', 'warning', {
+      onDismiss: () => { dismissedCount += 1; },
+    });
+
+    assert.equal(typeof id, 'number');
+    assert.equal(center.hasActiveNotice(id), true);
+    assert.equal(center.getState().activeCount, 0, 'modal notice must not count as a floating toast');
+    assert.equal(center.getState().visibleToastCount, 0);
+    assert.equal(center.getRegions().toastStack.children.length, 0, 'modal notice must not render into toastStack');
+    assert.equal(center.getState().historyCount, 1);
+    assert.equal(center.getHistory()[0].id, id);
+    assert.equal(center.getHistory()[0].message, 'Modal warning message');
+    assert.equal(center.getHistory()[0].kind, 'warning');
+    assert.equal(center.getHistory()[0].variant, 'modal');
+    assert.equal(stateChanges, 1);
+
+    // Dismissing invokes onDismiss once and unregisters active state without affecting floating toasts.
+    center.dismissNotice(id);
+    assert.equal(dismissedCount, 1);
+    assert.equal(center.hasActiveNotice(id), false);
+    assert.equal(center.getState().historyCount, 1, 'dismissing notice preserves Notification History entry');
+    center.dismissNotice(id);
+    assert.equal(dismissedCount, 1, 'second dismiss must be a no-op');
+
+    // clearHistory also dismisses active modal notices.
+    let secondDismissed = 0;
+    const secondId = center.recordModalNotice('Second modal error', 'error', {
+      onDismiss: () => { secondDismissed += 1; },
+    });
+    assert.equal(center.hasActiveNotice(secondId), true);
+    center.clearHistory();
+    assert.equal(secondDismissed, 1);
+    assert.equal(center.hasActiveNotice(secondId), false);
+    assert.equal(center.getState().historyCount, 0);
+  } finally {
+    center.dispose();
+  }
+});
+
+test('modal toast replaces prior persistent notice without stacking actions, deduplicates storage warnings, and cleans up on persist or dialog close', () => {
+  const chats = [
+    { id: 'c1', threadId: 't1', title: 'Alpha', pinned: false },
+  ];
+  const env = bootUserscriptHarness(chats, {
+    setupDom: (doc) => { doc.documentElement.lang = 'en-US'; },
+    transformSource: (source) => source.replace(
+      'window.__zapiaManager = Object.freeze({',
+      `window.__modalNoticeTest = {
+        toast,
+        showStorageFallbackWarning,
+        markPreferencesPersisted,
+        notificationCenter,
+        showContextDialog,
+      };
+      window.__zapiaManager = Object.freeze({`,
+    ),
+  });
+
+  try {
+    const api = env.sandbox.__modalNoticeTest;
+    api.showContextDialog('Sample transcript');
+    const dialog = env.doc.querySelector('dialog[open].zapia-manager-context-dialog');
+    assert.ok(dialog);
+
+    const noticeNode = dialog.querySelector('[data-zapia-manager-live-notice]');
+    const noticeMsg = dialog.querySelector('[data-zapia-manager-live-notice-message]');
+    const actionsNode = dialog.querySelector('[data-zapia-manager-live-actions]');
+
+    // 1. First actionable modal toast renders into persistent notice and logs to history.
+    const firstId = api.toast('First actionable warning', 'warning', {
+      actions: [{ label: 'Action A', onClick: () => {} }],
+    });
+    assert.equal(typeof firstId, 'number');
+    assert.equal(api.notificationCenter.hasActiveNotice(firstId), true);
+    assert.equal(noticeNode.hidden, false);
+    assert.equal(noticeMsg.textContent, 'First actionable warning');
+    assert.equal(actionsNode.querySelectorAll('.zapia-manager-toast-action').length, 1);
+    assert.equal(actionsNode.querySelector('.zapia-manager-toast-action').textContent, 'Action A');
+
+    // 2. Second actionable modal toast replaces the first without stacking duplicate action rows and unregisters firstId.
+    const secondId = api.toast('Second actionable error', 'error', {
+      actions: [{ label: 'Action B', onClick: () => {} }],
+    });
+    assert.equal(typeof secondId, 'number');
+    assert.notEqual(secondId, firstId);
+    assert.equal(api.notificationCenter.hasActiveNotice(firstId), false, 'replaced modal notice ID must be unregistered');
+    assert.equal(api.notificationCenter.hasActiveNotice(secondId), true);
+    assert.equal(noticeNode.classList.contains('zapia-manager-dialog-notice-error'), true);
+    assert.equal(noticeNode.classList.contains('zapia-manager-toast-warning'), false);
+    assert.equal(noticeMsg.textContent, 'Second actionable error');
+    assert.equal(noticeMsg.getAttribute('role'), 'alert');
+    assert.equal(actionsNode.querySelectorAll('.zapia-manager-toast-action').length, 1, 'must not stack duplicate action rows');
+    assert.equal(actionsNode.querySelector('.zapia-manager-toast-action').textContent, 'Action B');
+
+    // 3. showStorageFallbackWarning deduplicates while modal is open and markPreferencesPersisted dismisses it.
+    const historyCountBeforeWarning = api.notificationCenter.getState().historyCount;
+    const warnId1 = api.showStorageFallbackWarning({ code: 'QUOTA_EXCEEDED' });
+    const warnId2 = api.showStorageFallbackWarning({ code: 'QUOTA_EXCEEDED' });
+    assert.equal(typeof warnId1, 'number');
+    assert.equal(warnId2, warnId1, 'identical modal storage warning must deduplicate');
+    assert.equal(api.notificationCenter.hasActiveNotice(warnId1), true);
+    assert.equal(api.notificationCenter.getState().historyCount, historyCountBeforeWarning + 1);
+
+    api.markPreferencesPersisted();
+    assert.equal(api.notificationCenter.hasActiveNotice(warnId1), false, 'markPreferencesPersisted must dismiss modal storage warning');
+    assert.equal(noticeNode.hidden, true);
+    assert.equal(actionsNode.children.length, 0);
+
+    // 4. Closing the dialog unregisters any active modal notice ID.
+    const closingWarnId = api.showStorageFallbackWarning({ code: 'QUOTA_EXCEEDED' });
+    assert.equal(api.notificationCenter.hasActiveNotice(closingWarnId), true);
+    dialog.close();
+    assert.equal(api.notificationCenter.hasActiveNotice(closingWarnId), false, 'closing dialog must unregister modal notice ID');
+  } finally {
+    env.sandbox.__zapiaManager.dispose();
+  }
+});
+
