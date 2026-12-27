@@ -2556,22 +2556,61 @@
     return updated;
   }
 
-  function clearLiveRegion(container) {
+  function clearLiveRegion(container, { transient = true, notice = true } = {}) {
     if (!container) return;
-    const statusNode = container.querySelector('[data-zapia-manager-live-status]');
-    const alertNode = container.querySelector('[data-zapia-manager-live-alert]');
+    if (transient) {
+      const statusNode = container.querySelector('[data-zapia-manager-live-status]');
+      const alertNode = container.querySelector('[data-zapia-manager-live-alert]');
+      if (statusNode) {
+        statusNode.textContent = '';
+        statusNode.classList?.remove('zapia-manager-toast-warning');
+      }
+      if (alertNode) {
+        alertNode.textContent = '';
+      }
+    }
+    if (notice) {
+      const noticeNode = container.querySelector('[data-zapia-manager-live-notice]');
+      const noticeMessageNode = container.querySelector('[data-zapia-manager-live-notice-message]');
+      const actionsNode = container.querySelector('[data-zapia-manager-live-actions]');
+      if (noticeMessageNode) {
+        noticeMessageNode.textContent = '';
+        noticeMessageNode.setAttribute('role', 'status');
+        noticeMessageNode.setAttribute('aria-live', 'polite');
+      }
+      if (noticeNode) {
+        noticeNode.classList?.remove('zapia-manager-toast-warning', 'zapia-manager-dialog-notice-error');
+        noticeNode.hidden = true;
+      }
+      if (actionsNode) {
+        actionsNode.replaceChildren();
+        actionsNode.hidden = true;
+      }
+    }
+  }
+
+  function setModalNotice(container, message, kind = 'info') {
+    if (!container) return false;
+    const noticeNode = container.querySelector('[data-zapia-manager-live-notice]');
+    const noticeMessageNode = container.querySelector('[data-zapia-manager-live-notice-message]');
     const actionsNode = container.querySelector('[data-zapia-manager-live-actions]');
-    if (statusNode) {
-      statusNode.textContent = '';
-      statusNode.classList?.remove('zapia-manager-toast-warning');
+    if (!noticeNode || !noticeMessageNode || !actionsNode) return false;
+
+    const text = String(message ?? '');
+    if (!text) {
+      clearLiveRegion(container, { transient: false, notice: true });
+      return true;
     }
-    if (alertNode) {
-      alertNode.textContent = '';
-    }
-    if (actionsNode) {
-      actionsNode.replaceChildren();
-      actionsNode.hidden = true;
-    }
+
+    actionsNode.replaceChildren();
+    actionsNode.hidden = true;
+    noticeNode.classList?.toggle('zapia-manager-toast-warning', kind === 'warning');
+    noticeNode.classList?.toggle('zapia-manager-dialog-notice-error', kind === 'error');
+    noticeMessageNode.setAttribute('role', kind === 'error' ? 'alert' : 'status');
+    noticeMessageNode.setAttribute('aria-live', kind === 'error' ? 'assertive' : 'polite');
+    noticeMessageNode.textContent = text;
+    noticeNode.hidden = false;
+    return true;
   }
 
   function announceInLiveRegion(container, message, kind = 'info') {
@@ -2579,17 +2618,11 @@
     const text = String(message ?? '');
     const statusNode = container.querySelector('[data-zapia-manager-live-status]');
     const alertNode = container.querySelector('[data-zapia-manager-live-alert]');
-    const actionsNode = container.querySelector('[data-zapia-manager-live-actions]');
     if (!statusNode && !alertNode) return false;
 
     if (!text) {
-      clearLiveRegion(container);
+      clearLiveRegion(container, { transient: true, notice: false });
       return true;
-    }
-
-    if (actionsNode) {
-      actionsNode.replaceChildren();
-      actionsNode.hidden = true;
     }
 
     if (kind === 'error') {
@@ -2635,6 +2668,7 @@
   } = {}) {
     const idPrefix = `zapia-manager-dialog-${++managedDialogCounter}`;
     const headingId = `${idPrefix}-title`;
+    const noticeId = `${idPrefix}-notice`;
     const alertId = `${idPrefix}-alert`;
     const statusId = `${idPrefix}-status`;
 
@@ -2654,6 +2688,26 @@
     const feedback = doc.createElement('div');
     feedback.className = 'zapia-manager-dialog-feedback';
 
+    const noticeNode = doc.createElement('div');
+    noticeNode.id = noticeId;
+    noticeNode.className = 'zapia-manager-dialog-notice';
+    noticeNode.dataset.zapiaManagerLiveNotice = 'true';
+    noticeNode.hidden = true;
+
+    const noticeMessageNode = doc.createElement('div');
+    noticeMessageNode.className = 'zapia-manager-dialog-notice-message';
+    noticeMessageNode.setAttribute('role', 'status');
+    noticeMessageNode.setAttribute('aria-live', 'polite');
+    noticeMessageNode.setAttribute('aria-atomic', 'true');
+    noticeMessageNode.dataset.zapiaManagerLiveNoticeMessage = 'true';
+
+    const actionsNode = doc.createElement('div');
+    actionsNode.className = 'zapia-manager-dialog-feedback-actions zapia-manager-toast-actions';
+    actionsNode.dataset.zapiaManagerLiveActions = 'true';
+    actionsNode.hidden = true;
+
+    noticeNode.append(noticeMessageNode, actionsNode);
+
     const statusNode = doc.createElement('div');
     statusNode.id = statusId;
     statusNode.className = 'zapia-manager-dialog-status';
@@ -2670,12 +2724,7 @@
     alertNode.setAttribute('aria-atomic', 'true');
     alertNode.dataset.zapiaManagerLiveAlert = 'true';
 
-    const actionsNode = doc.createElement('div');
-    actionsNode.className = 'zapia-manager-dialog-feedback-actions zapia-manager-toast-actions';
-    actionsNode.dataset.zapiaManagerLiveActions = 'true';
-    actionsNode.hidden = true;
-
-    feedback.append(statusNode, alertNode, actionsNode);
+    feedback.append(noticeNode, statusNode, alertNode);
 
     let trigger = null;
     let shouldRestoreFocus = true;
@@ -2697,6 +2746,9 @@
       headingId,
       idPrefix,
       feedback,
+      noticeNode,
+      noticeId,
+      noticeMessageNode,
       statusNode,
       statusId,
       alertNode,
@@ -2708,8 +2760,8 @@
       announce(message, kind = 'info') {
         announceInLiveRegion(dialog, message, kind);
       },
-      clearFeedback() {
-        clearLiveRegion(dialog);
+      clearFeedback(options) {
+        clearLiveRegion(dialog, options);
       },
       open() {
         shouldRestoreFocus = true;
@@ -3719,6 +3771,7 @@
     let nextId = 1;
     let activeCopyNoticeId = null;
     const activeNotices = new Map();
+    const activeModalNotices = new Map();
     const announcementTimers = new Set();
 
     function makeButton(label, title, handler) {
@@ -3917,6 +3970,14 @@
     }
 
     function dismissNotice(id) {
+      const modalRecord = activeModalNotices.get(id);
+      if (modalRecord) {
+        activeModalNotices.delete(id);
+        modalRecord.onDismiss?.();
+        if (drawerOpen) renderDrawer();
+        emitStateChange();
+        return;
+      }
       const record = activeNotices.get(id);
       if (!record) return;
       const focusWasInNotice = isFocusInside(record.element);
@@ -3941,7 +4002,7 @@
     }
 
     function clearAllActiveNotices() {
-      if (!activeNotices.size) return false;
+      if (!activeNotices.size && !activeModalNotices.size) return false;
       let focusWasInNotices = isFocusInside(toastContainer);
       if (!focusWasInNotices) {
         for (const record of activeNotices.values()) {
@@ -3957,6 +4018,10 @@
         record.element?.remove();
       }
       activeNotices.clear();
+      for (const modalRecord of [...activeModalNotices.values()]) {
+        activeModalNotices.delete(modalRecord.id);
+        modalRecord.onDismiss?.();
+      }
       activeCopyNoticeId = null;
       syncToastStack();
       if (focusWasInNotices && !drawerOpen) {
@@ -4193,6 +4258,32 @@
       return id;
     }
 
+    function recordModalNotice(message, kind = 'info', options = {}) {
+      if (isDisposed()) return null;
+      const meta = notificationSeverityMeta(kind);
+      const text = String(message ?? '');
+      const id = nextId++;
+      const entry = {
+        id,
+        message: text,
+        kind: meta.kind,
+        severityLabel: meta.label,
+        timestamp: now(),
+        variant: options.variant ?? 'modal',
+      };
+
+      history = [entry, ...history].slice(0, NOTIFICATION_HISTORY_LIMIT);
+      if (options.trackActive || typeof options.onDismiss === 'function') {
+        activeModalNotices.set(id, {
+          id,
+          onDismiss: typeof options.onDismiss === 'function' ? options.onDismiss : null,
+        });
+      }
+      if (drawerOpen) renderDrawer();
+      emitStateChange();
+      return id;
+    }
+
     function setAutoHideInfo(enabled) {
       const next = Boolean(enabled);
       if (autoHideInfo === next) return;
@@ -4362,7 +4453,7 @@
         clearHistory,
       );
       clearButton.classList.add('zapia-manager-drawer-clear');
-      clearButton.disabled = history.length === 0 && activeNotices.size === 0;
+      clearButton.disabled = history.length === 0 && activeNotices.size === 0 && activeModalNotices.size === 0;
       const closeLabelText = tr('notifications.close', {}, loc);
       const closeButton = makeButton(
         closeLabelText,
@@ -4530,6 +4621,7 @@
         record.element?.remove();
       }
       activeNotices.clear();
+      activeModalNotices.clear();
       activeCopyNoticeId = null;
       lastDrawerOpener = null;
       drawerOpen = false;
@@ -4553,8 +4645,9 @@
       DRAWER_ID,
       mount,
       notify,
+      recordModalNotice,
       dismissNotice,
-      hasActiveNotice: (id) => activeNotices.has(id),
+      hasActiveNotice: (id) => activeNotices.has(id) || activeModalNotices.has(id),
       refreshLocale,
       dismissAll,
       setAutoHideInfo,
@@ -4743,8 +4836,15 @@
       .zapia-manager-field-error { color: #f28b82; font-size: 12px; line-height: 1.35; }
       .zapia-manager-field-error:not(:empty) { margin-top: 2px; }
       .zapia-manager-dialog-feedback { margin-top: 10px; font-size: 12px; line-height: 1.4; }
+      .zapia-manager-dialog-notice { padding: 6px 8px; border-radius: 5px; background: #163832; border: 1px solid #32bfa6; color: #9be7d8; }
+      .zapia-manager-dialog-notice[hidden] { display: none; }
+      .zapia-manager-dialog-notice.zapia-manager-toast-warning { background: #3a2e12; border-color: #f0b65a; color: #f0b65a; }
+      .zapia-manager-dialog-notice.zapia-manager-dialog-notice-error { background: #3b1818; border-color: #f28b82; color: #ffd6d6; font-weight: 600; }
+      .zapia-manager-dialog-notice-message { margin: 0; }
       .zapia-manager-dialog-feedback-actions { margin-top: 8px; }
       .zapia-manager-dialog-feedback-actions[hidden] { display: none; }
+      .zapia-manager-dialog-notice:not([hidden]) ~ .zapia-manager-dialog-status:not(:empty),
+      .zapia-manager-dialog-notice:not([hidden]) ~ .zapia-manager-dialog-alert:not(:empty) { margin-top: 6px; }
       .zapia-manager-dialog-status { color: #9be7d8; }
       .zapia-manager-dialog-status.zapia-manager-toast-warning { color: #f0b65a; }
       .zapia-manager-dialog-status:not(:empty) { padding: 6px 8px; border-radius: 5px; background: #163832; border: 1px solid #32bfa6; }
@@ -6859,6 +6959,33 @@
     isDisposed: () => lifetime.signal.aborted,
   });
 
+  const activeDialogNotices = new WeakMap();
+
+  function getDialogNoticeState(dialog) {
+    let state = activeDialogNotices.get(dialog);
+    if (!state) {
+      state = { noticeId: null, transientId: null, closeListenerAttached: false };
+      activeDialogNotices.set(dialog, state);
+    }
+    if (!state.closeListenerAttached) {
+      state.closeListenerAttached = true;
+      dialog.addEventListener(
+        'close',
+        () => {
+          state.closeListenerAttached = false;
+          const noticeId = state.noticeId;
+          const transientId = state.transientId;
+          state.noticeId = null;
+          state.transientId = null;
+          if (noticeId !== null) notificationCenter.dismissNotice(noticeId);
+          if (transientId !== null) notificationCenter.dismissNotice(transientId);
+        },
+        { once: true },
+      );
+    }
+    return state;
+  }
+
   function toast(message, kind = 'info', options = {}) {
     if (lifetime.signal.aborted) return null;
     const actionList = Array.isArray(options?.actions) ? options.actions : [];
@@ -6868,42 +6995,93 @@
     const hasActions = actionList.length > 0 || Boolean(singleAction);
     const openDialogs = [...document.querySelectorAll('dialog[open].zapia-manager-settings')];
     const openDialog = openDialogs[openDialogs.length - 1] ?? null;
-    const actionsNode = openDialog?.querySelector('[data-zapia-manager-live-actions]') ?? null;
-    if (openDialog && (!hasActions || actionsNode) && announceInLiveRegion(openDialog, message, kind)) {
-      if (hasActions && actionsNode) {
-        const dismiss = () => clearLiveRegion(openDialog);
-        for (const action of actionList) {
-          if (!action || typeof action.onClick !== 'function') continue;
-          const actionBtn = textButton(
-            action.label,
-            action.title || action.label,
-            async () => {
-              if (action.dismissOnClick) dismiss();
-              await action.onClick({ dismiss, id: null });
+
+    if (openDialog && hasActions) {
+      const actionsNode = openDialog.querySelector('[data-zapia-manager-live-actions]');
+      if (actionsNode) {
+        const dialogState = getDialogNoticeState(openDialog);
+        if (dialogState.noticeId !== null) {
+          const prevNoticeId = dialogState.noticeId;
+          dialogState.noticeId = null;
+          notificationCenter.dismissNotice(prevNoticeId);
+        }
+        if (setModalNotice(openDialog, message, kind)) {
+          let noticeId = null;
+          noticeId = notificationCenter.recordModalNotice(message, kind, {
+            variant: options?.variant ?? 'modal',
+            onDismiss: () => {
+              if (dialogState.noticeId === noticeId) {
+                dialogState.noticeId = null;
+                clearLiveRegion(openDialog, { transient: false, notice: true });
+              }
             },
-          );
-          actionBtn.classList.add('zapia-manager-toast-action');
-          if (action.variant === 'warning' || action.tone === 'warning') {
-            actionBtn.classList.add('zapia-manager-toast-action-warning');
+          });
+          dialogState.noticeId = noticeId;
+
+          const dismiss = () => {
+            if (noticeId !== null && notificationCenter.hasActiveNotice(noticeId)) {
+              notificationCenter.dismissNotice(noticeId);
+            } else {
+              if (dialogState.noticeId === noticeId) dialogState.noticeId = null;
+              clearLiveRegion(openDialog, { transient: false, notice: true });
+            }
+          };
+
+          for (const action of actionList) {
+            if (!action || typeof action.onClick !== 'function') continue;
+            const actionBtn = textButton(
+              action.label,
+              action.title || action.label,
+              async () => {
+                if (action.dismissOnClick) dismiss();
+                await action.onClick({ dismiss, id: noticeId });
+              },
+            );
+            actionBtn.classList.add('zapia-manager-toast-action');
+            if (action.variant === 'warning' || action.tone === 'warning') {
+              actionBtn.classList.add('zapia-manager-toast-action-warning');
+            }
+            actionsNode.append(actionBtn);
           }
-          actionsNode.append(actionBtn);
+          if (singleAction) {
+            const actionBtn = textButton(
+              singleAction.label,
+              singleAction.title || singleAction.label,
+              async () => {
+                dismiss();
+                await singleAction.onClick();
+              },
+            );
+            actionBtn.classList.add('zapia-manager-toast-action');
+            actionsNode.append(actionBtn);
+          }
+          actionsNode.hidden = actionsNode.children.length === 0;
+          return noticeId;
         }
-        if (singleAction) {
-          const actionBtn = textButton(
-            singleAction.label,
-            singleAction.title || singleAction.label,
-            async () => {
-              dismiss();
-              await singleAction.onClick();
-            },
-          );
-          actionBtn.classList.add('zapia-manager-toast-action');
-          actionsNode.append(actionBtn);
-        }
-        actionsNode.hidden = actionsNode.children.length === 0;
       }
-      return null;
     }
+
+    if (openDialog && !hasActions && announceInLiveRegion(openDialog, message, kind)) {
+      const dialogState = getDialogNoticeState(openDialog);
+      if (dialogState.transientId !== null) {
+        const prevTransientId = dialogState.transientId;
+        dialogState.transientId = null;
+        notificationCenter.dismissNotice(prevTransientId);
+      }
+      let transientId = null;
+      transientId = notificationCenter.recordModalNotice(message, kind, {
+        variant: options?.variant ?? 'modal',
+        onDismiss: () => {
+          if (dialogState.transientId === transientId) {
+            dialogState.transientId = null;
+            clearLiveRegion(openDialog, { transient: true, notice: false });
+          }
+        },
+      });
+      dialogState.transientId = transientId;
+      return transientId;
+    }
+
     return notificationCenter.notify(message, kind, options);
   }
 
@@ -8559,7 +8737,8 @@
                 ? t('storage.sessionOnlyQuota')
                 : t('storage.sessionOnlyGeneric')
             );
-            if (managed.statusNode.textContent !== expectedMessage) {
+            const visibleNoticeText = !managed.noticeNode.hidden ? managed.noticeMessageNode.textContent : '';
+            if (managed.statusNode.textContent !== expectedMessage && visibleNoticeText !== expectedMessage) {
               managed.announce(expectedMessage, 'warning');
             }
           }
