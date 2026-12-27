@@ -12413,6 +12413,64 @@ test('summarizeBatch formats canceled runs in both en and pt-BR with completed a
   );
 });
 
+test('summarizeBatch formats halted runs in both en and pt-BR with completed, remaining, and failure details', () => {
+  const failed = [{ id: 'c2', title: 'Beta', message: 'Timed out waiting for the native delete confirmation to close.' }];
+
+  assert.deepEqual(
+    manager.summarizeBatch('Deleted', 4, 1, failed, 'en', { halted: true }),
+    {
+      kind: 'warning',
+      text: 'Stopped because a Zapia dialog stayed open. Deleted 1 of 4. 2 chats remaining. Failed: "Beta". Timed out waiting for the native delete confirmation to close.',
+    },
+  );
+  assert.deepEqual(
+    manager.summarizeBatch('Deleted', 3, 1, failed, 'en', { halted: true }),
+    {
+      kind: 'warning',
+      text: 'Stopped because a Zapia dialog stayed open. Deleted 1 of 3. 1 chat remaining. Failed: "Beta". Timed out waiting for the native delete confirmation to close.',
+    },
+  );
+  assert.deepEqual(
+    manager.summarizeBatch('Deleted', 4, 0, failed, 'en', { halted: true }),
+    {
+      kind: 'error',
+      text: 'Stopped because a Zapia dialog stayed open. Deleted 0 of 4. 3 chats remaining. Failed: "Beta". Timed out waiting for the native delete confirmation to close.',
+    },
+  );
+  assert.deepEqual(
+    manager.summarizeBatch('Excluídas', 4, 1, failed, 'pt-BR', { halted: true }),
+    {
+      kind: 'warning',
+      text: 'Interrompido porque uma janela do Zapia permaneceu aberta. Excluídas 1 de 4. 2 conversas restantes. Falha em: "Beta". Timed out waiting for the native delete confirmation to close.',
+    },
+  );
+  assert.deepEqual(
+    manager.summarizeBatch('Excluídas', 2, 0, failed, 'pt-BR', { halted: true }),
+    {
+      kind: 'error',
+      text: 'Interrompido porque uma janela do Zapia permaneceu aberta. Excluídas 0 de 2. 1 conversa restante. Falha em: "Beta". Timed out waiting for the native delete confirmation to close.',
+    },
+  );
+
+  // Edge case: halting on the final chat (remaining === 0) falls back to batch.summaryFailed.
+  assert.deepEqual(
+    manager.summarizeBatch('Deleted', 2, 1, failed, 'en', { halted: true }),
+    {
+      kind: 'warning',
+      text: 'Deleted 1 of 2. Failed: "Beta". Timed out waiting for the native delete confirmation to close.',
+    },
+  );
+
+  // Edge case: explicit cancellation keeps precedence when both canceled and halted are true.
+  assert.deepEqual(
+    manager.summarizeBatch('Deleted', 4, 1, failed, 'en', { canceled: true, halted: true }),
+    {
+      kind: 'warning',
+      text: 'Canceled. Deleted 1 of 4. 2 chats remaining. Failed: "Beta". Timed out waiting for the native delete confirmation to close.',
+    },
+  );
+});
+
 test('cooperative batch cancellation aborts between chats, preserves remaining selection, unlocks controls, and supports Resume', async () => {
   const chats = [
     { id: 'c1', threadId: 't1', title: 'Alpha', pinned: false },
@@ -15491,6 +15549,160 @@ test('deleteSelectedChats Retry after clearing selection prompts confirmChatDele
 
     assert.deepEqual(confirmCalls, [['Beta']]);
     assert.deepEqual(deletedCalls, ['c2']);
+  } finally {
+    env.sandbox.__zapiaManager.dispose();
+  }
+});
+
+test('deleteSelectedChats native dialog halt preserves remaining chats, refreshes only completed cursors, and recovers via Resume', async () => {
+  const chats = [
+    { id: 'c1', threadId: 't1', title: 'Alpha', pinned: false },
+    { id: 'c2', threadId: 't2', title: 'Beta', pinned: false },
+    { id: 'c3', threadId: 't3', title: 'Gamma', pinned: false },
+    { id: 'c4', threadId: 't4', title: 'Delta', pinned: false },
+  ];
+  const env = bootUserscriptHarness(chats, {
+    setupDom: (doc) => { doc.documentElement.lang = 'en-US'; },
+    transformSource: (source) => source
+      .replace(
+        'function nativeDeleteDialogOpen() {',
+        `function nativeDeleteDialogOpen() {
+          if (typeof window.__deleteHaltTest?.isNativeDialogOpen === 'function') {
+            return window.__deleteHaltTest.isNativeDialogOpen();
+          }`,
+      )
+      .replace(
+        'async function confirmChatDeletion(titles, options = {}) {',
+        `async function confirmChatDeletion(titles, options = {}) {
+          if (typeof window.__deleteHaltTest?.onConfirm === 'function') {
+            return window.__deleteHaltTest.onConfirm([...titles]);
+          }`,
+      )
+      .replace(
+        'async function rediscoverAndDelete(id) {',
+        `async function rediscoverAndDelete(id) {
+          if (typeof window.__deleteHaltTest?.onDelete === 'function') {
+            return window.__deleteHaltTest.onDelete(id);
+          }`,
+      )
+      .replace(
+        'function refreshAfterAction({ isChangeVisible = null, targetCursors = null } = {}) {',
+        `function refreshAfterAction({ isChangeVisible = null, targetCursors = null } = {}) {
+          if (typeof window.__deleteHaltTest?.onRefreshAfterAction === 'function') {
+            window.__deleteHaltTest.onRefreshAfterAction(
+              Array.isArray(targetCursors) ? [...targetCursors] : targetCursors,
+            );
+          }`,
+      )
+      .replace(
+        'window.__zapiaManager = Object.freeze({',
+        `window.__deleteHaltTest = {
+          deleteSelectedChats,
+          selectedChatIds,
+          threadPages,
+          isNativeDialogOpen: () => false,
+          onConfirm: null,
+          onDelete: null,
+          onRefreshAfterAction: null,
+          getActiveToasts: () => [...document.querySelectorAll('.zapia-manager-toast')],
+        };
+        window.__zapiaManager = Object.freeze({`,
+      ),
+  });
+
+  try {
+    const hooks = env.sandbox.__deleteHaltTest;
+    hooks.threadPages.clear();
+    hooks.threadPages.set('__first__', { before: null, threads: [{ id: 't1' }] });
+    hooks.threadPages.set('cur_2', { before: 'cur_2', threads: [{ id: 't2' }] });
+    hooks.threadPages.set('cur_3', { before: 'cur_3', threads: [{ id: 't3' }, { id: 't4' }] });
+
+    const confirmCalls = [];
+    const deletedCalls = [];
+    const refreshCalls = [];
+    let dialogOpen = false;
+    let shouldFailBeta = true;
+
+    hooks.isNativeDialogOpen = () => dialogOpen;
+    hooks.onConfirm = async (titles) => {
+      confirmCalls.push([...titles]);
+      return true;
+    };
+    hooks.onDelete = async (id) => {
+      deletedCalls.push(id);
+      if (id === 'c2' && shouldFailBeta) {
+        dialogOpen = true;
+        throw new Error('Timed out waiting for the native delete confirmation to close.');
+      }
+    };
+    hooks.onRefreshAfterAction = (targetCursors) => {
+      refreshCalls.push(Array.isArray(targetCursors) ? Array.from(targetCursors) : targetCursors);
+    };
+
+    const triggerDialogHalt = async () => {
+      hooks.selectedChatIds.clear();
+      for (const chat of chats) hooks.selectedChatIds.add(chat.id);
+      dialogOpen = false;
+      shouldFailBeta = true;
+      confirmCalls.length = 0;
+      deletedCalls.length = 0;
+      refreshCalls.length = 0;
+
+      await hooks.deleteSelectedChats();
+
+      const activeToasts = hooks.getActiveToasts();
+      const haltedToast = activeToasts[activeToasts.length - 1];
+      assert.ok(haltedToast, 'Expected halted summary toast');
+      assert.ok(
+        haltedToast.textContent.includes(
+          'Stopped because a Zapia dialog stayed open. Deleted 1 of 4. 2 chats remaining. Failed: "Beta".',
+        ),
+        `Expected halted toast text, got: ${haltedToast.textContent}`,
+      );
+      const buttons = [...haltedToast.querySelectorAll('button')];
+      const resumeBtn = buttons.find((btn) => btn.textContent === 'Resume');
+      const retryBtn = buttons.find((btn) => btn.textContent === 'Retry');
+      const diagnosticBtn = buttons.find((btn) => btn.textContent === 'Copy diagnostic');
+      assert.ok(resumeBtn, 'Expected Resume button on halted toast');
+      assert.equal(retryBtn, undefined, 'Did not expect Retry button when unattempted chats remain');
+      assert.ok(diagnosticBtn, 'Expected Copy diagnostic button on halted toast');
+
+      assert.deepEqual(deletedCalls, ['c1', 'c2']);
+      assert.deepEqual([...hooks.selectedChatIds], ['c2', 'c3', 'c4']);
+      assert.deepEqual(refreshCalls, [[null]]);
+      return resumeBtn;
+    };
+
+    // 1. Clicking Resume while the native dialog stays open is blocked by preflight (NATIVE_DIALOG_OPEN).
+    const resumeBtnBlocked = await triggerDialogHalt();
+    confirmCalls.length = 0;
+    deletedCalls.length = 0;
+
+    resumeBtnBlocked.click();
+    await new Promise((resolve) => setTimeout(resolve, 20));
+
+    assert.deepEqual(confirmCalls, []);
+    assert.deepEqual(deletedCalls, []);
+    const hasNativeErrorToast = hooks.getActiveToasts().some((toastEl) =>
+      toastEl.textContent.includes('Finish or cancel the open Zapia dialog before deleting another chat.'),
+    );
+    assert.ok(hasNativeErrorToast, 'Expected NATIVE_DIALOG_OPEN toast when resuming while dialog is open');
+
+    // 2. Closing the native dialog and clicking Resume recovers failed + unattempted chats (even if selection changed).
+    const resumeBtnRecover = await triggerDialogHalt();
+    hooks.selectedChatIds.clear();
+    dialogOpen = false;
+    shouldFailBeta = false;
+    confirmCalls.length = 0;
+    deletedCalls.length = 0;
+    refreshCalls.length = 0;
+
+    resumeBtnRecover.click();
+    await new Promise((resolve) => setTimeout(resolve, 20));
+
+    assert.deepEqual(confirmCalls, [['Beta', 'Gamma', 'Delta']]);
+    assert.deepEqual(deletedCalls, ['c2', 'c3', 'c4']);
+    assert.deepEqual(refreshCalls, [['cur_2', 'cur_3']]);
   } finally {
     env.sandbox.__zapiaManager.dispose();
   }
