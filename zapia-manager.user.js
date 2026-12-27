@@ -8708,6 +8708,11 @@
   let filtersVersion = 0;
   let knownChats = restoredState?.chats ?? [];
   let knownChatIndexById = new Map();
+  let knownChatIdsByThreadId = new Map();
+  let knownChatIdsByTitleKey = new Map();
+  const dirtyStatusChatIds = new Set();
+  let trackedUnreadVersion = 0;
+  let trackedPendingVersion = 0;
   let chatListVersion = 0;
   let normalizedTitleCache = new Map();
   let normalizedTitleCacheVersion = -1;
@@ -8769,13 +8774,35 @@
     return entry.normalized;
   }
 
+  function addToChatIndexMap(map, key, id) {
+    if (!key) return;
+    const ids = map.get(key);
+    if (!ids) map.set(key, [id]);
+    else if (!ids.includes(id)) ids.push(id);
+  }
+
   function rebuildKnownChatIndex(chats) {
     const nextIndex = new Map();
+    const nextByThreadId = new Map();
+    const nextByTitleKey = new Map();
     for (let i = 0; i < chats.length; i += 1) {
-      const { id } = chats[i];
+      const chat = chats[i];
+      const { id } = chat;
       if (!nextIndex.has(id)) nextIndex.set(id, i);
+      if (chat.threadId) {
+        addToChatIndexMap(nextByThreadId, chat.threadId, id);
+      } else {
+        const exactKey = matchKey(chat.title);
+        const bareKey = matchKey(stripManagedPrefix(chat.title));
+        addToChatIndexMap(nextByTitleKey, exactKey, id);
+        if (bareKey && bareKey !== exactKey) {
+          addToChatIndexMap(nextByTitleKey, bareKey, id);
+        }
+      }
     }
     knownChatIndexById = nextIndex;
+    knownChatIdsByThreadId = nextByThreadId;
+    knownChatIdsByTitleKey = nextByTitleKey;
   }
 
   if (knownChats.length) {
@@ -8799,8 +8826,27 @@
     }
   }
 
+  function statusCacheKey() {
+    return `${unreadVersion}|${pendingVersion}|${threadsVersion}`;
+  }
+
+  function resolveChatUnread(chat) {
+    if (chat.threadId) return unreadByThreadId.get(chat.threadId) ?? 0;
+    const live = unreadCountForTitle(chat.title);
+    if (live > 0 || threadsVersion > 0 || unreadVersion > 0) return live;
+    return typeof chat.unread === 'number' ? chat.unread : 0;
+  }
+
+  function resolveChatPending(chat) {
+    if (chat.threadId) return pendingThreadIds.has(chat.threadId);
+    const live = isReplyPendingForTitle(chat.title);
+    if (live || threadsVersion > 0 || pendingVersion > 0) return live;
+    return Boolean(chat.pending);
+  }
+
   function baseCatalogueCacheKey() {
-    return `${chatListVersion}|${preferencesVersion}|${filtersVersion}|${unreadVersion}|${pendingVersion}|${threadsVersion}`;
+    const structural = `${chatListVersion}|${preferencesVersion}|${filtersVersion}`;
+    return activeFilters.has('unread') ? `${structural}|${statusCacheKey()}` : structural;
   }
 
   function filteredChatsCacheKey() {
@@ -8810,13 +8856,15 @@
   function baseCatalogueChats() {
     const key = baseCatalogueCacheKey();
     if (baseCatalogueCache.key === key) return baseCatalogueCache.chats;
-    const visibleKnownChats = excludeHiddenChats(knownChats, preferences.hiddenChats)
-      .map((chat) => ({
+    const visibleKnownChats = excludeHiddenChats(knownChats, preferences.hiddenChats);
+    const inputChats = activeFilters.has('unread')
+      ? visibleKnownChats.map((chat) => ({
         ...chat,
-        unread: chat.threadId ? (unreadByThreadId.get(chat.threadId) ?? 0) : unreadCountForTitle(chat.title),
-        pending: chat.threadId ? pendingThreadIds.has(chat.threadId) : isReplyPendingForTitle(chat.title),
-      }));
-    const chats = catalogueView(visibleKnownChats, activeFilters, preferences.prefixes, preferences.view);
+        unread: resolveChatUnread(chat),
+        pending: resolveChatPending(chat),
+      }))
+      : visibleKnownChats;
+    const chats = catalogueView(inputChats, activeFilters, preferences.prefixes, preferences.view);
     baseCatalogueCache = { key, chats };
     return chats;
   }
@@ -10170,6 +10218,57 @@
     }
   }
 
+  function syncRowStatusIndicators(record, chat, isWorking, localeChanged = false) {
+    const showPending = Boolean(resolveChatPending(chat) && !isWorking);
+    if (record.pending !== showPending || (showPending && !record.spinner) || (localeChanged && record.spinner)) {
+      record.pending = showPending;
+      if (showPending && !record.spinner) {
+        const spinner = document.createElement('span');
+        spinner.className = 'zapia-manager-pending';
+        spinner.textContent = '\u21bb';
+        spinner.setAttribute('role', 'img');
+        const replyingLabel = t('panel.replying');
+        spinner.setAttribute('aria-label', replyingLabel);
+        spinner.title = replyingLabel;
+        record.el.insertBefore(spinner, record.badge ?? record.menu);
+        record.spinner = spinner;
+      } else if (showPending && record.spinner && localeChanged) {
+        const replyingLabel = t('panel.replying');
+        record.spinner.setAttribute('aria-label', replyingLabel);
+        record.spinner.title = replyingLabel;
+      } else if (!showPending && record.spinner) {
+        record.spinner.remove();
+        record.spinner = null;
+      }
+    }
+    const showUnread = !isWorking ? resolveChatUnread(chat) : 0;
+    if (record.unread !== showUnread || (showUnread > 0 && !record.badge) || (localeChanged && record.badgeSr)) {
+      record.unread = showUnread;
+      if (showUnread > 0) {
+        if (!record.badge) {
+          const badge = document.createElement('span');
+          badge.className = 'zapia-manager-unread';
+          const visibleCount = document.createElement('span');
+          visibleCount.setAttribute('aria-hidden', 'true');
+          const srCount = document.createElement('span');
+          srCount.className = 'zapia-manager-sr-only';
+          badge.append(visibleCount, srCount);
+          record.el.insertBefore(badge, record.menu);
+          record.badge = badge;
+          record.badgeVisible = visibleCount;
+          record.badgeSr = srCount;
+        }
+        record.badgeVisible.textContent = showUnread > 99 ? '99+' : String(showUnread);
+        record.badgeSr.textContent = showUnread === 1 ? t('panel.unreadOne') : t('panel.unreadMany', { count: showUnread });
+      } else if (record.badge) {
+        record.badge.remove();
+        record.badge = null;
+        record.badgeVisible = null;
+        record.badgeSr = null;
+      }
+    }
+  }
+
   function patchChatRow(record, chat, busy, rowIndex = 0) {
     const locale = activeLocale();
     const localeChanged = record.locale !== locale;
@@ -10216,54 +10315,7 @@
       record.open.disabled = busy;
       record.menu.disabled = busy;
     }
-    const showPending = Boolean(chat.pending && !isWorking);
-    if (record.pending !== showPending || (showPending && !record.spinner) || (localeChanged && record.spinner)) {
-      record.pending = showPending;
-      if (showPending && !record.spinner) {
-        const spinner = document.createElement('span');
-        spinner.className = 'zapia-manager-pending';
-        spinner.textContent = '\u21bb';
-        spinner.setAttribute('role', 'img');
-        const replyingLabel = t('panel.replying');
-        spinner.setAttribute('aria-label', replyingLabel);
-        spinner.title = replyingLabel;
-        record.el.insertBefore(spinner, record.badge ?? record.menu);
-        record.spinner = spinner;
-      } else if (showPending && record.spinner && localeChanged) {
-        const replyingLabel = t('panel.replying');
-        record.spinner.setAttribute('aria-label', replyingLabel);
-        record.spinner.title = replyingLabel;
-      } else if (!showPending && record.spinner) {
-        record.spinner.remove();
-        record.spinner = null;
-      }
-    }
-    const showUnread = !isWorking ? chat.unread : 0;
-    if (record.unread !== showUnread || (showUnread > 0 && !record.badge) || (localeChanged && record.badgeSr)) {
-      record.unread = showUnread;
-      if (showUnread > 0) {
-        if (!record.badge) {
-          const badge = document.createElement('span');
-          badge.className = 'zapia-manager-unread';
-          const visibleCount = document.createElement('span');
-          visibleCount.setAttribute('aria-hidden', 'true');
-          const srCount = document.createElement('span');
-          srCount.className = 'zapia-manager-sr-only';
-          badge.append(visibleCount, srCount);
-          record.el.insertBefore(badge, record.menu);
-          record.badge = badge;
-          record.badgeVisible = visibleCount;
-          record.badgeSr = srCount;
-        }
-        record.badgeVisible.textContent = showUnread > 99 ? '99+' : String(showUnread);
-        record.badgeSr.textContent = showUnread === 1 ? t('panel.unreadOne') : t('panel.unreadMany', { count: showUnread });
-      } else if (record.badge) {
-        record.badge.remove();
-        record.badge = null;
-        record.badgeVisible = null;
-        record.badgeSr = null;
-      }
-    }
+    syncRowStatusIndicators(record, chat, isWorking, localeChanged);
   }
 
   function pruneRowPool(shell = panelShell) {
@@ -10863,6 +10915,11 @@
       lastFiltersKey: null,
       lastViewOptionsKey: null,
       lastListKey: null,
+      lastStatusKey: null,
+      lastThreadsVersion: -1,
+      lastUnreadVersion: -1,
+      lastPendingVersion: -1,
+      lastVisibleSelectedCount: null,
       lastActiveCatalogueId: undefined,
       lastSelectedIds: new Set(),
       lastActionsVisible: false,
@@ -11043,6 +11100,7 @@
     const { locksKey } = resolvePanelControlLocks();
     return [
       filteredChatsCacheKey(),
+      statusCacheKey(),
       locksKey,
       selectionKey,
       activeLocale(),
@@ -11237,13 +11295,22 @@
       // Chat list section
       const workingChatId = activeRowAction?.chatId ?? null;
       const listKey = `${filteredChatsCacheKey()}|${chatScanRunning}|${locale}`;
+      const currentStatusKey = statusCacheKey();
+      let listReconciled = false;
+      let selectionChanged = false;
       if (shell.lastListKey !== listKey) {
         reconcileChatListRows(shell, chats, locks.rowActionLocked);
         shell.renderedChats = chats;
         shell.lastListKey = listKey;
+        shell.lastStatusKey = currentStatusKey;
+        shell.lastThreadsVersion = threadsVersion;
+        shell.lastUnreadVersion = unreadVersion;
+        shell.lastPendingVersion = pendingVersion;
         shell.lastActiveCatalogueId = activeCatalogueId;
         shell.lastWorkingChatId = workingChatId;
         shell.lastSelectedIds = new Set(selectedChatIds);
+        dirtyStatusChatIds.clear();
+        listReconciled = true;
         if (shell.initialScrollPending) {
           shell.list.scrollTop = shell.savedScrollTop;
           shell.initialScrollPending = false;
@@ -11269,6 +11336,28 @@
           if (nextWorking) patchChatRow(nextWorking, nextWorking.chat, locks.rowActionLocked, nextWorking.rowIndex);
           shell.lastWorkingChatId = workingChatId;
         }
+        if (shell.lastStatusKey !== currentStatusKey) {
+          const threadsChanged = shell.lastThreadsVersion !== threadsVersion;
+          const untrackedStatusMutation = (shell.lastUnreadVersion !== unreadVersion && trackedUnreadVersion !== unreadVersion)
+            || (shell.lastPendingVersion !== pendingVersion && trackedPendingVersion !== pendingVersion);
+          if ((threadsChanged && knownChatIdsByTitleKey.size > 0) || untrackedStatusMutation) {
+            for (const record of shell.rowsById.values()) {
+              syncRowStatusIndicators(record, record.chat, workingChatId === record.id, false);
+            }
+          } else {
+            for (const chatId of dirtyStatusChatIds) {
+              const record = shell.rowsById.get(chatId);
+              if (record) {
+                syncRowStatusIndicators(record, record.chat, workingChatId === record.id, false);
+              }
+            }
+          }
+          shell.lastStatusKey = currentStatusKey;
+          shell.lastThreadsVersion = threadsVersion;
+          shell.lastUnreadVersion = unreadVersion;
+          shell.lastPendingVersion = pendingVersion;
+          dirtyStatusChatIds.clear();
+        }
         if (shell.lastActiveCatalogueId !== activeCatalogueId) {
           const prevRecord = shell.lastActiveCatalogueId ? shell.rowsById.get(shell.lastActiveCatalogueId) : null;
           if (prevRecord) {
@@ -11284,7 +11373,6 @@
           }
           shell.lastActiveCatalogueId = activeCatalogueId;
         }
-        let selectionChanged = false;
         for (const id of shell.lastSelectedIds) {
           if (!selectedChatIds.has(id)) {
             selectionChanged = true;
@@ -11311,9 +11399,22 @@
       }
 
       // Selection bar section
-      let visibleSelectedCount = 0;
-      for (const chat of chats) {
-        if (selectedChatIds.has(chat.id)) visibleSelectedCount += 1;
+      let visibleSelectedCount;
+      if (
+        !listReconciled
+        && !selectionChanged
+        && shell.renderedChats === chats
+        && typeof shell.lastVisibleSelectedCount === 'number'
+      ) {
+        visibleSelectedCount = shell.lastVisibleSelectedCount;
+      } else {
+        visibleSelectedCount = 0;
+        if (selectedChatIds.size > 0) {
+          for (const chat of chats) {
+            if (selectedChatIds.has(chat.id)) visibleSelectedCount += 1;
+          }
+        }
+        shell.lastVisibleSelectedCount = visibleSelectedCount;
       }
       const selectionBarKey = `${chats.length}|${visibleSelectedCount}|${busy}|${locale}`;
       if (shell.lastSelectionBarKey !== selectionBarKey) {
@@ -11853,14 +11954,47 @@
     return next;
   }
 
-  function didUnreadCountsChange(previous, next) {
+  function diffUnreadCounts(previous, next) {
+    const changed = [];
     for (const [id, count] of next) {
-      if ((previous.get(id) ?? 0) !== (count ?? 0)) return true;
+      if ((previous.get(id) ?? 0) !== (count ?? 0)) changed.push(id);
     }
     for (const [id, count] of previous) {
-      if (!next.has(id) && (count ?? 0) !== 0) return true;
+      if (!next.has(id) && (count ?? 0) !== 0) changed.push(id);
     }
-    return false;
+    return changed;
+  }
+
+  function didUnreadCountsChange(previous, next) {
+    return diffUnreadCounts(previous, next).length > 0;
+  }
+
+  function markDirtyStatusForTitleKey(key) {
+    if (!key) return;
+    const chatIds = knownChatIdsByTitleKey.get(key);
+    if (!chatIds) return;
+    for (const chatId of chatIds) dirtyStatusChatIds.add(chatId);
+  }
+
+  function markDirtyStatusForLabel(label) {
+    if (!label) return;
+    const exactKey = matchKey(label);
+    const bareKey = matchKey(stripManagedPrefix(label));
+    markDirtyStatusForTitleKey(exactKey);
+    if (bareKey && bareKey !== exactKey) markDirtyStatusForTitleKey(bareKey);
+  }
+
+  function markDirtyStatusForThreadId(threadId, fallbackLabel = '') {
+    if (!threadId) return;
+    const directChatIds = knownChatIdsByThreadId.get(threadId);
+    if (directChatIds) {
+      for (const chatId of directChatIds) dirtyStatusChatIds.add(chatId);
+    }
+    if (knownChatIdsByTitleKey.size > 0) {
+      const indexedLabel = titleIndex().byId.get(threadId)?.label;
+      if (indexedLabel) markDirtyStatusForLabel(indexedLabel);
+      if (fallbackLabel && fallbackLabel !== indexedLabel) markDirtyStatusForLabel(fallbackLabel);
+    }
   }
 
   function syncOpenThreadRead({ deferRender = false } = {}) {
@@ -11869,7 +12003,9 @@
     routeThreadId = id;
     if ((unreadByThreadId.get(id) ?? 0) > 0) {
       unreadByThreadId = mergeUnreadCounts(unreadByThreadId, [], { openId: id });
+      markDirtyStatusForThreadId(id);
       unreadVersion += 1;
+      trackedUnreadVersion = unreadVersion;
       if (!deferRender) renderManagerPanel();
       return true;
     }
@@ -11934,8 +12070,23 @@
         openId,
       },
     );
-    const unreadChanged = didUnreadCountsChange(previousUnread, nextUnread);
+    const changedUnreadIds = diffUnreadCounts(previousUnread, nextUnread);
+    const unreadChanged = changedUnreadIds.length > 0;
     unreadByThreadId = nextUnread;
+    if (unreadChanged) {
+      let labelById = null;
+      if (knownChatIdsByTitleKey.size > 0) {
+        labelById = new Map();
+        for (const thread of received) {
+          if (typeof thread.label === 'string' && thread.label) {
+            labelById.set(thread.id, thread.label);
+          }
+        }
+      }
+      for (const threadId of changedUnreadIds) {
+        markDirtyStatusForThreadId(threadId, labelById?.get(threadId) ?? '');
+      }
+    }
     if (!request.unreadOnly) {
       const now = Date.now();
       threadPages.set(request.before, {
@@ -12020,7 +12171,10 @@
       if (result.unreadChanged) unreadChanged = true;
     }
     if (!recordedAny) return false;
-    if (unreadChanged) unreadVersion += 1;
+    if (unreadChanged) {
+      unreadVersion += 1;
+      trackedUnreadVersion = unreadVersion;
+    }
     if (updatedPages) {
       titleIndexCache = null;
       threadsVersion += 1;
@@ -12738,9 +12892,24 @@
       const titles = await titleKeysForUnlabeled([...next]);
       const signature = `${[...next].sort().join(',')}|${[...titles].sort().join(',')}`;
       if (lifetime.signal.aborted || signature === pendingSignature()) return;
+      const prevPendingThreadIds = pendingThreadIds;
+      const prevPendingTitleKeys = pendingTitleKeys;
       pendingThreadIds = next;
       pendingTitleKeys = titles;
+      for (const id of prevPendingThreadIds) {
+        if (!next.has(id)) markDirtyStatusForThreadId(id);
+      }
+      for (const id of next) {
+        if (!prevPendingThreadIds.has(id)) markDirtyStatusForThreadId(id);
+      }
+      for (const key of prevPendingTitleKeys) {
+        if (!titles.has(key)) markDirtyStatusForTitleKey(key);
+      }
+      for (const key of titles) {
+        if (!prevPendingTitleKeys.has(key)) markDirtyStatusForTitleKey(key);
+      }
       pendingVersion += 1;
+      trackedPendingVersion = pendingVersion;
       renderManagerPanel();
     } finally {
       pendingRepliesInFlight = false;
@@ -14030,6 +14199,7 @@
       chatScanRunning ? '1' : '0',
       chatActionDepth,
       baseCatalogueCacheKey(),
+      statusCacheKey(),
       catalogueSearchQuery,
       activeCatalogueId ?? '',
       selectedChatIds.size === 0 ? '' : [...selectedChatIds].join('\0'),
