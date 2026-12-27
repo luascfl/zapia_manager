@@ -281,6 +281,8 @@
       'batch.summaryCanceledMany': 'Cancelado. {pastTense} {done} de {total}. {remaining} conversas restantes.',
       'batch.summaryCanceledFailedOne': 'Cancelado. {pastTense} {done} de {total}. 1 conversa restante. Falha em: {names}{more}. {reason}',
       'batch.summaryCanceledFailedMany': 'Cancelado. {pastTense} {done} de {total}. {remaining} conversas restantes. Falha em: {names}{more}. {reason}',
+      'batch.summaryHaltedFailedOne': 'Interrompido porque uma janela do Zapia permaneceu aberta. {pastTense} {done} de {total}. 1 conversa restante. Falha em: {names}{more}. {reason}',
+      'batch.summaryHaltedFailedMany': 'Interrompido porque uma janela do Zapia permaneceu aberta. {pastTense} {done} de {total}. {remaining} conversas restantes. Falha em: {names}{more}. {reason}',
       'batch.moreFailed': ' e mais {count}',
       'batch.cancelButton': 'Cancelar',
       'batch.cancelTooltip': 'Cancelar a operação atual',
@@ -590,6 +592,8 @@
       'batch.summaryCanceledMany': 'Canceled. {pastTense} {done} of {total}. {remaining} chats remaining.',
       'batch.summaryCanceledFailedOne': 'Canceled. {pastTense} {done} of {total}. 1 chat remaining. Failed: {names}{more}. {reason}',
       'batch.summaryCanceledFailedMany': 'Canceled. {pastTense} {done} of {total}. {remaining} chats remaining. Failed: {names}{more}. {reason}',
+      'batch.summaryHaltedFailedOne': 'Stopped because a Zapia dialog stayed open. {pastTense} {done} of {total}. 1 chat remaining. Failed: {names}{more}. {reason}',
+      'batch.summaryHaltedFailedMany': 'Stopped because a Zapia dialog stayed open. {pastTense} {done} of {total}. {remaining} chats remaining. Failed: {names}{more}. {reason}',
       'batch.moreFailed': ' and {count} more',
       'batch.cancelButton': 'Cancel',
       'batch.cancelTooltip': 'Cancel the current operation',
@@ -9253,6 +9257,7 @@
       resolvedLocale = locale.locale ?? 'en';
     }
     const canceled = Boolean(resolvedOptions?.canceled);
+    const halted = Boolean(resolvedOptions?.halted);
     const remaining = Math.max(0, total - done - failed.length);
 
     if (canceled) {
@@ -9278,6 +9283,32 @@
             reason: failed[0].message,
           }, resolvedLocale)
           : t('batch.summaryCanceledFailedMany', {
+            pastTense,
+            done,
+            total,
+            remaining,
+            names,
+            more,
+            reason: failed[0].message,
+          }, resolvedLocale),
+      };
+    }
+
+    if (halted && remaining > 0 && failed.length) {
+      const names = failed.slice(0, 3).map((item) => `"${item.title}"`).join(', ');
+      const more = failed.length > 3 ? t('batch.moreFailed', { count: failed.length - 3 }, resolvedLocale) : '';
+      return {
+        kind: done ? 'warning' : 'error',
+        text: remaining === 1
+          ? t('batch.summaryHaltedFailedOne', {
+            pastTense,
+            done,
+            total,
+            names,
+            more,
+            reason: failed[0].message,
+          }, resolvedLocale)
+          : t('batch.summaryHaltedFailedMany', {
             pastTense,
             done,
             total,
@@ -9383,6 +9414,7 @@
     const completedThreadIds = [];
     let done = 0;
     let canceled = false;
+    let halted = false;
 
     try {
       await runChatAction(async () => {
@@ -9419,7 +9451,10 @@
                 message: formatUserError(error),
               });
               // A confirmation left open would block every following chat.
-              if (nativeDeleteDialogOpen()) break;
+              if (nativeDeleteDialogOpen()) {
+                halted = true;
+                break;
+              }
             }
           }
           if (!canceled && batchController.signal.aborted) {
@@ -9441,18 +9476,19 @@
       deletionQueue = [];
     }
 
-    const refreshThreadIds = canceled ? completedThreadIds : affectedThreadIds;
-    if (!canceled || done > 0) {
+    const remaining = Math.max(0, ids.length - done - failed.length);
+    const stoppedEarly = canceled || (halted && remaining > 0);
+    const refreshThreadIds = stoppedEarly ? completedThreadIds : affectedThreadIds;
+    if (!stoppedEarly || done > 0) {
       const cursors = pageCursorsForThreadIds(threadPages, refreshThreadIds);
       refreshAfterAction({ targetCursors: cursors.length ? cursors : null });
     }
     const locale = activeLocale();
-    const remaining = Math.max(0, ids.length - done - failed.length);
     const resumeIds = ids.filter((id) => !completedIds.has(id));
     const retryIds = failed.map((item) => item.id);
-    const result = summarizeBatch(pastTense, ids.length, done, failed, locale, { canceled });
+    const result = summarizeBatch(pastTense, ids.length, done, failed, locale, { canceled, halted });
     const actions = [];
-    if (canceled && remaining > 0) {
+    if ((canceled || halted) && remaining > 0) {
       actions.push({
         label: t('batch.resumeButton', {}, locale),
         title: t('batch.resumeTooltip', {}, locale),
