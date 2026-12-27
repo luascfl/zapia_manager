@@ -2556,6 +2556,52 @@
     return updated;
   }
 
+  function isElementHiddenInContainer(element, container) {
+    let cur = element;
+    while (cur && cur !== container) {
+      if (cur.hidden || cur.style?.display === 'none' || cur.getAttribute?.('aria-hidden') === 'true') {
+        return true;
+      }
+      cur = cur.parentElement ?? null;
+    }
+    return false;
+  }
+
+  function findFocusableControl(container) {
+    if (!container || !container.isConnected) return null;
+    const candidates = container.querySelectorAll?.(
+      'button, input, select, textarea, a[href], [tabindex]',
+    ) ?? [];
+    for (const candidate of candidates) {
+      if (candidate.disabled) continue;
+      if (isElementHiddenInContainer(candidate, container)) continue;
+      const tabIndexAttr = candidate.getAttribute?.('tabindex');
+      if (tabIndexAttr !== null && tabIndexAttr !== undefined && Number(tabIndexAttr) < 0) continue;
+      if (typeof candidate.tabIndex === 'number' && candidate.tabIndex < 0) continue;
+      if (candidate.isConnected && typeof candidate.focus === 'function') {
+        return candidate;
+      }
+    }
+    return null;
+  }
+
+  function clearLiveRegionActions(container, actionsNode) {
+    if (!actionsNode) return;
+    const doc = container?.ownerDocument
+      ?? actionsNode.ownerDocument
+      ?? (typeof document !== 'undefined' ? document : null);
+    const active = doc?.activeElement ?? null;
+    const hadFocus = Boolean(
+      active
+      && (active === actionsNode || (typeof actionsNode.contains === 'function' && actionsNode.contains(active))),
+    );
+    actionsNode.replaceChildren();
+    actionsNode.hidden = true;
+    if (hadFocus) {
+      focusIfAvailable(findFocusableControl(container), doc);
+    }
+  }
+
   function clearLiveRegion(container) {
     if (!container) return;
     const statusNode = container.querySelector('[data-zapia-manager-live-status]');
@@ -2568,10 +2614,7 @@
     if (alertNode) {
       alertNode.textContent = '';
     }
-    if (actionsNode) {
-      actionsNode.replaceChildren();
-      actionsNode.hidden = true;
-    }
+    clearLiveRegionActions(container, actionsNode);
   }
 
   function announceInLiveRegion(container, message, kind = 'info') {
@@ -2587,10 +2630,7 @@
       return true;
     }
 
-    if (actionsNode) {
-      actionsNode.replaceChildren();
-      actionsNode.hidden = true;
-    }
+    clearLiveRegionActions(container, actionsNode);
 
     if (kind === 'error') {
       if (statusNode) {
@@ -2751,6 +2791,7 @@
     if (!mountTarget) {
       throw new Error('Clipboard unavailable');
     }
+    const previousFocus = doc.activeElement ?? null;
     const source = doc.createElement('textarea');
     source.value = value;
     source.setAttribute('aria-hidden', 'true');
@@ -2763,6 +2804,9 @@
       copied = doc.execCommand('copy');
     } finally {
       source.remove();
+      if (previousFocus && previousFocus !== source) {
+        focusIfAvailable(previousFocus, doc);
+      }
     }
     if (!copied) throw new Error('Clipboard unavailable');
   }
@@ -3885,24 +3929,7 @@
     }
 
     function findPanelFallbackControl() {
-      const panel = doc.querySelector?.('[data-zapia-manager-panel]');
-      if (!panel || !panel.isConnected) return null;
-      const candidates = panel.querySelectorAll?.(
-        'button, input, select, textarea, a[href], [tabindex]',
-      ) ?? [];
-      for (const candidate of candidates) {
-        if (candidate.disabled) continue;
-        if (candidate.hidden || candidate.style?.display === 'none' || candidate.getAttribute?.('aria-hidden') === 'true') {
-          continue;
-        }
-        const tabIndexAttr = candidate.getAttribute?.('tabindex');
-        if (tabIndexAttr !== null && tabIndexAttr !== undefined && Number(tabIndexAttr) < 0) continue;
-        if (typeof candidate.tabIndex === 'number' && candidate.tabIndex < 0) continue;
-        if (candidate.isConnected && typeof candidate.focus === 'function') {
-          return candidate;
-        }
-      }
-      return null;
+      return findFocusableControl(doc.querySelector?.('[data-zapia-manager-panel]'));
     }
 
     function restoreDrawerFocus(previousTrigger) {
