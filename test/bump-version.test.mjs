@@ -9,6 +9,7 @@ import {
   bumpUserscriptSource,
   extractVersions,
   incrementPatchVersion,
+  validateUserscriptVersions,
 } from '../scripts/bump-version.mjs';
 
 const bumpScriptPath = fileURLToPath(new URL('../scripts/bump-version.mjs', import.meta.url));
@@ -52,6 +53,79 @@ test('bumpUserscriptSource updates @version and SCRIPT_VERSION and guards agains
 
   const mismatched = makeSampleUserscript('0.5.64').replace("SCRIPT_VERSION = '0.5.64'", "SCRIPT_VERSION = '0.5.63'");
   assert.throws(() => bumpUserscriptSource(mismatched), /Version mismatch/);
+});
+
+test('validateUserscriptVersions validates matching versions and rejects missing or mismatched versions', () => {
+  assert.deepEqual(validateUserscriptVersions(makeSampleUserscript('0.5.64')), {
+    header: '0.5.64',
+    runtime: '0.5.64',
+    version: '0.5.64',
+  });
+
+  const doubleQuotedNoSemi = makeSampleUserscript('1.2.3').replace(
+    "const SCRIPT_VERSION = '1.2.3';",
+    'const SCRIPT_VERSION = "1.2.3"',
+  );
+  assert.deepEqual(validateUserscriptVersions(doubleQuotedNoSemi), {
+    header: '1.2.3',
+    runtime: '1.2.3',
+    version: '1.2.3',
+  });
+
+  assert.throws(
+    () => validateUserscriptVersions('// ==UserScript==\n// @name Test\n// ==/UserScript==\n'),
+    /Failed to extract @version or SCRIPT_VERSION/,
+  );
+
+  const missingHeader = makeSampleUserscript('0.5.64').replace(/^\/\/ @version.*$/m, '// @description Test');
+  assert.throws(() => validateUserscriptVersions(missingHeader), /Failed to extract @version or SCRIPT_VERSION/);
+
+  const missingRuntime = makeSampleUserscript('0.5.64').replace(/^\s*const SCRIPT_VERSION.*$/m, '');
+  assert.throws(() => validateUserscriptVersions(missingRuntime), /Failed to extract @version or SCRIPT_VERSION/);
+
+  const mismatched = makeSampleUserscript('0.5.64').replace("SCRIPT_VERSION = '0.5.64'", "SCRIPT_VERSION = '0.5.63'");
+  assert.throws(
+    () => validateUserscriptVersions(mismatched),
+    /Version mismatch: @version \(0\.5\.64\) !== SCRIPT_VERSION \(0\.5\.63\)/,
+  );
+});
+
+test('check-version.mjs CLI verifies valid versions and exits 1 on missing, mismatched, or unreadable files', () => {
+  const tempDir = mkdtempSync(join(tmpdir(), 'zm-check-version-'));
+  try {
+    const validPath = join(tempDir, 'valid.user.js');
+    writeFileSync(validPath, makeSampleUserscript('0.5.64'), 'utf8');
+    const validRun = spawnSync(process.execPath, [checkScriptPath, validPath], { encoding: 'utf8' });
+    assert.equal(validRun.status, 0);
+    assert.equal(validRun.stdout.trim(), 'Version verified: 0.5.64');
+    assert.equal(validRun.stderr, '');
+
+    const missingPath = join(tempDir, 'missing-version.user.js');
+    writeFileSync(missingPath, '// ==UserScript==\n// @name Test\n// ==/UserScript==\n', 'utf8');
+    const missingRun = spawnSync(process.execPath, [checkScriptPath, missingPath], { encoding: 'utf8' });
+    assert.equal(missingRun.status, 1);
+    assert.equal(missingRun.stdout, '');
+    assert.match(missingRun.stderr, /Failed to extract @version or SCRIPT_VERSION/);
+
+    const mismatchedPath = join(tempDir, 'mismatched.user.js');
+    writeFileSync(
+      mismatchedPath,
+      makeSampleUserscript('0.5.64').replace("SCRIPT_VERSION = '0.5.64'", "SCRIPT_VERSION = '0.5.63'"),
+      'utf8',
+    );
+    const mismatchedRun = spawnSync(process.execPath, [checkScriptPath, mismatchedPath], { encoding: 'utf8' });
+    assert.equal(mismatchedRun.status, 1);
+    assert.equal(mismatchedRun.stdout, '');
+    assert.match(mismatchedRun.stderr, /Version mismatch: @version \(0\.5\.64\) !== SCRIPT_VERSION \(0\.5\.63\)/);
+
+    const unreadablePath = join(tempDir, 'does-not-exist.user.js');
+    const unreadableRun = spawnSync(process.execPath, [checkScriptPath, unreadablePath], { encoding: 'utf8' });
+    assert.equal(unreadableRun.status, 1);
+    assert.equal(unreadableRun.stdout, '');
+    assert.match(unreadableRun.stderr, /Failed to read userscript at/);
+  } finally {
+    rmSync(tempDir, { recursive: true, force: true });
+  }
 });
 
 test('CLI bumps once when version is unchanged since git ref and skips when already bumped', () => {
