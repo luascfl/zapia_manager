@@ -2627,6 +2627,53 @@
     return true;
   }
 
+  function configureScrollableRegion(
+    element,
+    {
+      focusable = true,
+      labelledBy = '',
+      label = '',
+      role = undefined,
+    } = {},
+  ) {
+    if (!element) return element;
+    const tagName = String(element.tagName ?? '').toUpperCase();
+    const isGenericContainer = tagName === 'DIV' || tagName === 'SPAN';
+
+    if (focusable) {
+      element.classList?.add('zapia-manager-scroll-region');
+      element.setAttribute?.('tabindex', '0');
+
+      if (role !== undefined) {
+        if (role) {
+          element.setAttribute?.('role', role);
+        } else {
+          element.removeAttribute?.('role');
+        }
+      } else if (isGenericContainer) {
+        element.setAttribute?.('role', 'region');
+      }
+
+      if (labelledBy) {
+        element.setAttribute?.('aria-labelledby', labelledBy);
+        element.removeAttribute?.('aria-label');
+      } else if (label) {
+        element.setAttribute?.('aria-label', label);
+        element.removeAttribute?.('aria-labelledby');
+      }
+    } else {
+      element.classList?.remove('zapia-manager-scroll-region');
+      element.removeAttribute?.('tabindex');
+      element.removeAttribute?.('aria-labelledby');
+      element.removeAttribute?.('aria-label');
+      if (role !== undefined || isGenericContainer) {
+        element.removeAttribute?.('role');
+      }
+    }
+
+    return element;
+  }
+
   function createManagedDialog({
     title,
     className = '',
@@ -2809,6 +2856,10 @@
     if (Array.isArray(items) && items.length > 0) {
       const list = doc.createElement('ul');
       list.className = 'zapia-manager-confirm-list';
+      configureScrollableRegion(list, {
+        focusable: true,
+        labelledBy: heading.id,
+      });
       for (const itemTitle of items) {
         const li = doc.createElement('li');
         li.className = 'zapia-manager-confirm-item';
@@ -3691,6 +3742,7 @@
     translate = t,
   }) {
     const DRAWER_ID = 'zapia-manager-notification-drawer';
+    const DRAWER_TITLE_ID = `${DRAWER_ID}-title`;
     const SEVERITY_PRIORITY = { error: 3, warning: 2, info: 1 };
     let mounted = false;
     let syncedLocale = null;
@@ -4346,13 +4398,15 @@
         : activeElement.classList?.contains('zapia-manager-drawer-clear') ? 'clear'
           : activeElement.classList?.contains('zapia-manager-drawer-close') ? 'close'
             : activeElement.classList?.contains('zapia-manager-auto-hide-switch') ? 'switch'
-              : activeElement === drawerElement ? 'drawer'
-                : 'other';
+              : activeElement.classList?.contains('zapia-manager-drawer-list') ? 'list'
+                : activeElement === drawerElement ? 'drawer'
+                  : 'other';
       drawerElement.replaceChildren();
 
       const header = doc.createElement('div');
       header.className = 'zapia-manager-drawer-header';
       const title = doc.createElement('h2');
+      title.id = DRAWER_TITLE_ID;
       title.textContent = tr('notifications.heading', {}, loc);
       const headerActions = doc.createElement('div');
       headerActions.className = 'zapia-manager-drawer-header-actions';
@@ -4396,6 +4450,10 @@
 
       const list = doc.createElement('div');
       list.className = 'zapia-manager-drawer-list';
+      configureScrollableRegion(list, {
+        focusable: history.length > 0,
+        labelledBy: DRAWER_TITLE_ID,
+      });
       if (!history.length) {
         const empty = doc.createElement('p');
         empty.className = 'zapia-manager-drawer-empty';
@@ -4451,6 +4509,8 @@
           (!closeButton.disabled ? closeButton : drawerElement).focus?.();
         } else if (focusedControl === 'switch') {
           (!toggleSwitch.disabled ? toggleSwitch : drawerElement).focus?.();
+        } else if (focusedControl === 'list') {
+          (history.length > 0 ? list : firstEnabledControl).focus?.();
         } else if (focusedControl === 'drawer') {
           drawerElement.focus?.();
         } else {
@@ -4940,6 +5000,7 @@
       .zapia-manager-chat-id-dismiss:hover, .zapia-manager-chat-id-dismiss:focus-visible { background: rgba(0,0,0,.22); }
       :is(.zapia-manager-sidebar, .zapia-manager-row-menu, .zapia-manager-settings, .zapia-manager-notification-drawer, .zapia-manager-toast-stack, .zapia-manager-chat-info-copy-feedback) :is(button, input, textarea, summary):focus-visible { outline: 2px solid var(--zm-focus-ring); outline-offset: 2px; }
       .zapia-manager-settings select:focus-visible { outline: 2px solid var(--zm-focus-ring); outline-offset: 2px; }
+      .zapia-manager-scroll-region:focus-visible { outline: 2px solid var(--zm-focus-ring); outline-offset: -2px; }
       :is(.zapia-manager-chat-id-apply, .zapia-manager-chat-id-dismiss):focus-visible { outline: 2px solid var(--zm-focus-ring-on-accent); outline-offset: -2px; box-shadow: inset 0 0 0 4px var(--zm-focus-ring-contrast); }
       .zapia-manager-stale-notice { flex: 0 0 auto; display: flex; align-items: center; gap: 8px; padding: 6px 8px; font-size: 11px; background: #3a2e12; color: #f0d9a0; border-bottom: 1px solid #292b2b; }
       .zapia-manager-stale-notice span { flex: 1; min-width: 0; }
@@ -5127,6 +5188,7 @@
     syncManagedSurfaceLanguages,
     protectManagedSurface,
     createManagedDialog,
+    configureScrollableRegion,
     showConfirmDialog,
     writeClipboardText,
     validatePreferencesForm,

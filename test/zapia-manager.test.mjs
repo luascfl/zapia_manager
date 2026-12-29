@@ -4133,6 +4133,13 @@ test('installStyles scopes WCAG color tokens to root containers and meets AA con
   assert.match(pillFocusRule.body, /outline-offset\s*:\s*-2px/);
   assert.match(pillFocusRule.body, /box-shadow\s*:\s*inset 0 0 0 4px var\(--zm-focus-ring-contrast\)/);
 
+  const scrollRegionFocusRule = rules.find((entry) => (
+    entry.selector === '.zapia-manager-scroll-region:focus-visible'
+  ));
+  assert.ok(scrollRegionFocusRule, 'Missing shared inset :focus-visible rule for .zapia-manager-scroll-region');
+  assert.match(scrollRegionFocusRule.body, /outline\s*:\s*2px solid var\(--zm-focus-ring\)/);
+  assert.match(scrollRegionFocusRule.body, /outline-offset\s*:\s*-2px/);
+
   const focusVisibleRules = rules.filter((entry) => entry.selector.includes(':focus-visible'));
   assert.ok(focusVisibleRules.length >= 2, 'Expected at least two :focus-visible rules');
   for (const rule of focusVisibleRules) {
@@ -6422,6 +6429,136 @@ test('showConfirmDialog focuses Cancel by default, lists affected chats, protect
   dialog3.dispatch('cancel');
   dialog3.close();
   assert.equal(await thirdPromise, null);
+});
+
+test('configureScrollableRegion applies static tabindex, accessible name, and element-appropriate role', () => {
+  const doc = createFakeDom();
+
+  const genericDiv = doc.createElement('div');
+  manager.configureScrollableRegion(genericDiv, {
+    focusable: true,
+    labelledBy: 'section-heading',
+  });
+  assert.equal(genericDiv.classList.contains('zapia-manager-scroll-region'), true);
+  assert.equal(genericDiv.getAttribute('tabindex'), '0');
+  assert.equal(genericDiv.getAttribute('role'), 'region');
+  assert.equal(genericDiv.getAttribute('aria-labelledby'), 'section-heading');
+  assert.equal(genericDiv.getAttribute('aria-label'), null);
+
+  // Switching to aria-label replaces aria-labelledby cleanly
+  manager.configureScrollableRegion(genericDiv, {
+    focusable: true,
+    label: 'Recent alerts',
+  });
+  assert.equal(genericDiv.getAttribute('aria-label'), 'Recent alerts');
+  assert.equal(genericDiv.getAttribute('aria-labelledby'), null);
+
+  // Disabling focusability strips tabindex, class, role, and accessible name
+  manager.configureScrollableRegion(genericDiv, { focusable: false });
+  assert.equal(genericDiv.classList.contains('zapia-manager-scroll-region'), false);
+  assert.equal(genericDiv.getAttribute('tabindex'), null);
+  assert.equal(genericDiv.getAttribute('role'), null);
+  assert.equal(genericDiv.getAttribute('aria-label'), null);
+  assert.equal(genericDiv.getAttribute('aria-labelledby'), null);
+
+  // Semantic <ul> preserves native list semantics instead of setting role="region"
+  const semanticList = doc.createElement('ul');
+  manager.configureScrollableRegion(semanticList, {
+    focusable: true,
+    labelledBy: 'dialog-heading',
+  });
+  assert.equal(semanticList.classList.contains('zapia-manager-scroll-region'), true);
+  assert.equal(semanticList.getAttribute('tabindex'), '0');
+  assert.equal(semanticList.getAttribute('role'), null);
+  assert.equal(semanticList.getAttribute('aria-labelledby'), 'dialog-heading');
+});
+
+test('createNotificationCenter configures drawer list as focusable region when non-empty, omits tabindex when empty, and preserves list focus on live re-renders', () => {
+  const doc = createFakeDom();
+  const clock = createFakeClock();
+  const center = manager.createNotificationCenter({
+    doc,
+    setTimeoutFn: clock.setTimeout,
+    clearTimeoutFn: clock.clearTimeout,
+    now: clock.now,
+  });
+
+  center.mount();
+
+  // Empty drawer: list must omit tabindex, role="region", and shared scroll-region class
+  center.openDrawer();
+  const emptyDrawer = center.getRegions().drawerElement;
+  const emptyHeading = emptyDrawer.querySelector('h2');
+  const emptyList = emptyDrawer.querySelector('.zapia-manager-drawer-list');
+  assert.ok(emptyHeading?.id);
+  assert.ok(emptyList);
+  assert.equal(emptyList.getAttribute('tabindex'), null);
+  assert.equal(emptyList.getAttribute('role'), null);
+  assert.equal(emptyList.getAttribute('aria-labelledby'), null);
+  assert.equal(emptyList.classList.contains('zapia-manager-scroll-region'), false);
+
+  // Non-empty drawer: list becomes a named focusable region linked to the drawer heading
+  center.notify('First alert', 'warning');
+  const populatedDrawer = center.getRegions().drawerElement;
+  const populatedHeading = populatedDrawer.querySelector('h2');
+  const firstList = populatedDrawer.querySelector('.zapia-manager-drawer-list');
+  assert.equal(populatedHeading.id, emptyHeading.id);
+  assert.equal(firstList.classList.contains('zapia-manager-scroll-region'), true);
+  assert.equal(firstList.getAttribute('tabindex'), '0');
+  assert.equal(firstList.getAttribute('role'), 'region');
+  assert.equal(firstList.getAttribute('aria-labelledby'), populatedHeading.id);
+
+  // Focusing the list and receiving a new notification keeps focus on the rebuilt list element
+  firstList.focus();
+  assert.equal(doc.activeElement, firstList);
+  center.notify('Second alert while reading', 'info');
+  const rebuiltList = populatedDrawer.querySelector('.zapia-manager-drawer-list');
+  assert.notEqual(rebuiltList, firstList);
+  assert.equal(doc.activeElement, rebuiltList);
+  assert.equal(rebuiltList.getAttribute('tabindex'), '0');
+
+  // Clearing history while the list is focused falls back to the first enabled control (toggle switch)
+  center.clearHistory();
+  const clearedList = populatedDrawer.querySelector('.zapia-manager-drawer-list');
+  const toggleSwitch = populatedDrawer.querySelector('.zapia-manager-auto-hide-switch');
+  assert.equal(clearedList.getAttribute('tabindex'), null);
+  assert.equal(doc.activeElement, toggleSwitch);
+
+  center.dispose();
+});
+
+test('showConfirmDialog configures confirm list as focusable native list labelled by dialog heading while keeping Cancel focused', async () => {
+  const doc = createFakeDom();
+  const promise = manager.showConfirmDialog({
+    title: 'Delete 12 selected chats?',
+    description: 'This permanently removes these chats from Zapia and cannot be undone.',
+    items: Array.from({ length: 12 }, (_, idx) => `Chat ${idx + 1}`),
+    itemsMoreCount: 3,
+    actions: [
+      { id: 'cancel', label: 'Cancel', isCancel: true },
+      { id: 'delete', label: 'Delete', variant: 'danger' },
+    ],
+    doc,
+    onProtect: () => {},
+  });
+
+  const dialog = doc.body.findAll((el) => el.tagName === 'DIALOG')[0];
+  assert.ok(dialog);
+  const heading = dialog.findAll((el) => el.tagName === 'H2')[0];
+  const list = dialog.findAll((el) => el.classList.contains('zapia-manager-confirm-list'))[0];
+  const cancelBtn = dialog.findAll((el) => el.dataset.confirmAction === 'cancel')[0];
+
+  assert.ok(heading?.id);
+  assert.ok(list);
+  assert.equal(list.tagName, 'UL');
+  assert.equal(list.classList.contains('zapia-manager-scroll-region'), true);
+  assert.equal(list.getAttribute('tabindex'), '0');
+  assert.equal(list.getAttribute('role'), null);
+  assert.equal(list.getAttribute('aria-labelledby'), heading.id);
+  assert.equal(doc.activeElement, cancelBtn);
+
+  cancelBtn.click();
+  assert.equal(await promise, null);
 });
 
 test('writeClipboardText falls back to hidden textarea and document.execCommand when Clipboard API rejects', async () => {
