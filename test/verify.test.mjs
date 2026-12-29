@@ -55,12 +55,15 @@ function createFixtureRepo(options = {}) {
   return rootDir;
 }
 
-test('discoverFiles recursively discovers .mjs and *.test.mjs in deterministic sorted order', () => {
+test('discoverFiles recursively discovers .mjs, .sh, and *.test.mjs in deterministic sorted order', () => {
   const rootDir = createFixtureRepo({
     extraScripts: {
       'scripts/z-tool.mjs': 'export const z = 1;\n',
       'scripts/nested/b-sub.mjs': 'export const b = 2;\n',
       'scripts/nested/a-sub.mjs': 'export const a = 3;\n',
+      'scripts/z-shell.sh': '#!/usr/bin/env bash\necho z\n',
+      'scripts/nested/b-shell.sh': '#!/usr/bin/env bash\necho b\n',
+      'scripts/nested/a-shell.sh': '#!/usr/bin/env bash\necho a\n',
       'scripts/README.md': '# ignore me\n',
     },
     testFiles: {
@@ -80,6 +83,12 @@ test('discoverFiles recursively discovers .mjs and *.test.mjs in deterministic s
       'scripts/nested/a-sub.mjs',
       'scripts/nested/b-sub.mjs',
       'scripts/z-tool.mjs',
+    ]);
+    assert.deepEqual(discovered.shellScriptFiles, [
+      '.githooks/pre-commit',
+      'scripts/nested/a-shell.sh',
+      'scripts/nested/b-shell.sh',
+      'scripts/z-shell.sh',
     ]);
     assert.deepEqual(discovered.testMjsFiles, [
       'test/alpha.test.mjs',
@@ -109,7 +118,18 @@ test('discoverFiles recursively discovers .mjs and *.test.mjs in deterministic s
   }
 });
 
-test('discoverFiles on repository root includes helpers in syntax checks and excludes them from testFiles', () => {
+test('discoverFiles returns only .githooks/pre-commit in shellScriptFiles when scripts/ has no .sh files', () => {
+  const rootDir = createFixtureRepo();
+
+  try {
+    const discovered = discoverFiles(rootDir);
+    assert.deepEqual(discovered.shellScriptFiles, ['.githooks/pre-commit']);
+  } finally {
+    rmSync(rootDir, { recursive: true, force: true });
+  }
+});
+
+test('discoverFiles on repository root includes helpers in syntax checks, excludes them from testFiles, and discovers shell scripts', () => {
   const discovered = discoverFiles(DEFAULT_ROOT_DIR);
   assert.ok(discovered.syntaxCheckFiles.includes('zapia-manager.user.js'));
   assert.ok(discovered.syntaxCheckFiles.includes('scripts/verify.mjs'));
@@ -117,6 +137,8 @@ test('discoverFiles on repository root includes helpers in syntax checks and exc
   assert.ok(discovered.syntaxCheckFiles.includes('test/verify.test.mjs'));
   assert.ok(!discovered.testFiles.includes('test/helpers/fake-dom-harness.mjs'));
   assert.ok(discovered.testFiles.includes('test/verify.test.mjs'));
+  assert.equal(discovered.shellScriptFiles[0], '.githooks/pre-commit');
+  assert.ok(discovered.shellScriptFiles.includes('scripts/stitch-context.sh'));
 });
 
 function runVerifyCli(rootDir) {
@@ -214,6 +236,35 @@ test('CLI exits non-zero when .githooks/pre-commit has a bash syntax error', () 
   try {
     const result = runVerifyCli(rootDir);
     assert.notEqual(result.status, 0);
+  } finally {
+    rmSync(rootDir, { recursive: true, force: true });
+  }
+});
+
+test('CLI exits non-zero when .githooks/pre-commit is missing', () => {
+  const rootDir = createFixtureRepo({
+    preCommitContent: null,
+  });
+
+  try {
+    const result = runVerifyCli(rootDir);
+    assert.notEqual(result.status, 0);
+  } finally {
+    rmSync(rootDir, { recursive: true, force: true });
+  }
+});
+
+test('CLI exits non-zero when a discovered scripts/*.sh file has a bash syntax error', () => {
+  const rootDir = createFixtureRepo({
+    extraScripts: {
+      'scripts/nested/broken.sh': '#!/usr/bin/env bash\nif true; then\n',
+    },
+  });
+
+  try {
+    const result = runVerifyCli(rootDir);
+    assert.notEqual(result.status, 0);
+    assert.match(result.stderr, /scripts\/nested\/broken\.sh|syntax error/i);
   } finally {
     rmSync(rootDir, { recursive: true, force: true });
   }
