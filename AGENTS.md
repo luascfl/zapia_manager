@@ -31,7 +31,7 @@ node scripts/setup-dev.mjs
 node scripts/setup-dev.mjs --non-interactive
 ```
 
-Run the full local verification suite (matching `.githooks/pre-commit` and `.github/workflows/ci.yml`):
+Run the full local verification suite (matching `.githooks/pre-commit` and `.github/workflows/ci.yml`), which also syntax-checks `.githooks/pre-commit` and `scripts/**/*.sh` with `bash -n`:
 
 ```sh
 node scripts/verify.mjs

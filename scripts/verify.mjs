@@ -13,7 +13,7 @@ function toPosixRelativePath(rootDir, fullPath) {
   return relative(rootDir, fullPath).split(sep).join('/');
 }
 
-function collectMjsFiles(rootDir, subdir) {
+function collectFilesByExtension(rootDir, subdir, extension) {
   const startDir = join(rootDir, subdir);
   if (!existsSync(startDir)) {
     throw new Error(`Required directory not found: ${subdir}`);
@@ -26,7 +26,7 @@ function collectMjsFiles(rootDir, subdir) {
       const fullPath = join(currentDir, entry.name);
       if (entry.isDirectory()) {
         walk(fullPath);
-      } else if (entry.isFile() && entry.name.endsWith('.mjs')) {
+      } else if (entry.isFile() && entry.name.endsWith(extension)) {
         results.push(toPosixRelativePath(rootDir, fullPath));
       }
     }
@@ -45,12 +45,14 @@ export function discoverFiles(rootDir = DEFAULT_ROOT_DIR) {
     throw new Error(`Required userscript not found: ${userscriptPath}`);
   }
 
-  const scriptFiles = collectMjsFiles(resolvedRoot, 'scripts');
+  const scriptFiles = collectFilesByExtension(resolvedRoot, 'scripts', '.mjs');
   if (scriptFiles.length === 0) {
     throw new Error('No .mjs files discovered under scripts/');
   }
 
-  const testMjsFiles = collectMjsFiles(resolvedRoot, 'test');
+  const scriptShellFiles = collectFilesByExtension(resolvedRoot, 'scripts', '.sh');
+
+  const testMjsFiles = collectFilesByExtension(resolvedRoot, 'test', '.mjs');
   if (testMjsFiles.length === 0) {
     throw new Error('No .mjs files discovered under test/');
   }
@@ -64,6 +66,7 @@ export function discoverFiles(rootDir = DEFAULT_ROOT_DIR) {
     rootDir: resolvedRoot,
     userscriptPath,
     scriptFiles,
+    shellScriptFiles: ['.githooks/pre-commit', ...scriptShellFiles],
     testMjsFiles,
     syntaxCheckFiles: [userscriptPath, ...scriptFiles, ...testMjsFiles],
     testFiles,
@@ -86,7 +89,9 @@ export function runVerify({ rootDir = DEFAULT_ROOT_DIR, stdio = 'inherit' } = {}
   const discovered = discoverFiles(rootDir);
   const cwd = discovered.rootDir;
 
-  runCommand('bash', ['-n', '.githooks/pre-commit'], { cwd, stdio });
+  for (const filePath of discovered.shellScriptFiles) {
+    runCommand('bash', ['-n', filePath], { cwd, stdio });
+  }
 
   for (const filePath of discovered.syntaxCheckFiles) {
     runCommand(process.execPath, ['--check', filePath], { cwd, stdio });
