@@ -134,7 +134,9 @@
       'empty.noMatchingDetailMany': '0 de {count} conversas conhecidas correspondem a {causes}.',
       'progress.scanningOne': 'Verificando conversas: 1 encontrada',
       'progress.scanningMany': 'Verificando conversas: {count} encontradas',
+      'progress.stoppingScan': 'Parando verificação ({progress})…',
       'progress.copying': 'Copiando {index}/{total}, página {page}',
+      'progress.stoppingCopy': 'Parando cópia ({progress})…',
       'notifications.regionLabel': 'Notificações',
       'notifications.drawerLabel': 'Histórico de notificações',
       'notifications.heading': 'Notificações',
@@ -262,10 +264,22 @@
       'copy.allFailed': 'Não foi possível copiar o contexto. Falha em: {names}{more}. {reason}',
       'copy.retryFailed': 'Tentar falhas novamente',
       'copy.retryFailedTooltip': 'Tentar copiar novamente apenas as conversas que falharam',
+      'copy.canceledOne': 'Cópia cancelada. Obtidas {done} de {total}. 1 conversa restante.',
+      'copy.canceledMany': 'Cópia cancelada. Obtidas {done} de {total}. {remaining} conversas restantes.',
+      'copy.copyPartial': 'Copiar obtidas',
+      'copy.copyPartialTooltip': 'Copiar para a área de transferência as conversas obtidas antes do cancelamento',
+      'copy.resumeButton': 'Retomar',
+      'copy.resumeTooltip': 'Retomar a cópia das conversas restantes',
+      'copy.retryTooltip': 'Tentar copiar novamente as conversas selecionadas',
       'copy.copyDiagnostic': 'Copiar diagnóstico',
       'copy.copyDiagnosticTooltip': 'Copiar relatório de diagnóstico das falhas de cópia',
       'copy.diagnosticCopied': 'Relatório de diagnóstico copiado para a área de transferência.',
       'copy.diagnosticCopyFailed': 'Não foi possível copiar o relatório de diagnóstico.',
+      'scan.canceled': 'Verificação de conversas cancelada. A lista de conversas pode estar incompleta.',
+      'scan.canceledFoundOne': 'Verificação de conversas cancelada após encontrar 1 conversa. A lista de conversas pode estar incompleta.',
+      'scan.canceledFoundMany': 'Verificação de conversas cancelada após encontrar {count} conversas. A lista de conversas pode estar incompleta.',
+      'scan.restartButton': 'Reiniciar verificação',
+      'scan.restartTooltip': 'Reiniciar a verificação da lista completa de conversas',
       'batch.verbPrefixing': 'Prefixando',
       'batch.pastPrefixed': 'Prefixadas',
       'batch.verbRemovingPrefix': 'Removendo prefixo',
@@ -443,7 +457,9 @@
       'empty.noMatchingDetailMany': '0 of {count} known chats match {causes}.',
       'progress.scanningOne': 'Scanning chats: 1 found',
       'progress.scanningMany': 'Scanning chats: {count} found',
+      'progress.stoppingScan': 'Stopping scan ({progress})…',
       'progress.copying': 'Copying {index}/{total}, page {page}',
+      'progress.stoppingCopy': 'Stopping copy ({progress})…',
       'notifications.regionLabel': 'Notifications',
       'notifications.drawerLabel': 'Notification History',
       'notifications.heading': 'Notifications',
@@ -571,10 +587,22 @@
       'copy.allFailed': 'Could not copy context. Failed: {names}{more}. {reason}',
       'copy.retryFailed': 'Retry failed',
       'copy.retryFailedTooltip': 'Retry copying the failed chats',
+      'copy.canceledOne': 'Copy canceled. Fetched {done} of {total}. 1 chat remaining.',
+      'copy.canceledMany': 'Copy canceled. Fetched {done} of {total}. {remaining} chats remaining.',
+      'copy.copyPartial': 'Copy fetched',
+      'copy.copyPartialTooltip': 'Copy the chats fetched before cancellation to the clipboard',
+      'copy.resumeButton': 'Resume',
+      'copy.resumeTooltip': 'Resume copying the remaining chats',
+      'copy.retryTooltip': 'Retry copying the selected chats',
       'copy.copyDiagnostic': 'Copy diagnostic',
       'copy.copyDiagnosticTooltip': 'Copy context export failure diagnostic report',
       'copy.diagnosticCopied': 'Copied diagnostic report to clipboard.',
       'copy.diagnosticCopyFailed': 'Could not copy diagnostic report.',
+      'scan.canceled': 'Chat scan canceled. The chat list may be incomplete.',
+      'scan.canceledFoundOne': 'Chat scan canceled after finding 1 chat. The chat list may be incomplete.',
+      'scan.canceledFoundMany': 'Chat scan canceled after finding {count} chats. The chat list may be incomplete.',
+      'scan.restartButton': 'Restart scan',
+      'scan.restartTooltip': 'Restart scanning the complete chat list',
       'batch.verbPrefixing': 'Prefixing',
       'batch.pastPrefixed': 'Prefixed',
       'batch.verbRemovingPrefix': 'Removing prefix',
@@ -1658,6 +1686,18 @@
       },
     });
     return complete ? threads : null;
+  }
+
+  // Returns observed threads from the contiguous page prefix starting at the first page,
+  // even when the chain is incomplete (for example, after an aborted scan).
+  function partialThreadListFromPages(pages) {
+    const threads = new Map();
+    walkThreadPageChain(pages, {
+      onPage(page) {
+        for (const thread of page.threads) threads.set(thread.id, thread);
+      },
+    });
+    return threads;
   }
 
   // Returns true when following nextCursor links from startCursor in pages reaches a page
@@ -3435,7 +3475,9 @@
   function formatProgressBanner({
     scanning = false,
     scanFound = 0,
+    scanCanceling = false,
     copyState = null,
+    copyCanceling = false,
     batchProgress = '',
     batchCanceling = false,
     activeRowAction = null,
@@ -3447,12 +3489,17 @@
       : (key, vars = {}) => t(key, vars, locale);
     if (scanning) {
       const count = Math.max(0, Number(scanFound) || 0);
+      const canceling = Boolean(scanCanceling);
+      const baseText = count === 1
+        ? tr('progress.scanningOne')
+        : tr('progress.scanningMany', { count });
       return {
         visible: true,
-        text: count === 1
-          ? tr('progress.scanningOne')
-          : tr('progress.scanningMany', { count }),
+        text: canceling
+          ? tr('progress.stoppingScan', { progress: baseText })
+          : baseText,
         cancelable: true,
+        cancelDisabled: canceling,
         indeterminate: true,
         percent: null,
       };
@@ -3461,10 +3508,15 @@
       const chatIndex = Math.max(1, Number(copyState.chatIndex) || 1);
       const totalChats = Math.max(1, Number(copyState.totalChats) || 1);
       const page = Math.max(1, Number(copyState.page) || 1);
+      const canceling = Boolean(copyCanceling);
+      const baseText = tr('progress.copying', { index: chatIndex, total: totalChats, page });
       return {
         visible: true,
-        text: tr('progress.copying', { index: chatIndex, total: totalChats, page }),
+        text: canceling
+          ? tr('progress.stoppingCopy', { progress: baseText })
+          : baseText,
         cancelable: true,
+        cancelDisabled: canceling,
         indeterminate: false,
         percent: Math.min(100, Math.max(8, Math.round((chatIndex / totalChats) * 100))),
       };
@@ -9080,15 +9132,24 @@
   function cancelActiveOperation() {
     if (scanAbortController) {
       scanAbortController.abort();
+      if (!lifetime.signal.aborted) {
+        if (panelShell) syncProgressBanner(panelShell);
+        else renderManagerPanel();
+      }
       return;
     }
     if (copyAbortController) {
       copyAbortController.abort();
+      if (!lifetime.signal.aborted) {
+        updateCopyProgress();
+      }
       return;
     }
     if (batchAbortController) {
       batchAbortController.abort();
-      updateBatchProgress();
+      if (!lifetime.signal.aborted) {
+        updateBatchProgress();
+      }
     }
   }
 
@@ -9107,6 +9168,7 @@
 
     const merger = createChatListMerger();
     let aborted = false;
+    let foundBeforeAbort = 0;
 
     try {
       if (apiSession) {
@@ -9124,7 +9186,8 @@
             renderManagerPanel();
           },
         });
-        if (!signal.aborted) reconcileCatalogue({ allowDuringScan: true });
+        if (signal.aborted) throw createAbortError('Chat scan canceled.');
+        reconcileCatalogue({ allowDuringScan: true });
         return;
       }
 
@@ -9167,9 +9230,25 @@
     } catch (error) {
       if (error?.name === 'AbortError') {
         aborted = true;
-        if (merger.items.length) {
-          setKnownChats(mergeChatList(knownChats, merger.items));
-          pruneSelection();
+        foundBeforeAbort = scanFoundCount;
+        if (!lifetime.signal.aborted) {
+          if (apiSession) {
+            if (threadListFromPages(threadPages)) {
+              reconcileCatalogue({ allowDuringScan: true });
+            } else {
+              const partialThreads = partialThreadListFromPages(threadPages);
+              if (partialThreads.size) {
+                const { next: partialChats } = reconcileChatList(knownChats, partialThreads.values());
+                if (partialChats.length) {
+                  setKnownChats(mergeChatList(knownChats, partialChats));
+                  pruneSelection();
+                }
+              }
+            }
+          } else if (merger.items.length) {
+            setKnownChats(mergeChatList(knownChats, merger.items));
+            pruneSelection();
+          }
         }
       } else {
         throw error;
@@ -9183,6 +9262,23 @@
       if (!lifetime.signal.aborted) {
         if (aborted) {
           renderManagerPanel();
+          const locale = activeLocale();
+          const cancelText = foundBeforeAbort > 0
+            ? (foundBeforeAbort === 1
+              ? t('scan.canceledFoundOne', {}, locale)
+              : t('scan.canceledFoundMany', { count: foundBeforeAbort }, locale))
+            : t('scan.canceled', {}, locale);
+          toast(cancelText, 'warning', {
+            actions: [
+              {
+                label: t('scan.restartButton', {}, locale),
+                title: t('scan.restartTooltip', {}, locale),
+                tone: 'info',
+                dismissOnClick: true,
+                onClick: () => scanAllChats({ trailing }).catch((err) => reportActionError(err, 'Chat scan failed')),
+              },
+            ],
+          });
         } else {
           mountControls();
           if (panelShell) renderManagerPanel();
@@ -10428,11 +10524,15 @@
   function syncProgressBanner(shell) {
     if (!shell?.progressBanner) return;
     const locale = activeLocale();
+    const scanCanceling = Boolean(scanAbortController?.signal.aborted && !lifetime.signal.aborted);
+    const copyCanceling = Boolean(copyAbortController?.signal.aborted && !lifetime.signal.aborted);
     const batchCanceling = Boolean(batchAbortController?.signal.aborted && !lifetime.signal.aborted);
     const banner = formatProgressBanner({
       scanning: chatScanRunning,
       scanFound: scanFoundCount,
+      scanCanceling,
       copyState,
+      copyCanceling,
       batchProgress,
       batchCanceling,
       activeRowAction,
@@ -13726,6 +13826,9 @@
     const jobs = [];
     const missing = [];
     const failed = [];
+    const missingChatIndices = new Set();
+    const failedChatIndices = new Set();
+    const completedChatIndices = new Set();
     const locale = activeLocale();
     const remainingThreadsByChat = new Array(chats.length).fill(0);
     let completedChats = 0;
@@ -13734,6 +13837,7 @@
       const threadIds = chat.threadId ? [chat.threadId] : threadIdsForTitle(chat.title);
       if (!threadIds.length) {
         missing.push(chat.title);
+        missingChatIndices.add(chatIndex);
         completedChats += 1;
         continue;
       }
@@ -13762,9 +13866,13 @@
       let nextJobIndex = 0;
       let firstError = null;
 
-      function markJobFinished(chatIndex) {
+      function markJobFinished(chatIndex, succeeded = true) {
+        if (!succeeded) failedChatIndices.add(chatIndex);
         remainingThreadsByChat[chatIndex] -= 1;
         if (remainingThreadsByChat[chatIndex] === 0) {
+          if (!failedChatIndices.has(chatIndex)) {
+            completedChatIndices.add(chatIndex);
+          }
           completedChats += 1;
           copyProgress = `${completedChats}/${chats.length}`;
           copyState = {
@@ -13796,7 +13904,7 @@
             });
             if (batchController.signal.aborted) return;
             results[job.outputIndex] = formatChatContext(job.title, messages, includeActivity, locale);
-            markJobFinished(job.chatIndex);
+            markJobFinished(job.chatIndex, true);
           } catch (error) {
             if (isBatchFatalCopyError(error)) {
               if (error?.name === 'AbortError' && batchController.signal.aborted && !firstError) {
@@ -13825,7 +13933,7 @@
               code: error?.code ?? null,
               message: formatUserError(error, locale),
             });
-            markJobFinished(job.chatIndex);
+            markJobFinished(job.chatIndex, false);
           }
         }
       }
@@ -13848,15 +13956,85 @@
         copyAbortController = null;
         copyState = null;
         copyProgress = '';
-        renderManagerPanel();
+        if (!lifetime.signal.aborted) {
+          renderManagerPanel();
+        }
       }
-
-      if (aborted) return;
 
       for (const context of results) {
         if (!context) continue;
         sections.push(context.text);
         messageCount += context.count;
+      }
+
+      if (aborted) {
+        if (lifetime.signal.aborted) return;
+        const doneCount = completedChatIndices.size;
+        const remainingCount = Math.max(0, chats.length - doneCount - failedChatIndices.size - missingChatIndices.size);
+        const resumeChats = chats.filter(
+          (_, idx) => !completedChatIndices.has(idx) && !missingChatIndices.has(idx),
+        );
+        const restartTargets = resumeChats.length ? resumeChats : chats;
+        const cancelText = remainingCount === 1
+          ? t('copy.canceledOne', { done: doneCount, total: chats.length }, locale)
+          : t('copy.canceledMany', { done: doneCount, total: chats.length, remaining: remainingCount }, locale);
+        const actions = [];
+        if (sections.length) {
+          const partialText = sections.join('\n\n---\n\n');
+          const partialSectionCount = sections.length;
+          const partialMessageCount = messageCount;
+          actions.push({
+            label: t('copy.copyPartial', {}, locale),
+            title: t('copy.copyPartialTooltip', {}, locale),
+            onClick: async () => {
+              let copiedPartial = true;
+              try {
+                await navigator.clipboard.writeText(partialText);
+              } catch {
+                copiedPartial = false;
+                showContextDialog(partialText);
+              }
+              const summary = buildCopyContextSummary({
+                copied: copiedPartial,
+                sectionCount: partialSectionCount,
+                messageCount: partialMessageCount,
+                failed: [],
+                missing: [],
+                locale,
+              });
+              toast(summary.text, summary.kind);
+            },
+          });
+          if (resumeChats.length) {
+            actions.push({
+              label: t('copy.resumeButton', {}, locale),
+              title: t('copy.resumeTooltip', {}, locale),
+              tone: 'info',
+              dismissOnClick: true,
+              onClick: () => {
+                for (const openContextDialog of document.querySelectorAll('dialog[open].zapia-manager-context-dialog')) {
+                  openContextDialog.close();
+                }
+                return copySelectedChatsContext(resumeChats).catch((err) => reportActionError(err, 'Copy context failed'));
+              },
+            });
+          }
+        } else {
+          actions.push({
+            label: t('toast.retry', {}, locale),
+            title: t('copy.retryTooltip', {}, locale),
+            tone: 'warning',
+            dismissOnClick: true,
+            onClick: () => {
+              for (const openContextDialog of document.querySelectorAll('dialog[open].zapia-manager-context-dialog')) {
+                openContextDialog.close();
+              }
+              return copySelectedChatsContext(restartTargets).catch((err) => reportActionError(err, 'Copy context failed'));
+            },
+          });
+        }
+        toast(cancelText, 'warning', { actions });
+        return;
       }
     }
 

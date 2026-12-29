@@ -1588,11 +1588,35 @@ test('formatProgressBanner reports scan counts, per-page copy progress, batch pr
   assert.equal(scanning.visible, true);
   assert.equal(scanning.text, 'Scanning chats: 42 found');
   assert.equal(scanning.cancelable, true);
+  assert.equal(scanning.cancelDisabled, false);
   assert.equal(scanning.indeterminate, true);
   assert.equal(
     manager.formatProgressBanner({ scanning: true, scanFound: 42, translate: enT }).text,
     'Scanning chats: 42 found',
   );
+
+  const scanCancelingEn = manager.formatProgressBanner({
+    scanning: true,
+    scanFound: 42,
+    scanCanceling: true,
+    locale: 'en',
+  });
+  assert.equal(scanCancelingEn.visible, true);
+  assert.equal(scanCancelingEn.text, 'Stopping scan (Scanning chats: 42 found)…');
+  assert.equal(scanCancelingEn.cancelable, true);
+  assert.equal(scanCancelingEn.cancelDisabled, true);
+  assert.equal(scanCancelingEn.indeterminate, true);
+
+  const scanCancelingPt = manager.formatProgressBanner({
+    scanning: true,
+    scanFound: 1,
+    scanCanceling: true,
+    locale: 'pt-BR',
+  });
+  assert.equal(scanCancelingPt.visible, true);
+  assert.equal(scanCancelingPt.text, 'Parando verificação (Verificando conversas: 1 encontrada)…');
+  assert.equal(scanCancelingPt.cancelable, true);
+  assert.equal(scanCancelingPt.cancelDisabled, true);
 
   const copying = manager.formatProgressBanner({
     copyState: { chatIndex: 2, totalChats: 5, page: 3 },
@@ -1600,12 +1624,35 @@ test('formatProgressBanner reports scan counts, per-page copy progress, batch pr
   assert.equal(copying.visible, true);
   assert.equal(copying.text, 'Copying 2/5, page 3');
   assert.equal(copying.cancelable, true);
+  assert.equal(copying.cancelDisabled, false);
   assert.equal(copying.indeterminate, false);
   assert.equal(copying.percent, 40);
   assert.equal(
     manager.formatProgressBanner({ copyState: { chatIndex: 2, totalChats: 5, page: 3 }, translate: enT }).text,
     'Copying 2/5, page 3',
   );
+
+  const copyCancelingEn = manager.formatProgressBanner({
+    copyState: { chatIndex: 2, totalChats: 5, page: 3 },
+    copyCanceling: true,
+    locale: 'en',
+  });
+  assert.equal(copyCancelingEn.visible, true);
+  assert.equal(copyCancelingEn.text, 'Stopping copy (Copying 2/5, page 3)…');
+  assert.equal(copyCancelingEn.cancelable, true);
+  assert.equal(copyCancelingEn.cancelDisabled, true);
+  assert.equal(copyCancelingEn.percent, 40);
+
+  const copyCancelingPt = manager.formatProgressBanner({
+    copyState: { chatIndex: 2, totalChats: 5, page: 3 },
+    copyCanceling: true,
+    locale: 'pt-BR',
+  });
+  assert.equal(copyCancelingPt.visible, true);
+  assert.equal(copyCancelingPt.text, 'Parando cópia (Copiando 2/5, página 3)…');
+  assert.equal(copyCancelingPt.cancelable, true);
+  assert.equal(copyCancelingPt.cancelDisabled, true);
+  assert.equal(copyCancelingPt.percent, 40);
 
   const batch = manager.formatProgressBanner({ batchProgress: 'Prefixing 1/4' });
   assert.equal(batch.visible, true);
@@ -12014,7 +12061,7 @@ test('copySelectedChatsContext writes nothing to clipboard and shows error toast
   }
 });
 
-test('copySelectedChatsContext aborts cleanly on cancelActiveOperation without writing partial output to clipboard', async () => {
+test('copySelectedChatsContext shows Stopping banner and cancel toast with partial copy and Resume without writing clipboard on abort', async () => {
   const chats = [
     { id: 'chat-0', threadId: 'thread-0', title: 'Fast OK', pinned: false },
     { id: 'chat-1', threadId: 'thread-1', title: 'Fast 500', pinned: false },
@@ -12022,6 +12069,8 @@ test('copySelectedChatsContext aborts cleanly on cancelActiveOperation without w
   ];
   const clipboardWrites = [];
   const abortedThreads = [];
+  const requestedThreads = [];
+  let slowMode = true;
 
   const env = bootUserscriptHarness(chats, {
     fetchImpl: async (url, init = {}) => {
@@ -12029,6 +12078,7 @@ test('copySelectedChatsContext aborts cleanly on cancelActiveOperation without w
       if (urlStr.includes('/messages')) {
         const match = urlStr.match(/\/threads\/([^/]+)\/messages/);
         const threadId = match[1];
+        requestedThreads.push(threadId);
         if (threadId === 'thread-0') {
           return {
             ok: true,
@@ -12040,8 +12090,19 @@ test('copySelectedChatsContext aborts cleanly on cancelActiveOperation without w
             clone() { return this; },
           };
         }
-        if (threadId === 'thread-1') {
+        if (threadId === 'thread-1' && slowMode) {
           return { ok: false, status: 500, json: async () => ({}), clone() { return this; } };
+        }
+        if (!slowMode) {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              messages: [{ message_id: `m-${threadId}`, sequence: 1, role: 'user', message_type: 'TEXT', content: `Resumed ${threadId}` }],
+              has_more: false,
+            }),
+            clone() { return this; },
+          };
         }
         return new Promise((resolve, reject) => {
           const onAbort = () => {
@@ -12090,14 +12151,147 @@ test('copySelectedChatsContext aborts cleanly on cancelActiveOperation without w
     const cancelBtn = panel.querySelector('.zapia-manager-progress-cancel');
     assert.ok(cancelBtn, 'expected cancel button in progress banner');
     cancelBtn.dispatchEvent({ type: 'click', bubbles: true, preventDefault() {}, stopPropagation() {} });
+
+    // Immediate disabled Stopping state in progress banner while teardown settles.
+    assert.equal(cancelBtn.disabled, true);
+    assert.equal(cancelBtn.textContent, 'Stopping…');
+    const progressText = panel.querySelector('.zapia-manager-progress-text');
+    assert.match(progressText.textContent, /^Stopping copy \(/);
+
     await new Promise((resolve) => setTimeout(resolve, 40));
 
     assert.deepEqual(abortedThreads, ['thread-2']);
-    assert.equal(clipboardWrites.length, 0);
+    assert.equal(clipboardWrites.length, 0, 'clipboard must remain unchanged on copy abort');
     assert.equal(copyBtn.textContent, 'Copy context');
     assert.equal(copyBtn.disabled, false);
-    assert.equal(env.doc.querySelector('.zapia-manager-toast-warning'), null);
-    assert.equal(env.doc.querySelector('.zapia-manager-toast-error'), null);
+
+    const warningToast = env.doc.querySelector('.zapia-manager-toast-warning');
+    assert.ok(warningToast, 'expected warning toast on copy abort');
+    assert.equal(Boolean(env.doc.querySelector('.zapia-manager-toast-error')), false);
+    assert.ok(
+      warningToast.textContent.includes('Copy canceled. Fetched 1 of 3. 1 chat remaining.'),
+      `unexpected cancel toast text: ${warningToast.textContent}`,
+    );
+
+    const actionButtons = warningToast.querySelectorAll('.zapia-manager-toast-action');
+    assert.deepEqual(
+      actionButtons.map((btn) => btn.textContent),
+      ['Copy fetched', 'Resume'],
+    );
+
+    // Partial copy button writes fetched results to clipboard.
+    actionButtons[0].dispatchEvent({ type: 'click', bubbles: true });
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    assert.equal(clipboardWrites.length, 1);
+    assert.ok(clipboardWrites[0].includes('Fast OK'));
+    assert.ok(clipboardWrites[0].includes('Done early'));
+
+    // Resume button retries remaining/unfinished chats without re-fetching completed chat-0.
+    slowMode = false;
+    requestedThreads.length = 0;
+    actionButtons[1].dispatchEvent({ type: 'click', bubbles: true });
+    await new Promise((resolve) => setTimeout(resolve, 40));
+    assert.deepEqual(requestedThreads.sort(), ['thread-1', 'thread-2']);
+    assert.equal(clipboardWrites.length, 2);
+    assert.ok(clipboardWrites[1].includes('Resumed thread-1'));
+    assert.ok(clipboardWrites[1].includes('Resumed thread-2'));
+  } finally {
+    env.sandbox.__zapiaManager.dispose();
+  }
+});
+
+test('copySelectedChatsContext omits partial-copy button when zero chats completed before abort and stays silent on dispose', async () => {
+  const chats = [
+    { id: 'chat-0', threadId: 'thread-0', title: 'Slow A', pinned: false },
+    { id: 'chat-1', threadId: 'thread-1', title: 'Slow B', pinned: false },
+  ];
+  const clipboardWrites = [];
+  let blockRequests = true;
+
+  const env = bootUserscriptHarness(chats, {
+    fetchImpl: async (url, init = {}) => {
+      const urlStr = String(url);
+      if (urlStr.includes('/messages')) {
+        const match = urlStr.match(/\/threads\/([^/]+)\/messages/);
+        const threadId = match[1];
+        if (!blockRequests) {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              messages: [{ message_id: `m-${threadId}`, sequence: 1, role: 'user', message_type: 'TEXT', content: `Content ${threadId}` }],
+              has_more: false,
+            }),
+            clone() { return this; },
+          };
+        }
+        return new Promise((resolve, reject) => {
+          const onAbort = () => reject(new DOMException('The operation was aborted.', 'AbortError'));
+          if (init.signal?.aborted) {
+            onAbort();
+            return;
+          }
+          init.signal?.addEventListener('abort', onAbort, { once: true });
+        });
+      }
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({ threads: [], threads_pinned: [], has_more: false }),
+        clone() { return this; },
+      };
+    },
+  });
+
+  try {
+    env.sandbox.navigator.clipboard.writeText = async (text) => { clipboardWrites.push(text); };
+    await env.sandbox.fetch('https://app.zapia.com/api/v1/threads?contact_number=1&device_id=2&user_email=a@b.c&auth_token=tok');
+
+    const panel = env.doc.querySelector('[data-zapia-manager-panel]');
+    for (const cb of panel.querySelectorAll('.zapia-manager-chat-option input[type="checkbox"]')) {
+      cb.checked = true;
+      cb.dispatchEvent({ type: 'click', bubbles: true });
+    }
+
+    const copyBtn = panel.querySelector('.zapia-manager-copy-context');
+    copyBtn.dispatchEvent({ type: 'click', bubbles: true });
+    await new Promise((resolve) => setTimeout(resolve, 15));
+
+    const cancelBtn = panel.querySelector('.zapia-manager-progress-cancel');
+    cancelBtn.dispatchEvent({ type: 'click', bubbles: true, preventDefault() {}, stopPropagation() {} });
+    await new Promise((resolve) => setTimeout(resolve, 30));
+
+    assert.equal(clipboardWrites.length, 0);
+    const warningToast = env.doc.querySelector('.zapia-manager-toast-warning');
+    assert.ok(warningToast, 'expected warning toast on zero-completed copy abort');
+    assert.ok(
+      warningToast.textContent.includes('Copy canceled. Fetched 0 of 2. 2 chats remaining.'),
+      `unexpected toast text: ${warningToast.textContent}`,
+    );
+
+    const actionButtons = warningToast.querySelectorAll('.zapia-manager-toast-action');
+    assert.deepEqual(
+      actionButtons.map((btn) => btn.textContent),
+      ['Retry'],
+      'must omit partial-copy button when zero chats completed',
+    );
+
+    // Retry copies both chats cleanly.
+    blockRequests = false;
+    actionButtons[0].dispatchEvent({ type: 'click', bubbles: true });
+    await new Promise((resolve) => setTimeout(resolve, 40));
+    assert.equal(clipboardWrites.length, 1);
+    assert.ok(clipboardWrites[0].includes('Content thread-0'));
+    assert.ok(clipboardWrites[0].includes('Content thread-1'));
+
+    // Dispose mid-copy must not emit any cancel toast.
+    blockRequests = true;
+    const toastsBeforeDispose = env.doc.querySelectorAll('.zapia-manager-toast-warning').length;
+    copyBtn.dispatchEvent({ type: 'click', bubbles: true });
+    await new Promise((resolve) => setTimeout(resolve, 15));
+    env.sandbox.__zapiaManager.dispose();
+    await new Promise((resolve) => setTimeout(resolve, 25));
+    assert.equal(env.doc.querySelectorAll('.zapia-manager-toast-warning').length, toastsBeforeDispose);
   } finally {
     env.sandbox.__zapiaManager.dispose();
   }
@@ -14372,23 +14566,38 @@ test('canceling manual refresh while queued or while running stops cleanly witho
     await new Promise((resolve) => setTimeout(resolve, 10));
     assert.equal(pendingFetches.length, 0, 'aborted queued scan must not start after active sync completes');
 
-    // 2. Manual refresh canceled while still queued resolves cleanly without error toast.
+    // 2. Manual refresh canceled while still queued shows Stopping state then warning toast with Restart scan.
     const bgSync2 = env.sandbox.__testCancelScan.fetchThreadChain({ incremental: true });
     assert.equal(pendingFetches.length, 1);
     const manualQueued = env.sandbox.__testCancelScan.scanAllChats();
     assert.equal(env.sandbox.__testCancelScan.isScanRunning(), true);
 
     env.sandbox.__testCancelScan.cancelActiveOperation();
+    const panel = env.doc.querySelector('[data-zapia-manager-panel]');
+    if (panel) {
+      const cancelBtnQueued = panel.querySelector('.zapia-manager-progress-cancel');
+      assert.equal(cancelBtnQueued.disabled, true);
+      assert.equal(cancelBtnQueued.textContent, 'Stopping…');
+      assert.match(panel.querySelector('.zapia-manager-progress-text').textContent, /^Stopping scan \(/);
+    }
+
     await manualQueued;
     assert.equal(env.sandbox.__testCancelScan.isScanRunning(), false);
-    assert.equal(env.doc.querySelectorAll('.zapia-manager-toast').length, 0);
+    assert.equal(env.doc.querySelectorAll('.zapia-manager-toast-error').length, 0);
+    const queuedToast = env.doc.querySelector('.zapia-manager-toast-warning');
+    assert.ok(queuedToast, 'expected warning toast after canceling queued scan');
+    assert.ok(queuedToast.textContent.includes('Chat scan canceled.'));
+    assert.deepEqual(
+      queuedToast.querySelectorAll('.zapia-manager-toast-action').map((btn) => btn.textContent),
+      ['Restart scan'],
+    );
 
     pendingFetches.shift().resolve();
     await bgSync2;
     await new Promise((resolve) => setTimeout(resolve, 10));
     assert.equal(pendingFetches.length, 0, 'canceled manual refresh must not run after active sync finishes');
 
-    // 3. Manual refresh canceled after the queued full scan starts aborts the in-flight request cleanly.
+    // 3. Manual refresh canceled after the queued full scan starts shows Stopping state, aborts request, and emits warning toast with Restart scan.
     const bgSync3 = env.sandbox.__testCancelScan.fetchThreadChain({ incremental: true });
     const manualRunning = env.sandbox.__testCancelScan.scanAllChats();
     pendingFetches.shift().resolve();
@@ -14397,11 +14606,142 @@ test('canceling manual refresh while queued or while running stops cleanly witho
 
     assert.equal(pendingFetches.length, 1, 'queued full scan should now be in flight');
     env.sandbox.__testCancelScan.cancelActiveOperation();
+    if (panel) {
+      const cancelBtnRunning = panel.querySelector('.zapia-manager-progress-cancel');
+      assert.equal(cancelBtnRunning.disabled, true);
+      assert.equal(cancelBtnRunning.textContent, 'Stopping…');
+    }
+
     await manualRunning;
 
     assert.equal(abortedFetches, 1, 'canceling running queued scan must abort the active HTTP request');
     assert.equal(env.sandbox.__testCancelScan.isScanRunning(), false);
-    assert.equal(env.doc.querySelectorAll('.zapia-manager-toast').length, 0);
+    assert.equal(env.doc.querySelectorAll('.zapia-manager-toast-error').length, 0);
+    const warningToasts = env.doc.querySelectorAll('.zapia-manager-toast-warning');
+    assert.ok(warningToasts.length >= 1, 'expected warning toast after canceling running scan');
+    const latestWarning = warningToasts[warningToasts.length - 1];
+    const restartBtn = latestWarning.querySelector('.zapia-manager-toast-action');
+    assert.equal(restartBtn.textContent, 'Restart scan');
+
+    // Clicking Restart scan restarts scanAllChats.
+    deferRequests = false;
+    restartBtn.dispatchEvent({ type: 'click', bubbles: true });
+    assert.equal(env.sandbox.__testCancelScan.isScanRunning(), true);
+    while (pendingFetches.length) pendingFetches.shift().resolve();
+    await new Promise((resolve) => setTimeout(resolve, 25));
+    assert.equal(env.sandbox.__testCancelScan.isScanRunning(), false);
+  } finally {
+    env.sandbox.__zapiaManager.dispose();
+  }
+});
+
+test('scanAllChats merges partial API pages on abort without dropping existing chats or setting catalogueComplete, and stays silent on dispose', async () => {
+  const sessionUrl = 'https://app.zapia.com/api/v1/threads?contact_number=1&device_id=2&user_email=a@b.c&auth_token=tok&limit=50';
+  const existingChats = [
+    { id: 'text:Existing Chat', title: 'Existing Chat', pinned: false },
+  ];
+  let page2StartedResolve = null;
+  const page2Started = new Promise((resolve) => { page2StartedResolve = resolve; });
+
+  const makeJsonResponse = (body) => ({
+    ok: true,
+    status: 200,
+    async json() { return structuredClone(body); },
+    clone() { return makeJsonResponse(body); },
+  });
+
+  let callCount = 0;
+  const env = bootUserscriptHarness(existingChats, {
+    setupDom(doc) {
+      doc.documentElement.setAttribute('lang', 'en');
+    },
+    transformSource: (source) => source.replace(
+      'installThreadListObserver();',
+      `window.__testPartialScan = {
+        scanAllChats,
+        cancelActiveOperation,
+        getKnownChats: () => knownChats.map((c) => ({ id: c.id, title: c.title, threadId: c.threadId ?? null })),
+        isCatalogueComplete: () => catalogueComplete,
+        setCatalogueComplete: (value) => { catalogueComplete = Boolean(value); },
+        hasCompleteThreadChain: () => threadListFromPages(threadPages) !== null,
+      };
+      installThreadListObserver();`,
+    ),
+    fetchImpl: (url, init = {}) => {
+      const parsed = new URL(String(url));
+      const before = parsed.searchParams.get('before');
+      callCount += 1;
+      // First fetch establishes apiSession with an incomplete page chain (has_more: true).
+      if (callCount === 1) {
+        return Promise.resolve(makeJsonResponse({
+          threads: [{ id: 't-seed', label: 'Existing Chat', created_at: '2026-01-01T00:00:00Z' }],
+          threads_pinned: [],
+          has_more: true,
+          next_cursor: 'cursor-2',
+        }));
+      }
+      if (!before) {
+        return Promise.resolve(makeJsonResponse({
+          threads: [{ id: 't-p1', label: 'Page 1 Chat', created_at: '2026-01-02T00:00:00Z' }],
+          threads_pinned: [],
+          has_more: true,
+          next_cursor: 'cursor-2',
+        }));
+      }
+      page2StartedResolve?.();
+      return new Promise((resolve, reject) => {
+        const onAbort = () => {
+          const err = new Error('Aborted');
+          err.name = 'AbortError';
+          reject(err);
+        };
+        if (init?.signal?.aborted) {
+          onAbort();
+          return;
+        }
+        init?.signal?.addEventListener('abort', onAbort, { once: true });
+      });
+    },
+  });
+
+  try {
+    await env.sandbox.fetch(sessionUrl);
+    await new Promise((resolve) => setTimeout(resolve, 15));
+    env.sandbox.__testPartialScan.setCatalogueComplete(false);
+    assert.equal(env.sandbox.__testPartialScan.isCatalogueComplete(), false);
+
+    const scanPromise = env.sandbox.__testPartialScan.scanAllChats();
+    await page2Started;
+
+    const panel = env.doc.querySelector('[data-zapia-manager-panel]');
+    env.sandbox.__testPartialScan.cancelActiveOperation();
+    assert.equal(panel.querySelector('.zapia-manager-progress-cancel').disabled, true);
+    assert.equal(
+      panel.querySelector('.zapia-manager-progress-text').textContent,
+      'Stopping scan (Scanning chats: 1 found)…',
+    );
+
+    await scanPromise;
+
+    assert.equal(env.sandbox.__testPartialScan.hasCompleteThreadChain(), false);
+    assert.equal(env.sandbox.__testPartialScan.isCatalogueComplete(), false, 'incomplete chain must not set catalogueComplete');
+    const titles = env.sandbox.__testPartialScan.getKnownChats().map((c) => c.title);
+    assert.ok(titles.includes('Existing Chat'), 'existing chats must not be dropped on partial scan abort');
+    assert.ok(titles.includes('Page 1 Chat'), 'observed partial page threads must be merged into knownChats');
+
+    const warningToast = env.doc.querySelector('.zapia-manager-toast-warning');
+    assert.ok(warningToast, 'expected warning toast on partial scan abort');
+    assert.ok(
+      warningToast.textContent.includes('Chat scan canceled after finding 1 chat. The chat list may be incomplete.'),
+      `unexpected toast text: ${warningToast.textContent}`,
+    );
+
+    // Script disposal during an active scan must not emit any toast.
+    const scan2 = env.sandbox.__testPartialScan.scanAllChats();
+    await new Promise((resolve) => setTimeout(resolve, 15));
+    env.sandbox.__zapiaManager.dispose();
+    await scan2;
+    assert.equal(env.doc.querySelectorAll('.zapia-manager-toast-warning').length, 0);
   } finally {
     env.sandbox.__zapiaManager.dispose();
   }
