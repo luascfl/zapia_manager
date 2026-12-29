@@ -1092,15 +1092,6 @@ test('parseReplyStatus reads Zapia pending records, including double-encoded JSO
   assert.equal(manager.parseReplyStatus(undefined), false);
 });
 
-test('titleFromCacheText picks the longest known title found in a cache record', () => {
-  const titles = ['asd', 'Preparar apresentação de prospecção', 'Teste de conversa', ''];
-  assert.equal(manager.titleFromCacheText('\u0001..ape@x..Teste de conversa..\u0000', titles), 'Teste de conversa');
-  // a short title that is only a substring of a longer one must not win
-  assert.equal(manager.titleFromCacheText('x Preparar apresentação de prospecção asd', titles), 'Preparar apresentação de prospecção');
-  assert.equal(manager.titleFromCacheText('nothing here', titles), null);
-  assert.equal(manager.titleFromCacheText('anything', []), null);
-});
-
 test('createCandidateTitleMatcher preserves overlapping, equal-length tie-breaking, UTF-8, invalid binary bytes, and fallback semantics', () => {
   const encoder = new TextEncoder();
 
@@ -1112,17 +1103,12 @@ test('createCandidateTitleMatcher preserves overlapping, equal-length tie-breaki
   assert.equal(overlapMatcher.matchBytes(encoder.encode('xxabcyy')), 'abc');
   assert.equal(overlapMatcher.matchBytes(encoder.encode('xxbcdyy')), 'bcd');
   assert.equal(overlapMatcher.matchBytes(encoder.encode('xxab--bcdyy')), 'bcd');
-  assert.equal(manager.titleFromCacheText('xxab--bcdyy', overlapTitles, { matcher: overlapMatcher }), 'bcd');
 
   // 2. Equal-length tie-breaking follows candidate order, even if a later candidate appears earlier in the blob
   const tieTitles = ['Alpha', 'Bravo', 'Gamma'];
   const tieMatcher = manager.createCandidateTitleMatcher(tieTitles);
   assert.equal(tieMatcher.matchBytes(encoder.encode('Gamma ... Bravo ... Alpha')), 'Alpha');
   assert.equal(tieMatcher.matchBytes(encoder.encode('Gamma ... Bravo')), 'Bravo');
-  assert.equal(
-    manager.titleFromCacheText('Gamma ... Bravo ... Alpha', tieTitles, { matcher: tieMatcher }),
-    manager.titleFromCacheText('Gamma ... Bravo ... Alpha', tieTitles),
-  );
 
   // 3. Multi-byte UTF-8 (accented Portuguese + 4-byte emoji) adjacent to arbitrary invalid binary bytes
   const utf8Titles = ['ação', 'Ação rápida', 'Épico', 'Projeto 🚀 lançamento'];
@@ -1168,7 +1154,6 @@ test('createCandidateTitleMatcher preserves overlapping, equal-length tie-breaki
   const noEncoderMatcher = manager.createCandidateTitleMatcher(utf8Titles, { encoder: null });
   assert.equal(noEncoderMatcher.usesByteMatcher, false);
   assert.equal(noEncoderMatcher.matchBytes(blobAccented), 'Ação rápida');
-  assert.equal(manager.titleFromCacheText('...Épico...', utf8Titles, { matcher: noEncoderMatcher }), 'Épico');
 
   // 5. Fallback when a candidate title contains U+FFFD (must match invalid bytes decoded as U+FFFD)
   const replacementTitles = ['ok', 'Bad \uFFFD title'];
@@ -1185,7 +1170,6 @@ test('createCandidateTitleMatcher preserves overlapping, equal-length tie-breaki
   const emptyMatcher = manager.createCandidateTitleMatcher(['', 'a']);
   assert.deepEqual(emptyMatcher.titles, []);
   assert.equal(emptyMatcher.matchBytes(encoder.encode('anything')), null);
-  assert.equal(manager.titleFromCacheText('anything', [], { matcher: emptyMatcher }), null);
 });
 
 test('reconcileChatList gives every server thread its own entry and keeps same-titled chats apart', () => {
@@ -2294,12 +2278,19 @@ test('readStaleThreadTitles cached byte matcher scales linearly O(S * B) and out
   const matcher = manager.createCandidateTitleMatcher(prepared, { prepared: true });
   assert.equal(matcher.usesByteMatcher, true);
 
-  // Legacy baseline: TextDecoder.decode(bytes) + linear titleFromCacheText(text, prepared, { sorted: true })
+  // Legacy baseline: TextDecoder.decode(bytes) + linear scan over prepared candidate titles
+  const linearMatchTitle = (text, titles) => {
+    if (!text) return null;
+    for (const title of titles) {
+      if (title && title.length >= 2 && text.includes(title)) return title;
+    }
+    return null;
+  };
   const decoder = new TextDecoder('utf-8');
   const legacyStart = performance.now();
   const legacyResults = ids.map((id) => {
     const bytes = entries.get(id);
-    return { id, title: manager.titleFromCacheText(decoder.decode(bytes), prepared, { sorted: true }) };
+    return { id, title: linearMatchTitle(decoder.decode(bytes), prepared) };
   });
   const legacyMs = performance.now() - legacyStart;
 
@@ -2392,7 +2383,7 @@ test('purgeStaleThreads slices stale IDs to 12 before IndexedDB reads while pres
       reloadCount += 1;
     };
 
-    // Seed an active thread page and candidate titles so titleFromCacheText can match preview blobs.
+    // Seed an active thread page and candidate titles so readStaleThreadTitles can match preview blobs.
     api.addRetainedTitles(staleIds.map((_, i) => `Known Chat ${String(i).padStart(2, '0')}`));
     api.recordThreadsPages([
       {

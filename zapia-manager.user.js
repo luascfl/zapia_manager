@@ -5060,7 +5060,6 @@
     isRecentUntitledThread,
     untitledPageCursors,
     threadListSignature,
-    titleFromCacheText,
     prepareCandidateTitles,
     createCandidateTitleMatcher,
     createVisibilityPoller,
@@ -13232,7 +13231,6 @@
         titles: known,
         usesByteMatcher: false,
         matchBytes() { return null; },
-        matchText() { return null; },
       };
     }
 
@@ -13256,7 +13254,6 @@
           const decoder = UTF8_DECODER ?? new TextDecoder('utf-8');
           return matchTextFallback(decoder.decode(view));
         },
-        matchText: matchTextFallback,
       };
     }
 
@@ -13308,7 +13305,6 @@
         titles: [],
         usesByteMatcher: false,
         matchBytes() { return null; },
-        matchText() { return null; },
       };
     }
 
@@ -13421,29 +13417,7 @@
       titles: known,
       usesByteMatcher: true,
       matchBytes,
-      matchText(text) {
-        if (!text) return null;
-        return matchBytes(encoder.encode(text));
-      },
     };
-  }
-
-  // The sidebar draws chat titles from the same cache record, so the title of a stale chat
-  // appears as text inside its raw bytes. The longest known title found there wins.
-  function titleFromCacheText(text, titles, { sorted = false, matcher = null } = {}) {
-    if (!text) return null;
-    if (matcher) return matcher.matchText(text);
-    if (sorted) {
-      for (const title of titles) {
-        if (title && title.length >= 2 && text.includes(title)) return title;
-      }
-      return null;
-    }
-    let best = null;
-    for (const title of titles) {
-      if (title && title.length >= 2 && text.includes(title) && (!best || title.length > best.length)) best = title;
-    }
-    return best;
   }
 
   async function readStaleThreadTitles(db, ids, candidateTitles, {
