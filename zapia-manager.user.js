@@ -3707,6 +3707,10 @@
     }
     let toastContainer = null;
     let toastControls = null;
+    let toastOverflowButton = null;
+    let toastDismissAllButton = null;
+    let toastControlsFocused = false;
+    let toastControlsHovered = false;
     let toastStack = null;
     let drawerElement = null;
     let drawerTrigger = null;
@@ -3826,37 +3830,109 @@
 
       const showControls = overflowCount > 0 || visibleRecords.length >= 2;
       if (showControls) {
+        const overflowLabel = overflowCount > 0
+          ? tr('notifications.overflowMore', { count: overflowCount }, loc)
+          : tr('notifications.openHistory', {}, loc);
+        const overflowTooltip = tr('notifications.openHistoryTooltip', {}, loc);
+        const dismissAllLabel = tr('notifications.dismissAll', {}, loc);
+        const dismissAllTooltip = tr('notifications.dismissAllTooltip', {}, loc);
+
         if (!toastControls) {
           toastControls = doc.createElement('div');
           toastControls.className = 'zapia-manager-toast-controls';
           toastControls.dataset.zapiaManagerControl = 'true';
+          attachToastControlsInteractions(toastControls);
+          toastOverflowButton = makeButton(
+            overflowLabel,
+            overflowTooltip,
+            () => openDrawer({ focusOnOpen: true, trigger: toastOverflowButton }),
+          );
+          toastOverflowButton.classList.add('zapia-manager-toast-overflow');
+          toastDismissAllButton = makeButton(
+            dismissAllLabel,
+            dismissAllTooltip,
+            dismissAll,
+          );
+          toastDismissAllButton.classList.add('zapia-manager-toast-dismiss-all');
+          toastControls.append(toastOverflowButton, toastDismissAllButton);
+        } else {
+          updateToastControlButton(toastOverflowButton, overflowLabel, overflowTooltip);
+          updateToastControlButton(toastDismissAllButton, dismissAllLabel, dismissAllTooltip);
         }
-        const overflowLabel = overflowCount > 0
-          ? tr('notifications.overflowMore', { count: overflowCount }, loc)
-          : tr('notifications.openHistory', {}, loc);
-        const overflowBtn = makeButton(
-          overflowLabel,
-          tr('notifications.openHistoryTooltip', {}, loc),
-          () => openDrawer({ focusOnOpen: true, trigger: overflowBtn }),
-        );
-        overflowBtn.classList.add('zapia-manager-toast-overflow');
-        const dismissAllBtn = makeButton(
-          tr('notifications.dismissAll', {}, loc),
-          tr('notifications.dismissAllTooltip', {}, loc),
-          dismissAll,
-        );
-        dismissAllBtn.classList.add('zapia-manager-toast-dismiss-all');
-        toastControls.replaceChildren(overflowBtn, dismissAllBtn);
         if (toastContainer.children[0] !== toastControls || toastContainer.children[1] !== toastStack) {
+          const previousActive = doc.activeElement;
           toastContainer.replaceChildren(toastControls, toastStack);
+          if (
+            previousActive
+            && typeof toastContainer.contains === 'function'
+            && toastContainer.contains(previousActive)
+            && doc.activeElement !== previousActive
+          ) {
+            previousActive.focus?.();
+          }
         }
       } else {
+        const focusWasInControls = Boolean(toastControls && isFocusInside(toastControls));
+        const hadControlsInteraction = toastControlsFocused || toastControlsHovered;
+        toastControlsFocused = false;
+        toastControlsHovered = false;
         if (toastControls?.isConnected) toastControls.remove();
         toastControls = null;
+        toastOverflowButton = null;
+        toastDismissAllButton = null;
         if (toastContainer.children.length !== 1 || toastContainer.children[0] !== toastStack) {
+          const previousActive = doc.activeElement;
           toastContainer.replaceChildren(toastStack);
+          if (
+            previousActive
+            && typeof toastContainer.contains === 'function'
+            && toastContainer.contains(previousActive)
+            && doc.activeElement !== previousActive
+          ) {
+            previousActive.focus?.();
+          }
+        }
+        if (hadControlsInteraction) {
+          syncAllToastTimers();
+        }
+        if (focusWasInControls && !drawerOpen) {
+          if (!focusIfAvailable(toastStack.children[0] ?? null, doc)) {
+            if (!focusIfAvailable(findPanelFallbackControl(), doc)) {
+              focusIfAvailable(doc.querySelector?.('.zapia-manager-settings-trigger'), doc);
+            }
+          }
         }
       }
+    }
+
+    function updateToastControlButton(button, label, tooltip) {
+      if (!button) return;
+      button.textContent = label;
+      setButtonTooltip(button, tooltip);
+      if (button.hasAttribute?.('aria-label')) {
+        button.setAttribute('aria-label', tooltip);
+      }
+    }
+
+    function attachToastControlsInteractions(controls) {
+      controls.addEventListener('pointerenter', () => {
+        toastControlsHovered = true;
+        syncAllToastTimers();
+      });
+      controls.addEventListener('pointerleave', () => {
+        toastControlsHovered = false;
+        syncAllToastTimers();
+      });
+      controls.addEventListener('focusin', () => {
+        toastControlsFocused = true;
+        syncAllToastTimers();
+      });
+      controls.addEventListener('focusout', (event) => {
+        const nextTarget = event?.relatedTarget;
+        if (nextTarget && typeof controls.contains === 'function' && controls.contains(nextTarget)) return;
+        toastControlsFocused = false;
+        syncAllToastTimers();
+      });
     }
 
     function announce(message, meta) {
@@ -3981,6 +4057,28 @@
       );
     }
 
+    function shouldPauseNoticeTimer(record) {
+      if (!record) return false;
+      if (record.hovered || record.focused) return true;
+      return record.variant !== 'copy-feedback' && (toastControlsHovered || toastControlsFocused);
+    }
+
+    function syncNoticeTimerPauseState(record) {
+      if (!record?.timer) return;
+      if (shouldPauseNoticeTimer(record)) {
+        record.timer.pause();
+      } else {
+        record.timer.resume();
+      }
+    }
+
+    function syncAllToastTimers() {
+      for (const record of activeNotices.values()) {
+        if (record.variant === 'copy-feedback') continue;
+        syncNoticeTimerPauseState(record);
+      }
+    }
+
     function startNoticeTimer(record) {
       if (!canAutoHideRecord(record)) return;
       record.timer?.cancel();
@@ -3989,30 +4087,28 @@
         record.durationMs,
         { setTimeout: setTimeoutFn, clearTimeout: clearTimeoutFn, now },
       );
-      if (record.hovered || record.focused) {
-        record.timer.pause();
-      }
+      syncNoticeTimerPauseState(record);
     }
 
     function attachNoticeInteractions(record) {
       const { element, id } = record;
       element.addEventListener('pointerenter', () => {
         record.hovered = true;
-        record.timer?.pause();
+        syncNoticeTimerPauseState(record);
       });
       element.addEventListener('pointerleave', () => {
         record.hovered = false;
-        if (!record.focused) record.timer?.resume();
+        syncNoticeTimerPauseState(record);
       });
       element.addEventListener('focusin', () => {
         record.focused = true;
-        record.timer?.pause();
+        syncNoticeTimerPauseState(record);
       });
       element.addEventListener('focusout', (event) => {
         const nextTarget = event?.relatedTarget;
         if (nextTarget && typeof element.contains === 'function' && element.contains(nextTarget)) return;
         record.focused = false;
-        if (!record.hovered) record.timer?.resume();
+        syncNoticeTimerPauseState(record);
       });
       element.addEventListener('keydown', (event) => {
         if (event.key !== 'Escape') return;
@@ -4538,6 +4634,10 @@
       drawerElement = null;
       toastControls?.remove();
       toastControls = null;
+      toastOverflowButton = null;
+      toastDismissAllButton = null;
+      toastControlsFocused = false;
+      toastControlsHovered = false;
       toastContainer?.remove();
       toastContainer = null;
       toastStack?.remove();

@@ -4895,26 +4895,26 @@ test('notification drawer supports Close button, outside-click and Escape dismis
   assert.equal(doc.listenerCount('pointerdown'), 0);
   assert.equal(doc.listenerCount('keydown'), 0);
 
-  // 3. Re-open from overflow trigger; a background toast recreates toastControls/overflowBtn,
-  //    and Escape still restores focus to the live recreated .zapia-manager-toast-overflow button
+  // 3. Re-open from overflow trigger; a background toast updates toastControls/overflowBtn in place,
+  //    keeping the button connected so Escape restores focus to the same live overflow button
   const currentOverflow = center.getRegions().toastControls.querySelector('.zapia-manager-toast-overflow');
   currentOverflow.focus();
   currentOverflow.click();
   assert.equal(center.getState().drawerOpen, true);
   center.notify('Another update arrived.', 'info');
-  const recreatedOverflow = center.getRegions().toastControls.querySelector('.zapia-manager-toast-overflow');
-  assert.notEqual(recreatedOverflow, currentOverflow);
-  assert.equal(currentOverflow.isConnected, false);
+  const updatedOverflow = center.getRegions().toastControls.querySelector('.zapia-manager-toast-overflow');
+  assert.equal(updatedOverflow, currentOverflow);
+  assert.equal(currentOverflow.isConnected, true);
   doc.dispatch('keydown', { key: 'Escape' });
   assert.equal(center.getState().drawerOpen, false);
-  assert.equal(doc.activeElement, recreatedOverflow);
+  assert.equal(doc.activeElement, currentOverflow);
   assert.equal(doc.listenerCount('pointerdown'), 0);
   assert.equal(doc.listenerCount('keydown'), 0);
 
   // 4. Re-open and click Clear -> empties history AND dismisses active toast cards and copy pills,
   //    retaining focus inside the drawer; closing then falls back to the panel control
-  recreatedOverflow.focus();
-  recreatedOverflow.click();
+  updatedOverflow.focus();
+  updatedOverflow.click();
   const clearBtn = center.getRegions().drawerElement.findAll(
     (el) => el.classList.contains('zapia-manager-drawer-clear'),
   )[0];
@@ -4962,16 +4962,17 @@ test('closeDrawer restores focus to connected overflow opener or falls back to s
   overflowBtn.click();
   assert.equal(center.getState().drawerOpen, true);
 
-  // Trigger another notice while drawer is open so syncToastStack replaces overflowBtn in DOM
+  // Trigger another notice while drawer is open; syncToastStack keeps overflowBtn mounted in place
   center.notify('Third warning.', 'warning');
   const refreshedOverflowBtn = center.getRegions().toastControls.querySelector('.zapia-manager-toast-overflow');
   assert.ok(refreshedOverflowBtn);
-  assert.notEqual(refreshedOverflowBtn, overflowBtn);
+  assert.equal(refreshedOverflowBtn, overflowBtn);
+  assert.equal(overflowBtn.isConnected, true);
 
   const closeBtn = center.getRegions().drawerElement.querySelector('.zapia-manager-drawer-close');
   closeBtn.click();
   assert.equal(center.getState().drawerOpen, false);
-  assert.equal(doc.activeElement, refreshedOverflowBtn);
+  assert.equal(doc.activeElement, overflowBtn);
 
   // Re-open via overflow button, click Clear (which removes toastControls/overflowBtn), then press Escape -> falls back to settings trigger
   refreshedOverflowBtn.click();
@@ -4982,6 +4983,191 @@ test('closeDrawer restores focus to connected overflow opener or falls back to s
 
   doc.dispatch('keydown', { key: 'Escape' });
   assert.equal(center.getState().drawerOpen, false);
+  assert.equal(doc.activeElement, settingsBtn);
+
+  center.dispose();
+});
+
+test('toastControls keeps focused buttons mounted across new toast arrivals and refreshLocale updates', () => {
+  const doc = createFakeDom();
+  const clock = createFakeClock();
+  const center = manager.createNotificationCenter({
+    doc,
+    setTimeoutFn: clock.setTimeout,
+    clearTimeoutFn: clock.clearTimeout,
+    now: clock.now,
+  });
+
+  center.mount();
+  center.notify('First notice.', 'warning');
+  center.notify('Second notice.', 'warning');
+
+  const { toastControls } = center.getRegions();
+  const overflowBtn = toastControls.querySelector('.zapia-manager-toast-overflow');
+  const dismissAllBtn = toastControls.querySelector('.zapia-manager-toast-dismiss-all');
+  assert.ok(overflowBtn);
+  assert.ok(dismissAllBtn);
+
+  // Focus overflow button and post more toasts to trigger overflow label update in place
+  overflowBtn.focus();
+  assert.equal(doc.activeElement, overflowBtn);
+  center.notify('Third notice.', 'warning');
+  center.notify('Fourth notice.', 'warning');
+
+  assert.equal(center.getRegions().toastControls, toastControls);
+  assert.equal(toastControls.querySelector('.zapia-manager-toast-overflow'), overflowBtn);
+  assert.equal(toastControls.querySelector('.zapia-manager-toast-dismiss-all'), dismissAllBtn);
+  assert.equal(overflowBtn.isConnected, true);
+  assert.equal(doc.activeElement, overflowBtn);
+  assert.ok(overflowBtn.textContent.includes('+1'));
+
+  // Refresh locale while dismissAllBtn holds focus -> buttons stay mounted and localized in place
+  dismissAllBtn.focus();
+  assert.equal(doc.activeElement, dismissAllBtn);
+  center.refreshLocale('pt-BR');
+
+  assert.equal(toastControls.querySelector('.zapia-manager-toast-overflow'), overflowBtn);
+  assert.equal(toastControls.querySelector('.zapia-manager-toast-dismiss-all'), dismissAllBtn);
+  assert.equal(dismissAllBtn.isConnected, true);
+  assert.equal(doc.activeElement, dismissAllBtn);
+  assert.equal(dismissAllBtn.textContent, manager.t('notifications.dismissAll', {}, 'pt-BR'));
+  assert.equal(dismissAllBtn.title, manager.t('notifications.dismissAllTooltip', {}, 'pt-BR'));
+  assert.equal(dismissAllBtn.getAttribute('aria-description'), manager.t('notifications.dismissAllTooltip', {}, 'pt-BR'));
+  assert.equal(dismissAllBtn.getAttribute('aria-label'), manager.t('notifications.dismissAllTooltip', {}, 'pt-BR'));
+  assert.equal(overflowBtn.textContent, manager.t('notifications.overflowMore', { count: 1 }, 'pt-BR'));
+  assert.equal(overflowBtn.title, manager.t('notifications.openHistoryTooltip', {}, 'pt-BR'));
+  assert.equal(overflowBtn.getAttribute('aria-label'), manager.t('notifications.openHistoryTooltip', {}, 'pt-BR'));
+
+  center.dispose();
+});
+
+test('toastControls focus and hover pause non-copy info toast timers, ignore internal focus transfers, and resume on leave', () => {
+  const doc = createFakeDom();
+  const clock = createFakeClock();
+  const center = manager.createNotificationCenter({
+    doc,
+    initialAutoHideInfo: true,
+    setTimeoutFn: clock.setTimeout,
+    clearTimeoutFn: clock.clearTimeout,
+    now: clock.now,
+  });
+
+  center.mount();
+  const id1 = center.notify('Info 1', 'info');
+  const id2 = center.notify('Info 2', 'info');
+  center.notify('Copied chat title.', 'info', {
+    variant: 'copy-feedback',
+    displayText: '✓ Copied',
+    durationMs: 1800,
+  });
+
+  const { toastControls } = center.getRegions();
+  const overflowBtn = toastControls.querySelector('.zapia-manager-toast-overflow');
+  const dismissAllBtn = toastControls.querySelector('.zapia-manager-toast-dismiss-all');
+  const copyPill = doc.body.findAll((el) => el.classList.contains('zapia-manager-chat-info-copy-feedback'))[0];
+  assert.ok(copyPill);
+
+  // Focusing overflowBtn pauses info toast timers while copy-feedback still auto-dismisses
+  overflowBtn.focus();
+  overflowBtn.dispatch('focusin');
+  clock.advance(1800);
+  assert.equal(copyPill.isConnected, false);
+  assert.equal(center.hasActiveNotice(id1), true);
+  assert.equal(center.hasActiveNotice(id2), true);
+
+  clock.advance(10_000);
+  assert.equal(center.hasActiveNotice(id1), true);
+  assert.equal(center.hasActiveNotice(id2), true);
+
+  // Newly posted info toast while toastControls is focused starts paused
+  const id3 = center.notify('Info 3', 'info');
+  clock.advance(10_000);
+  assert.equal(center.hasActiveNotice(id3), true);
+
+  // Internal focus transfer between overflowBtn and dismissAllBtn keeps timers paused
+  overflowBtn.dispatch('focusout', { relatedTarget: dismissAllBtn });
+  dismissAllBtn.focus();
+  dismissAllBtn.dispatch('focusin');
+  clock.advance(10_000);
+  assert.equal(center.hasActiveNotice(id1), true);
+  assert.equal(center.hasActiveNotice(id2), true);
+  assert.equal(center.hasActiveNotice(id3), true);
+
+  // Leaving focus resumes remaining duration (full 4000ms since paused at t=0)
+  dismissAllBtn.dispatch('focusout', { relatedTarget: null });
+  clock.advance(3999);
+  assert.equal(center.hasActiveNotice(id1), true);
+  assert.equal(center.hasActiveNotice(id2), true);
+  assert.equal(center.hasActiveNotice(id3), true);
+  clock.advance(1);
+  assert.equal(center.hasActiveNotice(id1), false);
+  assert.equal(center.hasActiveNotice(id2), false);
+  assert.equal(center.hasActiveNotice(id3), false);
+
+  // Pointer hover on toastControls also pauses and resumes non-copy info timers
+  const id4 = center.notify('Info 4', 'info');
+  const id5 = center.notify('Info 5', 'info');
+  const hoveredControls = center.getRegions().toastControls;
+  clock.advance(1000);
+  hoveredControls.dispatch('pointerenter');
+  clock.advance(10_000);
+  assert.equal(center.hasActiveNotice(id4), true);
+  assert.equal(center.hasActiveNotice(id5), true);
+
+  hoveredControls.dispatch('pointerleave');
+  clock.advance(2999);
+  assert.equal(center.hasActiveNotice(id4), true);
+  assert.equal(center.hasActiveNotice(id5), true);
+  clock.advance(1);
+  assert.equal(center.hasActiveNotice(id4), false);
+  assert.equal(center.hasActiveNotice(id5), false);
+
+  center.dispose();
+});
+
+test('toastControls unmount on 2-to-1 transition moves focus to remaining toast card and resumes its timer', () => {
+  const doc = createFakeDom();
+  const clock = createFakeClock();
+  const settingsBtn = doc.createElement('button');
+  settingsBtn.className = 'zapia-manager-settings-trigger';
+  doc.body.append(settingsBtn);
+
+  const center = manager.createNotificationCenter({
+    doc,
+    initialAutoHideInfo: true,
+    setTimeoutFn: clock.setTimeout,
+    clearTimeoutFn: clock.clearTimeout,
+    now: clock.now,
+  });
+
+  center.mount();
+  const id1 = center.notify('First info.', 'info');
+  const id2 = center.notify('Second info.', 'info');
+
+  const { toastControls, toastStack } = center.getRegions();
+  const dismissAllBtn = toastControls.querySelector('.zapia-manager-toast-dismiss-all');
+  dismissAllBtn.focus();
+  dismissAllBtn.dispatch('focusin');
+  assert.equal(doc.activeElement, dismissAllBtn);
+
+  // Dismissing one toast drops count from 2 to 1 -> toastControls unmounts,
+  // focus moves to the remaining toast card, and the remaining info toast resumes auto-hiding
+  center.dismissNotice(id1);
+  assert.equal(center.getRegions().toastControls, null);
+  assert.equal(toastStack.children.length, 1);
+  const remainingCard = toastStack.children[0];
+  assert.equal(doc.activeElement, remainingCard);
+
+  clock.advance(4000);
+  assert.equal(center.hasActiveNotice(id2), false);
+
+  // When no toast cards remain and no panel exists, unmounting toastControls falls back to .zapia-manager-settings-trigger
+  center.notify('Warn 1', 'warning');
+  center.notify('Warn 2', 'warning');
+  const overflowBtn = center.getRegions().toastControls.querySelector('.zapia-manager-toast-overflow');
+  overflowBtn.focus();
+  center.dismissAll();
+  assert.equal(center.getRegions().toastControls, null);
   assert.equal(doc.activeElement, settingsBtn);
 
   center.dispose();
