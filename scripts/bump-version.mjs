@@ -8,9 +8,20 @@ const RUNTIME_VERSION_RE = /^(\s*const\s+SCRIPT_VERSION\s*=\s*['"])([^'"]+)(['"]
 const SEMVER_RE = /^(\d+)\.(\d+)\.(\d+)$/;
 
 export function extractVersions(src) {
-  const header = src.match(/^\/\/\s*@version\s+(\S+)/m)?.[1] ?? null;
-  const runtime = src.match(/^\s*const\s+SCRIPT_VERSION\s*=\s*['"]([^'"]+)['"]\s*;?/m)?.[1] ?? null;
+  const header = src.match(HEADER_VERSION_RE)?.[2] ?? null;
+  const runtime = src.match(RUNTIME_VERSION_RE)?.[2] ?? null;
   return { header, runtime };
+}
+
+export function validateUserscriptVersions(src) {
+  const { header, runtime } = extractVersions(src);
+  if (!header || !runtime) {
+    throw new Error('Failed to extract @version or SCRIPT_VERSION from userscript source');
+  }
+  if (header !== runtime) {
+    throw new Error(`Version mismatch: @version (${header}) !== SCRIPT_VERSION (${runtime})`);
+  }
+  return { header, runtime, version: header };
 }
 
 export function incrementPatchVersion(version) {
@@ -23,13 +34,7 @@ export function incrementPatchVersion(version) {
 }
 
 export function bumpUserscriptSource(src) {
-  const { header, runtime } = extractVersions(src);
-  if (!header || !runtime) {
-    throw new Error('Failed to extract @version or SCRIPT_VERSION from userscript source');
-  }
-  if (header !== runtime) {
-    throw new Error(`Version mismatch: @version (${header}) !== SCRIPT_VERSION (${runtime})`);
-  }
+  const { header } = validateUserscriptVersions(src);
 
   const nextVersion = incrementPatchVersion(header);
   const updated = src
