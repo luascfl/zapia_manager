@@ -12487,7 +12487,8 @@ test('cooperative batch cancellation aborts between chats, preserves remaining s
     assert.equal(hooks.getState().batchAborted, true);
     assert.equal(progressBanner.hidden, false);
     assert.equal(progressText.textContent, 'Stopping after current chat (Prefixing 1/4)…');
-    assert.equal(progressCancel.disabled, true);
+    assert.equal(progressCancel.disabled, false);
+    assert.equal(progressCancel.getAttribute('aria-disabled'), 'true');
     assert.equal(progressCancel.textContent, 'Stopping…');
     // Controls remain locked until active chat finishes.
     assert.equal(refreshBtn.disabled, true);
@@ -12527,6 +12528,135 @@ test('cooperative batch cancellation aborts between chats, preserves remaining s
     assert.equal(hooks.getState().chatActionDepth, 0);
   } finally {
     if (env.sandbox.__batchCancelTest.getState().chatActionDepth === 0) {
+      env.sandbox.__zapiaManager.dispose();
+    }
+  }
+});
+
+test('batch cancellation keeps focus on progressCancel with aria-disabled and restores focus inside panel after completion', async () => {
+  const chats = [
+    { id: 'c1', threadId: 't1', title: 'Alpha', pinned: false },
+    { id: 'c2', threadId: 't2', title: 'Beta', pinned: false },
+  ];
+  const env = bootUserscriptHarness(chats, {
+    setupDom: (doc) => { doc.documentElement.lang = 'en-US'; },
+    transformSource: (source) => source.replace(
+      'window.__zapiaManager = Object.freeze({',
+      `window.__batchCancelFocusTest = {
+        runBatchAction,
+        cancelActiveOperation,
+        updateBatchProgress,
+        syncProgressBanner,
+        selectedChatIds,
+        getShell: () => panelShell,
+        getPreferences: () => preferences,
+        setBatchProgress: (value) => { batchProgress = value; },
+        getState: () => ({
+          chatActionDepth,
+          batchAborted: Boolean(batchAbortController?.signal.aborted),
+        }),
+      };
+      window.__zapiaManager = Object.freeze({`,
+    ),
+  });
+
+  try {
+    const hooks = env.sandbox.__batchCancelFocusTest;
+    const panel = env.doc.querySelector('[data-zapia-manager-panel]');
+    assert.ok(panel);
+
+    // Verify MockElement simulates browser blur on native disabled and hidden so this test guards against regressions.
+    const probeBtn = env.doc.createElement('button');
+    env.doc.body.append(probeBtn);
+    probeBtn.focus();
+    assert.equal(env.doc.activeElement, probeBtn);
+    probeBtn.disabled = true;
+    assert.equal(env.doc.activeElement, env.doc.body);
+    probeBtn.disabled = false;
+    probeBtn.focus();
+    assert.equal(env.doc.activeElement, probeBtn);
+    probeBtn.hidden = true;
+    assert.equal(env.doc.activeElement, env.doc.body);
+    probeBtn.remove();
+
+    hooks.selectedChatIds.add('c1');
+    hooks.selectedChatIds.add('c2');
+
+    let releaseFirstChat = null;
+    const firstChatStarted = new Promise((resolve) => { releaseFirstChat = resolve; });
+    let finishFirstChat = null;
+
+    const batchPromise = hooks.runBatchAction('Prefixing', 'Prefixed', async (id) => {
+      if (id === 'c1') {
+        releaseFirstChat();
+        await new Promise((resolve) => { finishFirstChat = resolve; });
+      }
+    });
+
+    await firstChatStarted;
+
+    const progressBanner = panel.querySelector('.zapia-manager-progress-banner');
+    const progressCancel = panel.querySelector('.zapia-manager-progress-cancel');
+    assert.equal(progressBanner.hidden, false);
+    assert.equal(progressCancel.disabled, false);
+    assert.equal(progressCancel.getAttribute('aria-disabled'), null);
+
+    // Focus Cancel and activate it while chat 1 is running.
+    progressCancel.focus();
+    assert.equal(env.doc.activeElement, progressCancel);
+
+    progressCancel.click();
+
+    assert.equal(hooks.getState().batchAborted, true);
+    assert.equal(progressCancel.disabled, false);
+    assert.equal(progressCancel.getAttribute('aria-disabled'), 'true');
+    assert.equal(progressCancel.textContent, 'Stopping…');
+    assert.equal(env.doc.activeElement, progressCancel, 'Focus must remain on progressCancel while stopping');
+    assert.equal(panel.contains(env.doc.activeElement), true);
+
+    // Duplicate clicks while aria-disabled="true" and direct cancelActiveOperation() calls are safe no-ops.
+    const bannerKeyBeforeDuplicate = hooks.getShell().lastBannerKey;
+    progressCancel.click();
+    hooks.cancelActiveOperation();
+    assert.equal(hooks.getShell().lastBannerKey, bannerKeyBeforeDuplicate);
+    assert.equal(env.doc.activeElement, progressCancel);
+
+    // Finish active chat; banner hides and renderManagerPanel restores focus inside the panel.
+    finishFirstChat();
+    await batchPromise;
+
+    assert.equal(progressBanner.hidden, true);
+    assert.equal(progressCancel.disabled, false);
+    assert.equal(progressCancel.getAttribute('aria-disabled'), null);
+    assert.notEqual(env.doc.activeElement, env.doc.body, 'Focus must not drop to document.body after batch finishes');
+    assert.equal(panel.contains(env.doc.activeElement), true, 'Focus must return inside the manager panel');
+
+    // Direct banner hide outside renderManagerPanel (via updateBatchProgress) also restores focus inside the panel.
+    hooks.setBatchProgress('Prefixing 1/2');
+    hooks.updateBatchProgress();
+    assert.equal(progressBanner.hidden, false);
+    progressCancel.focus();
+    assert.equal(env.doc.activeElement, progressCancel);
+
+    hooks.setBatchProgress('');
+    hooks.updateBatchProgress();
+    assert.equal(progressBanner.hidden, true);
+    assert.notEqual(env.doc.activeElement, env.doc.body);
+    assert.equal(panel.contains(env.doc.activeElement), true);
+
+    // When minimized, direct banner hide falls back to the minimize/expand trigger.
+    hooks.setBatchProgress('Prefixing 1/2');
+    hooks.updateBatchProgress();
+    progressCancel.focus();
+    assert.equal(env.doc.activeElement, progressCancel);
+
+    hooks.getPreferences().panel.minimized = true;
+    hooks.setBatchProgress('');
+    hooks.updateBatchProgress();
+    assert.equal(progressBanner.hidden, true);
+    assert.equal(env.doc.activeElement, hooks.getShell().minimizeBtn);
+  } finally {
+    if (env.sandbox.__batchCancelFocusTest.getState().chatActionDepth === 0) {
       env.sandbox.__zapiaManager.dispose();
     }
   }
@@ -14550,12 +14680,15 @@ test('all 9 persistent sidebar buttons synchronize title and aria-description ac
       assert.equal(shell.progressCancel.getAttribute('aria-description'), dict['batch.cancelTooltip']);
 
       hooks.cancelActiveOperation();
-      assert.equal(shell.progressCancel.disabled, true);
+      assert.equal(shell.progressCancel.disabled, false);
+      assert.equal(shell.progressCancel.getAttribute('aria-disabled'), 'true');
       assert.equal(shell.progressCancel.title, dict['batch.stoppingTooltip']);
       assert.equal(shell.progressCancel.getAttribute('aria-description'), dict['batch.stoppingTooltip']);
 
       finishFirst();
       await batchPromise;
+      assert.equal(shell.progressCancel.disabled, false);
+      assert.equal(shell.progressCancel.getAttribute('aria-disabled'), null);
     };
 
     // Initial en boot

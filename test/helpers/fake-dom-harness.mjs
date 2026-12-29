@@ -449,7 +449,8 @@ export class MockElement extends MockNode {
     this.listeners = this._listeners;
     this.value = '';
     this.checked = false;
-    this.disabled = false;
+    this._disabled = false;
+    this._hidden = false;
     this.type = '';
     this.title = '';
     this.id = '';
@@ -528,6 +529,42 @@ export class MockElement extends MockNode {
     this._textContent = String(value ?? '');
   }
 
+  get disabled() {
+    return this._disabled;
+  }
+
+  set disabled(value) {
+    const next = Boolean(value);
+    this._disabled = next;
+    if (next && this.ownerDocument && this.ownerDocument.activeElement === this) {
+      this.focused = false;
+      this.ownerDocument.activeElement = this.ownerDocument.body ?? null;
+    }
+  }
+
+  get hidden() {
+    return this._hidden;
+  }
+
+  set hidden(value) {
+    const next = Boolean(value);
+    this._hidden = next;
+    if (next) {
+      this.attributes.set('hidden', '');
+    } else {
+      this.attributes.delete('hidden');
+    }
+    if (
+      next
+      && this.ownerDocument
+      && this.ownerDocument.activeElement
+      && this.contains(this.ownerDocument.activeElement)
+    ) {
+      this.ownerDocument.activeElement.focused = false;
+      this.ownerDocument.activeElement = this.ownerDocument.body ?? null;
+    }
+  }
+
   setAttribute(name, value) {
     const str = String(value);
     this.attributes.set(name, str);
@@ -535,6 +572,7 @@ export class MockElement extends MockNode {
     if (name === 'class') this.classList._sync(str);
     if (name === 'title') this.title = str;
     if (name === 'open') this.open = true;
+    if (name === 'hidden') this.hidden = true;
   }
 
   getAttribute(name) {
@@ -551,6 +589,7 @@ export class MockElement extends MockNode {
     if (name === 'class') this.classList._sync('');
     if (name === 'title') this.title = '';
     if (name === 'open') this.open = false;
+    if (name === 'hidden') this._hidden = false;
   }
 
   hasAttribute(name) {
@@ -777,7 +816,7 @@ export class MockElement extends MockNode {
   }
 
   focus(options) {
-    if (this.disabled) return;
+    if (this.disabled || this.hidden || this.closest?.('[hidden]')) return;
     this._hooks?.onFocus?.(this, options);
     this.focused = true;
     this.focusCount += 1;

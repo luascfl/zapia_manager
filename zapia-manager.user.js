@@ -3003,6 +3003,7 @@
       element.addEventListener('click', async (event) => {
         event.preventDefault();
         event.stopPropagation();
+        if (element.getAttribute?.('aria-disabled') === 'true') return;
 
         try {
           await handler();
@@ -4633,7 +4634,7 @@
       .zapia-manager-progress-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; min-inline-size: 0; }
       .zapia-manager-progress-text { flex: 1 1 auto; min-inline-size: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 500; }
       .zapia-manager-progress-cancel { flex: 0 0 auto; min-block-size: 22px; padding: 2px 8px; border-radius: 5px; border: 1px solid var(--zm-border-control); background: #181919; color: #cbd4dc; font-size: 11px; line-height: 1.2; }
-      .zapia-manager-progress-cancel:hover:not(:disabled) { background: #262b2b; color: #f2f3f3; border-color: var(--zm-border-hover, var(--zm-border-control)); }
+      .zapia-manager-progress-cancel:hover:not(:disabled):not([aria-disabled="true"]) { background: #262b2b; color: #f2f3f3; border-color: var(--zm-border-hover, var(--zm-border-control)); }
       .zapia-manager-progress-track { inline-size: 100%; block-size: 3px; border-radius: 999px; background: #293635; overflow: hidden; }
       .zapia-manager-progress-bar { block-size: 100%; inline-size: 40%; border-radius: 999px; background: #14b8a6; transition: width 160ms ease; }
       .zapia-manager-progress-bar.is-indeterminate { inline-size: 42%; animation: zapia-manager-progress-slide 1.2s ease-in-out infinite; }
@@ -4641,8 +4642,8 @@
       @media (prefers-reduced-motion: reduce) { .zapia-manager-progress-bar.is-indeterminate { animation: none; } }
       @keyframes zapia-manager-progress-slide { 0% { transform: translateX(-100%); } 100% { transform: translateX(260%); } }
       .zapia-manager-button { border: 1px solid var(--zm-border-control); border-radius: 6px; background: transparent; color: inherit; cursor: pointer; font: inherit; min-block-size: 28px; padding: 4px 7px; pointer-events: auto !important; }
-      .zapia-manager-button:hover:not(:disabled) { background: var(--zm-surface-hover); }
-      .zapia-manager-button:disabled { opacity: .45; cursor: default; }
+      .zapia-manager-button:hover:not(:disabled):not([aria-disabled="true"]) { background: var(--zm-surface-hover); }
+      .zapia-manager-button:disabled, .zapia-manager-button[aria-disabled="true"] { opacity: .45; cursor: default; }
       .zapia-manager-settings-trigger, .zapia-manager-minimize-trigger { display: inline-flex; align-items: center; justify-content: center; border: 0; font-size: 13px; color: #b3baba; padding: 0; inline-size: 24px; block-size: 24px; min-inline-size: 24px; min-block-size: 24px; line-height: 1; }
       .zapia-manager-filter-chips { display: flex; flex-wrap: wrap; align-items: center; gap: 5px; min-inline-size: 0; }
       .zapia-manager-filter-unread-group { display: inline-flex; align-items: center; gap: 5px; max-inline-size: 100%; }
@@ -9087,6 +9088,7 @@
       return;
     }
     if (batchAbortController) {
+      if (batchAbortController.signal.aborted) return;
       batchAbortController.abort();
       updateBatchProgress();
     }
@@ -10425,7 +10427,7 @@
     flushFragment(cursor);
   }
 
-  function syncProgressBanner(shell) {
+  function syncProgressBanner(shell, { restoreFocus = true } = {}) {
     if (!shell?.progressBanner) return;
     const locale = activeLocale();
     const batchCanceling = Boolean(batchAbortController?.signal.aborted && !lifetime.signal.aborted);
@@ -10448,13 +10450,34 @@
     const bannerKey = `${banner.visible}|${banner.text}|${banner.cancelable}|${cancelDisabled}|${cancelLabel}|${banner.indeterminate}|${banner.percent ?? ''}|${locale}`;
     if (shell.lastBannerKey === bannerKey) return;
     shell.lastBannerKey = bannerKey;
+
+    const panel = shell.panel;
+    const activeElement = typeof document !== 'undefined' ? document.activeElement : null;
+    const hidingBanner = !banner.visible;
+    const hidingCancel = banner.visible && !banner.cancelable;
+    const hidingFocusedElement = Boolean(
+      restoreFocus
+      && panel
+      && activeElement
+      && (
+        (hidingBanner && shell.progressBanner.contains(activeElement))
+        || (hidingCancel && shell.progressCancel.contains(activeElement))
+      ),
+    );
+    const capturedFocus = hidingFocusedElement ? captureFocusSnapshot(panel, activeElement) : null;
+
     shell.progressBanner.hidden = !banner.visible;
     if (banner.visible) {
       if (shell.progressText.textContent !== banner.text) {
         shell.progressText.textContent = banner.text;
       }
       shell.progressCancel.hidden = !banner.cancelable;
-      shell.progressCancel.disabled = cancelDisabled;
+      shell.progressCancel.disabled = false;
+      if (cancelDisabled) {
+        shell.progressCancel.setAttribute('aria-disabled', 'true');
+      } else {
+        shell.progressCancel.removeAttribute('aria-disabled');
+      }
       if (shell.progressCancel.textContent !== cancelLabel) {
         shell.progressCancel.textContent = cancelLabel;
       }
@@ -10463,6 +10486,13 @@
       }
       shell.progressBar.classList.toggle('is-indeterminate', banner.indeterminate);
       shell.progressBar.style.width = banner.percent === null ? '' : `${banner.percent}%`;
+    } else {
+      shell.progressCancel.disabled = false;
+      shell.progressCancel.removeAttribute('aria-disabled');
+    }
+
+    if (capturedFocus) {
+      restoreFocusSnapshot(panel, capturedFocus, { minimized: preferences.panel.minimized });
     }
   }
 
@@ -11206,7 +11236,7 @@
         }
       }
 
-      syncProgressBanner(shell);
+      syncProgressBanner(shell, { restoreFocus: false });
 
       // View options <details> section
       const viewOptionsKey = `${preferencesVersion}|${locksKey}|${locale}`;
