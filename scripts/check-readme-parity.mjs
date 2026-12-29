@@ -29,16 +29,19 @@ export function extractDefaultLocale(userscriptSource) {
   return defaultsBlock.match(/\blocale\s*:\s*['"]([^'"]+)['"]/)?.[1] ?? null;
 }
 
-export function extractMarkdownHeadings(content) {
+const FENCE_LINE_REGEX = /^\s*(`{3,}|~{3,})/;
+
+function* scanMarkdownLines(content) {
   const lines = content.split(/\r?\n/);
-  const headings = [];
   let inFence = false;
   let fenceChar = '';
 
   for (let i = 0; i < lines.length; i += 1) {
     const line = lines[i];
-    const fenceMatch = line.match(/^\s*(`{3,}|~{3,})/);
+    const fenceMatch = line.match(FENCE_LINE_REGEX);
+    let isFenceLine = false;
     if (fenceMatch) {
+      isFenceLine = true;
       const char = fenceMatch[1][0];
       if (!inFence) {
         inFence = true;
@@ -47,17 +50,29 @@ export function extractMarkdownHeadings(content) {
         inFence = false;
         fenceChar = '';
       }
-      continue;
     }
 
-    if (inFence) continue;
+    yield {
+      line,
+      lineNumber: i + 1,
+      isFenceLine,
+      inFence,
+    };
+  }
+}
+
+export function extractMarkdownHeadings(content) {
+  const headings = [];
+
+  for (const { line, lineNumber, isFenceLine, inFence } of scanMarkdownLines(content)) {
+    if (isFenceLine || inFence) continue;
 
     const headingMatch = line.match(/^(#{1,6})\s+(.+?)\s*$/);
     if (headingMatch) {
       headings.push({
         level: headingMatch[1].length,
         text: headingMatch[2],
-        line: i + 1,
+        line: lineNumber,
       });
     }
   }
@@ -66,23 +81,10 @@ export function extractMarkdownHeadings(content) {
 }
 
 function extractHeaderSection(content) {
-  const lines = content.split(/\r?\n/);
   const headerLines = [];
-  let inFence = false;
-  let fenceChar = '';
 
-  for (const line of lines) {
-    const fenceMatch = line.match(/^\s*(`{3,}|~{3,})/);
-    if (fenceMatch) {
-      const char = fenceMatch[1][0];
-      if (!inFence) {
-        inFence = true;
-        fenceChar = char;
-      } else if (char === fenceChar) {
-        inFence = false;
-        fenceChar = '';
-      }
-    } else if (!inFence && /^##\s+/.test(line)) {
+  for (const { line, isFenceLine, inFence } of scanMarkdownLines(content)) {
+    if (!isFenceLine && !inFence && /^##\s+/.test(line)) {
       break;
     }
     headerLines.push(line);
