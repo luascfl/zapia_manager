@@ -39,6 +39,7 @@ jobs:
     outputs:
       version: ${{ steps.release_meta.outputs.version }}
       target_sha: ${{ steps.release_meta.outputs.target_sha }}
+      verified: ${{ steps.release_meta.outputs.verified }}
       should_release: ${{ steps.release_meta.outputs.should_release }}
     if: "!startsWith(github.event.head_commit.message, 'chore: bump userscript version')"
     steps:
@@ -55,6 +56,7 @@ jobs:
         id: release_meta
         env:
           BEFORE_SHA: ${{ github.event.before }}
+          VERIFIED_SHA: ${{ github.sha }}
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
@@ -62,16 +64,28 @@ jobs:
           MAX_ATTEMPTS=5
           RETRY_DELAY_SECONDS="${RETRY_DELAY_SECONDS:-2}"
           DONE="false"
+          VERIFIED="false"
           VERSION=""
 
           for attempt in $(seq 1 "$MAX_ATTEMPTS"); do
             git fetch origin main
+            FETCHED_SHA="$(git rev-parse FETCH_HEAD)"
             git reset --hard FETCH_HEAD
+
+            VERIFIED="false"
+            if [ -n "${VERIFIED_SHA:-}" ] && [ "$FETCHED_SHA" = "$VERIFIED_SHA" ]; then
+              VERIFIED="true"
+            fi
 
             node scripts/bump-version.mjs --if-unchanged-since "$BEFORE_SHA"
 
             if git diff --quiet zapia-manager.user.js; then
               echo "No version bump needed."
+              if [ "$VERIFIED" != "true" ]; then
+                echo "origin/main advanced past verified commit (${VERIFIED_SHA:-unknown} -> ${FETCHED_SHA}); running full verification..."
+                node scripts/verify.mjs
+                VERIFIED="true"
+              fi
               node scripts/check-version.mjs
               VERSION="$(node -e "const fs=require('fs'); const m=fs.readFileSync('zapia-manager.user.js','utf8').match(/^\/\/\s*@version\s+(\S+)/m); if(!m) process.exit(1); console.log(m[1]);")"
               DONE="true"
@@ -80,6 +94,11 @@ jobs:
 
             node --check zapia-manager.user.js
             node scripts/check-version.mjs
+            if [ "$VERIFIED" != "true" ]; then
+              echo "origin/main advanced past verified commit (${VERIFIED_SHA:-unknown} -> ${FETCHED_SHA}); running full verification..."
+              node scripts/verify.mjs
+              VERIFIED="true"
+            fi
             VERSION="$(node -e "const fs=require('fs'); const m=fs.readFileSync('zapia-manager.user.js','utf8').match(/^\/\/\s*@version\s+(\S+)/m); if(!m) process.exit(1); console.log(m[1]);")"
             git add zapia-manager.user.js
             git commit -m "chore: bump userscript version to ${VERSION} [skip ci]"
@@ -116,6 +135,7 @@ jobs:
           {
             echo "version=${VERSION}"
             echo "target_sha=${TARGET_SHA}"
+            echo "verified=${VERIFIED}"
             echo "should_release=${SHOULD_RELEASE}"
           } >> "$GITHUB_OUTPUT"
 
@@ -149,6 +169,10 @@ jobs:
             echo "Version mismatch: expected ${EXPECTED_VERSION}, got ${ACTUAL_VERSION}" >&2
             exit 1
           fi
+
+      - name: Run full verification suite on unverified commit
+        if: needs.bump.outputs.verified != 'true'
+        run: node scripts/verify.mjs
 
       - name: Stage release artifacts and SHA256SUMS
         run: |

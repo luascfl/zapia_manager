@@ -151,7 +151,7 @@ test('bump-version.yml gates bump and publish-release with least-privilege permi
   assert.match(ci, /^\s+run:\s*node scripts\/verify\.mjs$/m);
   assert.match(verifyBlock, /^\s+run:\s*node scripts\/verify\.mjs$/m);
 
-  // bump depends on verify, holds only contents: write, keeps full history, exports release metadata, and passes BEFORE_SHA via env
+  // bump depends on verify, holds only contents: write, keeps full history, exports release metadata, and passes BEFORE_SHA + VERIFIED_SHA via env
   assert.match(bumpBlock, /^    needs: verify$/m);
   assert.match(bumpBlock, /^    permissions:\n      contents: write\n(?!      )/m);
   assert.doesNotMatch(bumpBlock, /id-token:\s*write/);
@@ -161,11 +161,15 @@ test('bump-version.yml gates bump and publish-release with least-privilege permi
   assert.match(bumpBlock, /^    outputs:\n(?:      [^\n]+\n)+/m);
   assert.match(bumpBlock, /^      version: \$\{\{ steps\.release_meta\.outputs\.version \}\}$/m);
   assert.match(bumpBlock, /^      target_sha: \$\{\{ steps\.release_meta\.outputs\.target_sha \}\}$/m);
+  assert.match(bumpBlock, /^      verified: \$\{\{ steps\.release_meta\.outputs\.verified \}\}$/m);
   assert.match(bumpBlock, /^      should_release: \$\{\{ steps\.release_meta\.outputs\.should_release \}\}$/m);
-  assert.match(bumpBlock, /^        env:\n          BEFORE_SHA: \$\{\{ github\.event\.before \}\}$/m);
+  assert.match(
+    bumpBlock,
+    /^        env:\n          BEFORE_SHA: \$\{\{ github\.event\.before \}\}\n          VERIFIED_SHA: \$\{\{ github\.sha \}\}$/m,
+  );
   assert.match(bumpBlock, /\[skip ci\]/);
 
-  // bump script fetches origin/main, resets before bumping, validates before committing, retries pushes with a bounded limit, and emits release metadata
+  // bump script fetches origin/main, tracks verified drift, resets before bumping, validates before committing, retries pushes with a bounded limit, and emits release metadata
   const bumpScript = extractBumpRunScript(workflow);
   const syntaxCheck = spawnSync('bash', ['-n'], { input: bumpScript, encoding: 'utf8' });
   assert.equal(syntaxCheck.status, 0, `bump run script failed bash -n: ${syntaxCheck.stderr}`);
@@ -173,29 +177,41 @@ test('bump-version.yml gates bump and publish-release with least-privilege permi
   assert.match(bumpScript, /\bMAX_ATTEMPTS=5\b/);
   assert.match(bumpScript, /for\s+attempt\s+in\s+\$\(seq 1 "\$MAX_ATTEMPTS"\)/);
   assert.match(bumpScript, /\bgit fetch origin main\b/);
+  assert.match(bumpScript, /FETCHED_SHA="\$\(git rev-parse FETCH_HEAD\)"/);
   assert.match(bumpScript, /\bgit reset --hard FETCH_HEAD\b/);
+  assert.match(bumpScript, /if \[ -n "\$\{VERIFIED_SHA:-\}" \] && \[ "\$FETCHED_SHA" = "\$VERIFIED_SHA" \]; then/);
   assert.match(bumpScript, /node scripts\/bump-version\.mjs --if-unchanged-since "\$BEFORE_SHA"/);
   assert.match(bumpScript, /if git diff --quiet zapia-manager\.user\.js;/);
   assert.match(bumpScript, /\bnode --check zapia-manager\.user\.js\b/);
   assert.match(bumpScript, /\bnode scripts\/check-version\.mjs\b/);
+  assert.match(bumpScript, /\bnode scripts\/verify\.mjs\b/);
+  assert.match(bumpScript, /echo "verified=\$\{VERIFIED\}"/);
   assert.match(bumpScript, /git commit -m "chore: bump userscript version to \$\{VERSION\} \[skip ci\]"/);
   assert.match(bumpScript, /if git push origin HEAD:main;/);
   assert.match(bumpScript, /\bsleep\b/);
   assert.match(bumpScript, /if \[ "\$DONE" != "true" \]; then[\s\S]*?exit 1\nfi/);
 
-  // Ordering checks: fetch -> reset -> bump -> check -> commit -> push
+  // Ordering checks: fetch -> record FETCHED_SHA -> reset -> bump -> (no-bump verify) -> syntax -> version -> drift verify -> commit -> push
   const fetchIdx = bumpScript.indexOf('git fetch origin main');
+  const fetchedShaIdx = bumpScript.indexOf('FETCHED_SHA="$(git rev-parse FETCH_HEAD)"');
   const resetIdx = bumpScript.indexOf('git reset --hard FETCH_HEAD');
   const bumpIdx = bumpScript.indexOf('node scripts/bump-version.mjs --if-unchanged-since "$BEFORE_SHA"');
+  const noBumpIdx = bumpScript.indexOf('if git diff --quiet zapia-manager.user.js;');
+  const noBumpVerifyIdx = bumpScript.indexOf('node scripts/verify.mjs', noBumpIdx);
   const syntaxIdx = bumpScript.indexOf('node --check zapia-manager.user.js');
   const versionIdx = bumpScript.indexOf('node scripts/check-version.mjs', syntaxIdx);
+  const bumpVerifyIdx = bumpScript.indexOf('node scripts/verify.mjs', versionIdx);
   const commitIdx = bumpScript.indexOf('git commit -m');
   const pushIdx = bumpScript.indexOf('git push origin HEAD:main');
-  assert.ok(fetchIdx < resetIdx && resetIdx < bumpIdx, 'Expected fetch -> reset -> bump order');
-  assert.ok(bumpIdx < syntaxIdx && syntaxIdx < versionIdx && versionIdx < commitIdx, 'Expected bump -> checks -> commit order');
+  assert.ok(fetchIdx < fetchedShaIdx && fetchedShaIdx < resetIdx && resetIdx < bumpIdx, 'Expected fetch -> FETCHED_SHA -> reset -> bump order');
+  assert.ok(noBumpIdx < noBumpVerifyIdx && noBumpVerifyIdx < syntaxIdx, 'Expected drift verification inside no-bump branch');
+  assert.ok(
+    bumpIdx < syntaxIdx && syntaxIdx < versionIdx && versionIdx < bumpVerifyIdx && bumpVerifyIdx < commitIdx,
+    'Expected bump -> syntax -> version -> drift verify -> commit order',
+  );
   assert.ok(commitIdx < pushIdx, 'Expected commit -> push order');
 
-  // publish-release depends on bump, holds exact release/attestation permissions, and publishes idempotently
+  // publish-release depends on bump, holds exact release/attestation permissions, keeps a fallback verification step, and publishes idempotently
   assert.match(publishBlock, /^    needs: bump$/m);
   assert.match(
     publishBlock,
@@ -207,6 +223,16 @@ test('bump-version.yml gates bump and publish-release with least-privilege permi
   );
   assert.match(publishBlock, /ref: \$\{\{ needs\.bump\.outputs\.target_sha \}\}/);
   assert.match(publishBlock, /node scripts\/check-version\.mjs/);
+  assert.match(
+    publishBlock,
+    /if: needs\.bump\.outputs\.verified != 'true'\n        run: node scripts\/verify\.mjs/,
+  );
+  const fallbackVerifyIdx = publishBlock.indexOf("if: needs.bump.outputs.verified != 'true'");
+  const stageArtifactsIdx = publishBlock.indexOf('Stage release artifacts and SHA256SUMS');
+  assert.ok(
+    fallbackVerifyIdx !== -1 && stageArtifactsIdx !== -1 && fallbackVerifyIdx < stageArtifactsIdx,
+    'Expected fallback verification step before staging release artifacts in publish-release',
+  );
   assert.match(publishBlock, /sha256sum zapia-manager\.user\.js > SHA256SUMS/);
   assert.match(publishBlock, /uses: actions\/attest-build-provenance@[0-9a-f]{40}/);
   assert.match(publishBlock, /dist\/zapia-manager\.user\.js/);
@@ -238,6 +264,7 @@ function setupBumpWorkflowFixture() {
   const workDir = join(rootDir, 'work');
   const otherDir = join(rootDir, 'other');
   const githubOutputPath = join(rootDir, 'github-output.txt');
+  const verifyLogPath = join(rootDir, 'verify-calls.log');
 
   execFileSync('git', ['init', '--bare', '-b', 'main', bareDir], { stdio: 'ignore' });
   execFileSync('git', ['clone', bareDir, workDir], { stdio: 'ignore' });
@@ -247,6 +274,22 @@ function setupBumpWorkflowFixture() {
   mkdirSync(join(workDir, 'scripts'), { recursive: true });
   copyFileSync(bumpScriptPath, join(workDir, 'scripts', 'bump-version.mjs'));
   copyFileSync(checkScriptPath, join(workDir, 'scripts', 'check-version.mjs'));
+  writeFileSync(
+    join(workDir, 'scripts', 'verify.mjs'),
+    [
+      "import { appendFileSync } from 'node:fs';",
+      "import { execFileSync } from 'node:child_process';",
+      "const head = execFileSync('git', ['rev-parse', 'HEAD'], { encoding: 'utf8' }).trim();",
+      "if (process.env.VERIFY_LOG_PATH) appendFileSync(process.env.VERIFY_LOG_PATH, `${head}\\n`, 'utf8');",
+      "if (process.env.MOCK_VERIFY_FAIL === '1') {",
+      "  console.error('Mock verification failed');",
+      '  process.exit(1);',
+      '}',
+      "console.log('Mock verification passed');",
+      '',
+    ].join('\n'),
+    'utf8',
+  );
   writeFileSync(join(workDir, 'zapia-manager.user.js'), makeSampleUserscript('0.5.64', 'const a = 1;'), 'utf8');
 
   execFileSync('git', ['add', '.'], { cwd: workDir });
@@ -269,29 +312,77 @@ function setupBumpWorkflowFixture() {
   execFileSync('git', ['config', 'user.email', 'other@example.com'], { cwd: otherDir });
   execFileSync('git', ['config', 'user.name', 'Other User'], { cwd: otherDir });
 
-  return { rootDir, bareDir, workDir, otherDir, beforeSha, triggerSha, githubOutputPath };
+  return { rootDir, bareDir, workDir, otherDir, beforeSha, triggerSha, githubOutputPath, verifyLogPath };
 }
 
-test('bump-version.yml script syncs origin/main, skips already-bumped versions, retries non-fast-forward pushes, and fails when exhausted', () => {
+function readVerifyCalls(verifyLogPath) {
+  try {
+    return readFileSync(verifyLogPath, 'utf8').trim().split('\n').filter(Boolean);
+  } catch {
+    return [];
+  }
+}
+
+test('bump-version.yml script syncs origin/main, verifies drifted commits, skips already-bumped versions, retries non-fast-forward pushes, and fails when exhausted', () => {
   const workflowPath = fileURLToPath(new URL('../.github/workflows/bump-version.yml', import.meta.url));
   const bumpScript = extractBumpRunScript(readFileSync(workflowPath, 'utf8'));
 
+  // Scenario 0: Fast path when origin/main matches VERIFIED_SHA (no redundant verify.mjs run)
+  {
+    const { rootDir, bareDir, workDir, beforeSha, triggerSha, githubOutputPath, verifyLogPath } = setupBumpWorkflowFixture();
+    try {
+      const result = spawnSync('bash', ['-eo', 'pipefail', '-c', bumpScript], {
+        cwd: workDir,
+        env: {
+          ...process.env,
+          BEFORE_SHA: beforeSha,
+          VERIFIED_SHA: triggerSha,
+          RETRY_DELAY_SECONDS: '0',
+          GITHUB_OUTPUT: githubOutputPath,
+          VERIFY_LOG_PATH: verifyLogPath,
+        },
+        encoding: 'utf8',
+      });
+      assert.equal(result.status, 0, `Expected fast-path success, got stderr: ${result.stderr}`);
+      assert.match(result.stdout, /Pushed version bump 0\.5\.65 on attempt 1\/5/);
+      assert.deepEqual(readVerifyCalls(verifyLogPath), [], 'Should not re-run verify.mjs when origin/main did not advance');
+
+      const remoteHead = execFileSync('git', ['--git-dir', bareDir, 'rev-parse', 'main'], { encoding: 'utf8' }).trim();
+      const ghOutput = readFileSync(githubOutputPath, 'utf8');
+      assert.match(ghOutput, /^version=0\.5\.65$/m);
+      assert.match(ghOutput, new RegExp(`^target_sha=${remoteHead}$`, 'm'));
+      assert.match(ghOutput, /^verified=true$/m);
+      assert.match(ghOutput, /^should_release=true$/m);
+    } finally {
+      rmSync(rootDir, { recursive: true, force: true });
+    }
+  }
+
   // Scenario 1: Concurrent non-userscript merge lands on origin/main while workDir is detached behind
   {
-    const { rootDir, bareDir, workDir, otherDir, beforeSha, githubOutputPath } = setupBumpWorkflowFixture();
+    const { rootDir, bareDir, workDir, otherDir, beforeSha, triggerSha, githubOutputPath, verifyLogPath } = setupBumpWorkflowFixture();
     try {
       writeFileSync(join(otherDir, 'NOTES.md'), 'concurrent docs PR\n', 'utf8');
       execFileSync('git', ['add', 'NOTES.md'], { cwd: otherDir });
       execFileSync('git', ['commit', '-m', 'docs: add notes'], { cwd: otherDir, stdio: 'ignore' });
       execFileSync('git', ['push', 'origin', 'main'], { cwd: otherDir, stdio: 'ignore' });
+      const driftedHead = execFileSync('git', ['--git-dir', bareDir, 'rev-parse', 'main'], { encoding: 'utf8' }).trim();
 
       const result = spawnSync('bash', ['-eo', 'pipefail', '-c', bumpScript], {
         cwd: workDir,
-        env: { ...process.env, BEFORE_SHA: beforeSha, RETRY_DELAY_SECONDS: '0', GITHUB_OUTPUT: githubOutputPath },
+        env: {
+          ...process.env,
+          BEFORE_SHA: beforeSha,
+          VERIFIED_SHA: triggerSha,
+          RETRY_DELAY_SECONDS: '0',
+          GITHUB_OUTPUT: githubOutputPath,
+          VERIFY_LOG_PATH: verifyLogPath,
+        },
         encoding: 'utf8',
       });
       assert.equal(result.status, 0, `Expected success, got stderr: ${result.stderr}`);
       assert.match(result.stdout, /Pushed version bump 0\.5\.65 on attempt 1\/5/);
+      assert.deepEqual(readVerifyCalls(verifyLogPath), [driftedHead], 'Should re-run verify.mjs once on drifted commit');
 
       const remoteUserscript = execFileSync('git', ['--git-dir', bareDir, 'show', 'main:zapia-manager.user.js'], { encoding: 'utf8' });
       assert.deepEqual(extractVersions(remoteUserscript), { header: '0.5.65', runtime: '0.5.65' });
@@ -301,6 +392,7 @@ test('bump-version.yml script syncs origin/main, skips already-bumped versions, 
       const ghOutput = readFileSync(githubOutputPath, 'utf8');
       assert.match(ghOutput, /^version=0\.5\.65$/m);
       assert.match(ghOutput, new RegExp(`^target_sha=${remoteHead}$`, 'm'));
+      assert.match(ghOutput, /^verified=true$/m);
       assert.match(ghOutput, /^should_release=true$/m);
     } finally {
       rmSync(rootDir, { recursive: true, force: true });
@@ -309,7 +401,7 @@ test('bump-version.yml script syncs origin/main, skips already-bumped versions, 
 
   // Scenario 2: Concurrent userscript merge already bumped @version on origin/main
   {
-    const { rootDir, bareDir, workDir, otherDir, beforeSha, githubOutputPath } = setupBumpWorkflowFixture();
+    const { rootDir, bareDir, workDir, otherDir, beforeSha, triggerSha, githubOutputPath, verifyLogPath } = setupBumpWorkflowFixture();
     try {
       writeFileSync(join(otherDir, 'zapia-manager.user.js'), makeSampleUserscript('0.5.65', 'const a = 3;'), 'utf8');
       execFileSync('git', ['add', 'zapia-manager.user.js'], { cwd: otherDir });
@@ -319,26 +411,35 @@ test('bump-version.yml script syncs origin/main, skips already-bumped versions, 
 
       const result = spawnSync('bash', ['-eo', 'pipefail', '-c', bumpScript], {
         cwd: workDir,
-        env: { ...process.env, BEFORE_SHA: beforeSha, RETRY_DELAY_SECONDS: '0', GITHUB_OUTPUT: githubOutputPath },
+        env: {
+          ...process.env,
+          BEFORE_SHA: beforeSha,
+          VERIFIED_SHA: triggerSha,
+          RETRY_DELAY_SECONDS: '0',
+          GITHUB_OUTPUT: githubOutputPath,
+          VERIFY_LOG_PATH: verifyLogPath,
+        },
         encoding: 'utf8',
       });
       assert.equal(result.status, 0, `Expected clean no-op exit, got stderr: ${result.stderr}`);
       assert.match(result.stdout, /No version bump needed\./);
+      assert.deepEqual(readVerifyCalls(verifyLogPath), [headBefore], 'Should verify drifted commit before exiting no-bump branch');
 
       const headAfter = execFileSync('git', ['--git-dir', bareDir, 'rev-parse', 'main'], { encoding: 'utf8' }).trim();
       assert.equal(headAfter, headBefore, 'Should not push a duplicate bump commit');
       const ghOutput = readFileSync(githubOutputPath, 'utf8');
       assert.match(ghOutput, /^version=0\.5\.65$/m);
       assert.match(ghOutput, new RegExp(`^target_sha=${headBefore}$`, 'm'));
+      assert.match(ghOutput, /^verified=true$/m);
       assert.match(ghOutput, /^should_release=true$/m);
     } finally {
       rmSync(rootDir, { recursive: true, force: true });
     }
   }
 
-  // Scenario 3: Transient non-fast-forward push rejection on attempt 1 recovers on attempt 2
+  // Scenario 3: Transient non-fast-forward push rejection on attempt 1 recovers on attempt 2 and verifies the new FETCH_HEAD
   {
-    const { rootDir, bareDir, workDir, otherDir, beforeSha, githubOutputPath } = setupBumpWorkflowFixture();
+    const { rootDir, bareDir, workDir, otherDir, beforeSha, triggerSha, githubOutputPath, verifyLogPath } = setupBumpWorkflowFixture();
     try {
       const realGit = execFileSync('which', ['git'], { encoding: 'utf8' }).trim();
       const shimDir = join(rootDir, 'bin');
@@ -369,14 +470,19 @@ test('bump-version.yml script syncs origin/main, skips already-bumped versions, 
           ...process.env,
           PATH: `${shimDir}:${process.env.PATH}`,
           BEFORE_SHA: beforeSha,
+          VERIFIED_SHA: triggerSha,
           RETRY_DELAY_SECONDS: '0',
           GITHUB_OUTPUT: githubOutputPath,
+          VERIFY_LOG_PATH: verifyLogPath,
         },
         encoding: 'utf8',
       });
       assert.equal(result.status, 0, `Expected retry success, got stderr: ${result.stderr}`);
       assert.match(result.stderr, /Push attempt 1\/5 failed; retrying/);
       assert.match(result.stdout, /Pushed version bump 0\.5\.65 on attempt 2\/5/);
+      const verifyCalls = readVerifyCalls(verifyLogPath);
+      assert.equal(verifyCalls.length, 1, 'Should skip verify on attempt 1 (no drift) and run verify on attempt 2 (drifted)');
+      assert.notEqual(verifyCalls[0], triggerSha, 'Attempt 2 should verify the newly fetched drifted commit');
 
       const remoteUserscript = execFileSync('git', ['--git-dir', bareDir, 'show', 'main:zapia-manager.user.js'], { encoding: 'utf8' });
       assert.deepEqual(extractVersions(remoteUserscript), { header: '0.5.65', runtime: '0.5.65' });
@@ -384,6 +490,7 @@ test('bump-version.yml script syncs origin/main, skips already-bumped versions, 
       const ghOutput = readFileSync(githubOutputPath, 'utf8');
       assert.match(ghOutput, /^version=0\.5\.65$/m);
       assert.match(ghOutput, new RegExp(`^target_sha=${remoteHead}$`, 'm'));
+      assert.match(ghOutput, /^verified=true$/m);
       assert.match(ghOutput, /^should_release=true$/m);
     } finally {
       rmSync(rootDir, { recursive: true, force: true });
@@ -392,7 +499,7 @@ test('bump-version.yml script syncs origin/main, skips already-bumped versions, 
 
   // Scenario 4: Exhausted push retries fail with a clear error message and non-zero exit code
   {
-    const { rootDir, workDir, beforeSha, githubOutputPath } = setupBumpWorkflowFixture();
+    const { rootDir, workDir, beforeSha, triggerSha, githubOutputPath, verifyLogPath } = setupBumpWorkflowFixture();
     try {
       const realGit = execFileSync('which', ['git'], { encoding: 'utf8' }).trim();
       const shimDir = join(rootDir, 'bin');
@@ -419,14 +526,84 @@ test('bump-version.yml script syncs origin/main, skips already-bumped versions, 
           ...process.env,
           PATH: `${shimDir}:${process.env.PATH}`,
           BEFORE_SHA: beforeSha,
+          VERIFIED_SHA: triggerSha,
           RETRY_DELAY_SECONDS: '0',
           GITHUB_OUTPUT: githubOutputPath,
+          VERIFY_LOG_PATH: verifyLogPath,
         },
         encoding: 'utf8',
       });
       assert.notEqual(result.status, 0, 'Expected non-zero exit when all push attempts fail');
       assert.match(result.stderr, /Push attempt 4\/5 failed; retrying/);
       assert.match(result.stderr, /Failed to push bumped version after 5 attempts\./);
+    } finally {
+      rmSync(rootDir, { recursive: true, force: true });
+    }
+  }
+
+  // Scenario 5: Verification failure on a drifted commit aborts non-zero without committing or pushing
+  {
+    const { rootDir, bareDir, workDir, otherDir, beforeSha, triggerSha, githubOutputPath, verifyLogPath } = setupBumpWorkflowFixture();
+    try {
+      writeFileSync(join(otherDir, 'NOTES.md'), 'drifted broken commit\n', 'utf8');
+      execFileSync('git', ['add', 'NOTES.md'], { cwd: otherDir });
+      execFileSync('git', ['commit', '-m', 'docs: drifted commit'], { cwd: otherDir, stdio: 'ignore' });
+      execFileSync('git', ['push', 'origin', 'main'], { cwd: otherDir, stdio: 'ignore' });
+      const driftedHead = execFileSync('git', ['--git-dir', bareDir, 'rev-parse', 'main'], { encoding: 'utf8' }).trim();
+
+      const result = spawnSync('bash', ['-eo', 'pipefail', '-c', bumpScript], {
+        cwd: workDir,
+        env: {
+          ...process.env,
+          BEFORE_SHA: beforeSha,
+          VERIFIED_SHA: triggerSha,
+          RETRY_DELAY_SECONDS: '0',
+          GITHUB_OUTPUT: githubOutputPath,
+          VERIFY_LOG_PATH: verifyLogPath,
+          MOCK_VERIFY_FAIL: '1',
+        },
+        encoding: 'utf8',
+      });
+      assert.notEqual(result.status, 0, 'Expected non-zero exit when verify.mjs fails on drifted commit');
+      assert.match(result.stderr, /Mock verification failed/);
+      assert.deepEqual(readVerifyCalls(verifyLogPath), [driftedHead]);
+
+      const remoteHead = execFileSync('git', ['--git-dir', bareDir, 'rev-parse', 'main'], { encoding: 'utf8' }).trim();
+      assert.equal(remoteHead, driftedHead, 'Should not push a version bump when drift verification fails');
+      const remoteUserscript = execFileSync('git', ['--git-dir', bareDir, 'show', 'main:zapia-manager.user.js'], { encoding: 'utf8' });
+      assert.deepEqual(extractVersions(remoteUserscript), { header: '0.5.64', runtime: '0.5.64' });
+    } finally {
+      rmSync(rootDir, { recursive: true, force: true });
+    }
+  }
+
+  // Scenario 6: Verification failure on a drifted commit in the no-bump branch aborts non-zero without emitting release outputs
+  {
+    const { rootDir, bareDir, workDir, otherDir, beforeSha, triggerSha, githubOutputPath, verifyLogPath } = setupBumpWorkflowFixture();
+    try {
+      writeFileSync(join(otherDir, 'zapia-manager.user.js'), makeSampleUserscript('0.5.65', 'const a = 3;'), 'utf8');
+      execFileSync('git', ['add', 'zapia-manager.user.js'], { cwd: otherDir });
+      execFileSync('git', ['commit', '-m', 'feat: concurrent bumped commit'], { cwd: otherDir, stdio: 'ignore' });
+      execFileSync('git', ['push', 'origin', 'main'], { cwd: otherDir, stdio: 'ignore' });
+      const driftedHead = execFileSync('git', ['--git-dir', bareDir, 'rev-parse', 'main'], { encoding: 'utf8' }).trim();
+
+      const result = spawnSync('bash', ['-eo', 'pipefail', '-c', bumpScript], {
+        cwd: workDir,
+        env: {
+          ...process.env,
+          BEFORE_SHA: beforeSha,
+          VERIFIED_SHA: triggerSha,
+          RETRY_DELAY_SECONDS: '0',
+          GITHUB_OUTPUT: githubOutputPath,
+          VERIFY_LOG_PATH: verifyLogPath,
+          MOCK_VERIFY_FAIL: '1',
+        },
+        encoding: 'utf8',
+      });
+      assert.notEqual(result.status, 0, 'Expected non-zero exit when verify.mjs fails in no-bump branch');
+      assert.match(result.stderr, /Mock verification failed/);
+      assert.deepEqual(readVerifyCalls(verifyLogPath), [driftedHead]);
+      assert.throws(() => readFileSync(githubOutputPath, 'utf8'), { code: 'ENOENT' }, 'Should not emit GITHUB_OUTPUT on failed verification');
     } finally {
       rmSync(rootDir, { recursive: true, force: true });
     }
