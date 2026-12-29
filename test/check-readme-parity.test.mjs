@@ -135,6 +135,78 @@ test('extractMarkdownHeadings ignores hash comments inside fenced code blocks', 
   );
 });
 
+test('extractMarkdownHeadings handles tilde fences and isolates backtick vs tilde delimiters', () => {
+  const markdown = [
+    '# Title',
+    '',
+    '~~~md',
+    '## Ignored inside tilde fence',
+    '```',
+    '## Still ignored because backticks do not close tilde fence',
+    '~~~',
+    '',
+    '## Real Section',
+    '',
+    '```md',
+    '~~~',
+    '### Ignored because tildes do not close backtick fence',
+    '```',
+    '',
+    '### Real Subsection',
+  ].join('\n');
+
+  assert.deepEqual(extractMarkdownHeadings(markdown), [
+    { level: 1, text: 'Title', line: 1 },
+    { level: 2, text: 'Real Section', line: 9 },
+    { level: 3, text: 'Real Subsection', line: 16 },
+  ]);
+});
+
+test('runReadmeParityCheck ignores fenced ## lines inside the header section', () => {
+  const enWithFencedHeader = VALID_EN_README.replace(
+    '# Zapia Manager\n',
+    [
+      '# Zapia Manager',
+      '',
+      '```md',
+      '## Fenced backtick heading in header',
+      '~~~',
+      '## Still inside backtick fence',
+      '```',
+      '',
+      '~~~md',
+      '## Fenced tilde heading in header',
+      '```',
+      '## Still inside tilde fence',
+      '~~~',
+      '',
+    ].join('\n')
+  );
+  const ptWithFencedHeader = VALID_PT_README.replace(
+    '# Zapia Manager\n',
+    [
+      '# Zapia Manager',
+      '',
+      '~~~md',
+      '## Título cercado no cabeçalho',
+      '~~~',
+      '',
+    ].join('\n')
+  );
+
+  const dir = createFixtureRepo({
+    'README.md': enWithFencedHeader,
+    'README.pt-BR.md': ptWithFencedHeader,
+  });
+  try {
+    const result = runReadmeParityCheck({ rootDir: dir });
+    assert.deepEqual(result.findings, []);
+    assert.equal(result.topLevelSections, 3);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test('runReadmeParityCheck fails when README.pt-BR.md is missing', () => {
   const dir = createFixtureRepo({ 'README.pt-BR.md': null });
   try {
