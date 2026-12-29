@@ -332,6 +332,15 @@
       'error.noChatsSelected': 'Selecione pelo menos uma conversa.',
       'error.nativeDialogOpen': 'Conclua ou cancele a janela aberta do Zapia antes de excluir outra conversa.',
       'error.cacheCleanFailed': 'Não foi possível limpar o cache local do Zapia agora. Recarregue a página e tente novamente.',
+      'error.threadCacheUnavailable': 'O armazenamento de cache do navegador não está disponível agora.',
+      'error.threadCacheStoreMissing': 'O cache do Zapia não foi encontrado neste navegador.',
+      'error.backupInvalidBase64': 'Os dados da cópia de segurança estão corrompidos ou inválidos.',
+      'error.backupNotFound': 'Nenhuma cópia de segurança do cache obsoleto foi encontrada.',
+      'error.backupUnreadable': 'Não foi possível ler a cópia de segurança do cache obsoleto.',
+      'error.backupCorrupted': 'A cópia de segurança do cache obsoleto está corrompida ou ilegível.',
+      'error.backupInvalidRecords': 'A cópia de segurança do cache obsoleto contém registros de conversa inválidos.',
+      'error.backupRestoreTxError': 'Não foi possível gravar a cópia no cache local do Zapia.',
+      'error.backupRestoreTxAborted': 'O navegador interrompeu a restauração da cópia.',
       'error.copyTitleFailed': 'Não foi possível copiar o título da conversa.',
       'error.copySelectionFailed': 'Não foi possível copiar o texto selecionado.',
       'error.storageQuotaExceeded': 'O armazenamento do navegador está cheio. Limpe o backup do cache desatualizado nas configurações do Zapia Manager e tente salvar novamente.',
@@ -641,6 +650,15 @@
       'error.noChatsSelected': 'Select at least one chat.',
       'error.nativeDialogOpen': 'Finish or cancel the open Zapia dialog before deleting another chat.',
       'error.cacheCleanFailed': 'Could not clean the local Zapia cache right now. Reload the page and try again.',
+      'error.threadCacheUnavailable': 'Browser cache storage is unavailable right now.',
+      'error.threadCacheStoreMissing': 'The Zapia cache could not be found in this browser.',
+      'error.backupInvalidBase64': 'The backup data is corrupted or invalid.',
+      'error.backupNotFound': 'No stale-cache backup was found.',
+      'error.backupUnreadable': 'The stored stale-cache backup could not be read.',
+      'error.backupCorrupted': 'The stored stale-cache backup is corrupted or unreadable.',
+      'error.backupInvalidRecords': 'The stored stale-cache backup contains invalid chat records.',
+      'error.backupRestoreTxError': 'Could not write the backup to the local Zapia cache.',
+      'error.backupRestoreTxAborted': 'The browser interrupted the backup restore.',
       'error.copyTitleFailed': 'Could not copy the chat title.',
       'error.copySelectionFailed': 'Could not copy the selected text.',
       'error.storageQuotaExceeded': 'Browser storage is full. Clear the stale-cache backup in Zapia Manager settings and try saving again.',
@@ -784,6 +802,15 @@
     ACTION_IN_PROGRESS: 'error.actionInProgress',
     NO_CHATS_SELECTED: 'error.noChatsSelected',
     NATIVE_DIALOG_OPEN: 'error.nativeDialogOpen',
+    THREAD_CACHE_UNAVAILABLE: 'error.threadCacheUnavailable',
+    THREAD_CACHE_STORE_MISSING: 'error.threadCacheStoreMissing',
+    BACKUP_INVALID_BASE64: 'error.backupInvalidBase64',
+    BACKUP_NOT_FOUND: 'error.backupNotFound',
+    BACKUP_UNREADABLE: 'error.backupUnreadable',
+    BACKUP_CORRUPTED: 'error.backupCorrupted',
+    BACKUP_INVALID_RECORDS: 'error.backupInvalidRecords',
+    BACKUP_RESTORE_TX_ERROR: 'error.backupRestoreTxError',
+    BACKUP_RESTORE_TX_ABORTED: 'error.backupRestoreTxAborted',
   });
 
   function formatUserError(error, locale = activeLocale()) {
@@ -1086,6 +1113,9 @@
   const THREAD_CACHE_DB = 'basechatsbox';
   const THREAD_CACHE_STORE = 'box';
   const STALE_BACKUP_KEY = 'zapia_manager_stale_thread_backup_v1';
+  const STALE_BACKUP_UNREADABLE_ERROR = 'The stored stale-cache backup could not be read.';
+  const STALE_BACKUP_CORRUPTED_ERROR = 'The stored stale-cache backup is corrupted or unreadable.';
+  const STALE_BACKUP_INVALID_RECORDS_ERROR = 'The stored stale-cache backup contains invalid chat records.';
   const BASE64_PATTERN = /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/;
   const REPLY_STATUS_DB = 'threadreplystatusbox';
   const PENDING_POLL_INTERVAL_MS = 2000;
@@ -8493,7 +8523,7 @@
             restoreBackupBtn.disabled = !staleBackup.valid || staleBackup.entryCount === 0;
             clearBackupBtn.disabled = false;
             managed.announce(
-              t('settings.restoreBackupFailed', { reason: error?.message || t('error.unknown') }),
+              t('settings.restoreBackupFailed', { reason: formatUserError(error) }),
               'error',
             );
             return;
@@ -12821,14 +12851,34 @@
     });
   }
 
-  function idbWriteTransaction(db, storeName, run, { errorMessage = null, abortMessage = null } = {}) {
+  function idbWriteTransaction(
+    db,
+    storeName,
+    run,
+    {
+      errorMessage = null,
+      abortMessage = null,
+      errorCode = null,
+      abortCode = null,
+    } = {},
+  ) {
     return new Promise((resolve, reject) => {
       const tx = db.transaction(storeName, 'readwrite');
       const store = tx.objectStore(storeName);
       run(store, tx);
       tx.oncomplete = () => resolve();
-      tx.onerror = () => reject(tx.error || (errorMessage ? new Error(errorMessage) : tx.error));
-      tx.onabort = () => reject(tx.error || (abortMessage ? new Error(abortMessage) : tx.error));
+      tx.onerror = () => reject(
+        tx.error
+        || (errorMessage
+          ? (errorCode ? createCodedError(errorCode, errorMessage) : new Error(errorMessage))
+          : tx.error),
+      );
+      tx.onabort = () => reject(
+        tx.error
+        || (abortMessage
+          ? (abortCode ? createCodedError(abortCode, abortMessage) : new Error(abortMessage))
+          : tx.error),
+      );
     });
   }
 
@@ -12872,7 +12922,7 @@
         return Promise.reject(new DOMException('Userscript instance replaced.', 'AbortError'));
       }
       if (!idb) {
-        return Promise.reject(new Error('IndexedDB is unavailable.'));
+        return Promise.reject(createCodedError('THREAD_CACHE_UNAVAILABLE', 'IndexedDB is unavailable.'));
       }
       const existing = openHandles.get(name);
       if (existing) return Promise.resolve(existing);
@@ -12892,7 +12942,7 @@
           }
           if (!db.objectStoreNames.contains(storeName)) {
             try { db.close(); } catch {}
-            reject(new Error('Zapia thread cache store not found.'));
+            reject(createCodedError('THREAD_CACHE_STORE_MISSING', 'Zapia thread cache store not found.'));
             return;
           }
           const evict = () => closeHandle(name, db);
@@ -12985,7 +13035,7 @@
 
   function base64ToBytes(base64) {
     if (typeof base64 !== 'string' || !BASE64_PATTERN.test(base64)) {
-      throw new Error('Invalid base64 backup data.');
+      throw createCodedError('BACKUP_INVALID_BASE64', 'Invalid base64 backup data.');
     }
     const binary = atob(base64);
     const bytes = new Uint8Array(binary.length);
@@ -13061,7 +13111,7 @@
     try {
       raw = storage.getItem(backupKey);
     } catch {
-      return createInvalidStaleThreadBackup('The stored stale-cache backup could not be read.');
+      return createInvalidStaleThreadBackup(STALE_BACKUP_UNREADABLE_ERROR);
     }
     if (raw === null || raw === undefined) return null;
 
@@ -13080,7 +13130,7 @@
         || Number.isNaN(Date.parse(parsed.savedAt))
         || !Array.isArray(parsed.entries)
       ) {
-        return createInvalidStaleThreadBackup('The stored stale-cache backup is corrupted or unreadable.', byteSize);
+        return createInvalidStaleThreadBackup(STALE_BACKUP_CORRUPTED_ERROR, byteSize);
       }
 
       for (const entry of parsed.entries) {
@@ -13092,7 +13142,7 @@
           || typeof entry.base64 !== 'string'
           || !BASE64_PATTERN.test(entry.base64)
         ) {
-          return createInvalidStaleThreadBackup('The stored stale-cache backup contains invalid chat records.', byteSize);
+          return createInvalidStaleThreadBackup(STALE_BACKUP_INVALID_RECORDS_ERROR, byteSize);
         }
       }
 
@@ -13106,7 +13156,7 @@
         error: null,
       };
     } catch {
-      return createInvalidStaleThreadBackup('The stored stale-cache backup is corrupted or unreadable.', byteSize);
+      return createInvalidStaleThreadBackup(STALE_BACKUP_CORRUPTED_ERROR, byteSize);
     }
   }
 
@@ -13126,10 +13176,16 @@
   } = {}) {
     const backup = inspectStaleThreadBackup(storage, { backupKey });
     if (!backup) {
-      throw new Error('No stale-cache backup found.');
+      throw createCodedError('BACKUP_NOT_FOUND', 'No stale-cache backup found.');
     }
     if (!backup.valid) {
-      throw new Error(backup.error || 'The stored stale-cache backup is corrupted or unreadable.');
+      const errorMessage = backup.error || STALE_BACKUP_CORRUPTED_ERROR;
+      const errorCode = errorMessage === STALE_BACKUP_UNREADABLE_ERROR
+        ? 'BACKUP_UNREADABLE'
+        : errorMessage === STALE_BACKUP_INVALID_RECORDS_ERROR
+          ? 'BACKUP_INVALID_RECORDS'
+          : 'BACKUP_CORRUPTED';
+      throw createCodedError(errorCode, errorMessage);
     }
     const decoded = backup.entries.map((entry) => ({
       id: entry.id,
@@ -13144,7 +13200,9 @@
         }
       },
       {
+        errorCode: 'BACKUP_RESTORE_TX_ERROR',
         errorMessage: 'Failed to restore backup into Zapia cache.',
+        abortCode: 'BACKUP_RESTORE_TX_ABORTED',
         abortMessage: 'Backup restore transaction was aborted.',
       },
     );

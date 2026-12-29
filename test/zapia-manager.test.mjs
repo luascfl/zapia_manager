@@ -18392,3 +18392,327 @@ test('readwrite transaction error and abort paths preserve fallback messages for
     (err) => err === abortErr,
   );
 });
+
+test('backup and cache helpers throw stable error codes while preserving English error.message values', async () => {
+  // 1. createThreadCachePool: IndexedDB unavailable
+  const unavailablePool = manager.createThreadCachePool({ idb: null, storeName: 'box' });
+  await assert.rejects(
+    () => unavailablePool.open('threadbox'),
+    (err) => {
+      assert.equal(err.code, 'THREAD_CACHE_UNAVAILABLE');
+      assert.equal(err.message, 'IndexedDB is unavailable.');
+      return true;
+    },
+  );
+
+  // 2. createThreadCachePool: store missing
+  const missingStoreIdb = {
+    open() {
+      const req = { result: null, error: null, onsuccess: null, onerror: null, onupgradeneeded: null };
+      queueMicrotask(() => {
+        req.result = {
+          objectStoreNames: { contains: () => false },
+          close() {},
+        };
+        req.onsuccess?.();
+      });
+      return req;
+    },
+  };
+  const missingStorePool = manager.createThreadCachePool({ idb: missingStoreIdb, storeName: 'box' });
+  await assert.rejects(
+    () => missingStorePool.open('threadbox'),
+    (err) => {
+      assert.equal(err.code, 'THREAD_CACHE_STORE_MISSING');
+      assert.equal(err.message, 'Zapia thread cache store not found.');
+      return true;
+    },
+  );
+
+  // 3. base64ToBytes: invalid base64
+  assert.throws(
+    () => manager.base64ToBytes('not!valid!base64'),
+    (err) => {
+      assert.equal(err.code, 'BACKUP_INVALID_BASE64');
+      assert.equal(err.message, 'Invalid base64 backup data.');
+      return true;
+    },
+  );
+
+  // 4. restoreStaleThreadsToCacheWithDb: missing backup
+  const emptyStorage = { getItem: () => null, removeItem() {} };
+  await assert.rejects(
+    () => manager.restoreStaleThreadsToCacheWithDb(createMockIdbDatabase(), { storage: emptyStorage }),
+    (err) => {
+      assert.equal(err.code, 'BACKUP_NOT_FOUND');
+      assert.equal(err.message, 'No stale-cache backup found.');
+      return true;
+    },
+  );
+
+  // 5. restoreStaleThreadsToCacheWithDb: unreadable backup (storage.getItem throws)
+  const throwingStorage = {
+    getItem() { throw new Error('SecurityError'); },
+    removeItem() {},
+  };
+  await assert.rejects(
+    () => manager.restoreStaleThreadsToCacheWithDb(createMockIdbDatabase(), { storage: throwingStorage }),
+    (err) => {
+      assert.equal(err.code, 'BACKUP_UNREADABLE');
+      assert.equal(err.message, 'The stored stale-cache backup could not be read.');
+      return true;
+    },
+  );
+
+  // 6. restoreStaleThreadsToCacheWithDb: corrupted backup
+  const corruptedStorage = { getItem: () => '{broken json', removeItem() {} };
+  await assert.rejects(
+    () => manager.restoreStaleThreadsToCacheWithDb(createMockIdbDatabase(), { storage: corruptedStorage }),
+    (err) => {
+      assert.equal(err.code, 'BACKUP_CORRUPTED');
+      assert.equal(err.message, 'The stored stale-cache backup is corrupted or unreadable.');
+      return true;
+    },
+  );
+
+  // 7. restoreStaleThreadsToCacheWithDb: invalid backup records
+  const invalidRecordsStorage = {
+    getItem: () => JSON.stringify({
+      savedAt: '2026-12-20T15:30:00.000Z',
+      entries: [{ id: '', base64: 'AQID' }],
+    }),
+    removeItem() {},
+  };
+  await assert.rejects(
+    () => manager.restoreStaleThreadsToCacheWithDb(createMockIdbDatabase(), { storage: invalidRecordsStorage }),
+    (err) => {
+      assert.equal(err.code, 'BACKUP_INVALID_RECORDS');
+      assert.equal(err.message, 'The stored stale-cache backup contains invalid chat records.');
+      return true;
+    },
+  );
+
+  // 8. restoreStaleThreadsToCacheWithDb: readwrite transaction error and abort fallback codes
+  const validBackup = JSON.stringify({
+    savedAt: '2026-12-20T15:30:00.000Z',
+    entries: [{ id: 'thread-1', base64: manager.bytesToBase64(new Uint8Array([1, 2, 3])) }],
+  });
+  const createTxEventDb = (event) => ({
+    transaction() {
+      const tx = {
+        oncomplete: null,
+        onerror: null,
+        onabort: null,
+        error: null,
+        objectStore: () => ({ put() {} }),
+      };
+      queueMicrotask(() => tx[event]?.());
+      return tx;
+    },
+  });
+
+  await assert.rejects(
+    () => manager.restoreStaleThreadsToCacheWithDb(createTxEventDb('onerror'), {
+      storage: { getItem: () => validBackup, removeItem() {} },
+    }),
+    (err) => {
+      assert.equal(err.code, 'BACKUP_RESTORE_TX_ERROR');
+      assert.equal(err.message, 'Failed to restore backup into Zapia cache.');
+      return true;
+    },
+  );
+
+  await assert.rejects(
+    () => manager.restoreStaleThreadsToCacheWithDb(createTxEventDb('onabort'), {
+      storage: { getItem: () => validBackup, removeItem() {} },
+    }),
+    (err) => {
+      assert.equal(err.code, 'BACKUP_RESTORE_TX_ABORTED');
+      assert.equal(err.message, 'Backup restore transaction was aborted.');
+      return true;
+    },
+  );
+});
+
+test('formatUserError localizes all backup and cache error codes in en and pt-BR and falls back for uncoded errors', () => {
+  const backupCodes = [
+    'THREAD_CACHE_UNAVAILABLE',
+    'THREAD_CACHE_STORE_MISSING',
+    'BACKUP_INVALID_BASE64',
+    'BACKUP_NOT_FOUND',
+    'BACKUP_UNREADABLE',
+    'BACKUP_CORRUPTED',
+    'BACKUP_INVALID_RECORDS',
+    'BACKUP_RESTORE_TX_ERROR',
+    'BACKUP_RESTORE_TX_ABORTED',
+  ];
+
+  for (const code of backupCodes) {
+    const err = manager.createCodedError(code, 'Raw English internal message');
+    const enMsg = manager.formatUserError(err, 'en');
+    const ptMsg = manager.formatUserError(err, 'pt-BR');
+    assert.ok(enMsg && enMsg !== 'Raw English internal message', `en message must be localized for ${code}`);
+    assert.ok(ptMsg && ptMsg !== 'Raw English internal message', `pt-BR message must be localized for ${code}`);
+    assert.notEqual(ptMsg, enMsg, `pt-BR and en messages must differ for ${code}`);
+    assert.notEqual(enMsg, manager.MESSAGES.en['error.generic'], `en message must not fall back to generic for ${code}`);
+    assert.notEqual(ptMsg, manager.MESSAGES['pt-BR']['error.generic'], `pt-BR message must not fall back to generic for ${code}`);
+    assert.doesNotMatch(enMsg, /\b(?:IndexedDB|base64|objectStore|readwrite)\b/i);
+    assert.doesNotMatch(ptMsg, /\b(?:IndexedDB|base64|objectStore|readwrite)\b/i);
+  }
+
+  // Raw uncoded DOMException / Error falls back to localized error.generic instead of leaking English text
+  const rawError = new DOMException('Disk quota or abort error', 'AbortError');
+  assert.equal(manager.formatUserError(rawError, 'pt-BR'), manager.MESSAGES['pt-BR']['error.generic']);
+  assert.equal(manager.formatUserError(rawError, 'en'), manager.MESSAGES.en['error.generic']);
+});
+
+test('openSettingsDialog in pt-BR announces localized Portuguese errors on backup restore failure without leaking English text', async () => {
+  let idbMode = 'missing-store';
+  const mockIdb = {
+    open() {
+      const req = { result: null, error: null, onsuccess: null, onerror: null, onupgradeneeded: null };
+      queueMicrotask(() => {
+        if (idbMode === 'missing-store') {
+          req.result = {
+            objectStoreNames: { contains: () => false },
+            close() {},
+          };
+          req.onsuccess?.();
+          return;
+        }
+        req.result = {
+          objectStoreNames: { contains: (name) => name === 'box' },
+          close() {},
+          transaction() {
+            const tx = {
+              oncomplete: null,
+              onerror: null,
+              onabort: null,
+              error: null,
+              objectStore: () => ({ put() {} }),
+            };
+            queueMicrotask(() => {
+              if (idbMode === 'tx-abort-null') {
+                tx.error = null;
+                tx.onabort?.();
+              } else if (idbMode === 'tx-raw-error') {
+                tx.error = new Error('Disk write failed');
+                tx.onerror?.();
+              }
+            });
+            return tx;
+          },
+        };
+        req.onsuccess?.();
+      });
+      return req;
+    },
+  };
+
+  const env = bootUserscriptHarness(
+    [{ id: 'chat-1', threadId: 'thread-1', title: 'Conversa Teste', pinned: false }],
+    {
+      indexedDB: mockIdb,
+      setupDom: (doc) => {
+        doc.documentElement.setAttribute('lang', 'pt-BR');
+      },
+      initialLocalStorage: {
+        zapia_manager_preferences_v1: JSON.stringify({
+          locale: 'pt-BR',
+          prefixes: ['✔', '🟡'],
+          shortcuts: {
+            'prefix-check': { altKey: true, shiftKey: false, ctrlKey: false, metaKey: false, code: 'KeyC' },
+            'prefix-yellow': { altKey: true, shiftKey: false, ctrlKey: false, metaKey: false, code: 'KeyY' },
+            delete: { altKey: true, shiftKey: false, ctrlKey: false, metaKey: false, code: 'KeyX' },
+          },
+        }),
+      },
+    },
+  );
+
+  let reloadCount = 0;
+  env.sandbox.location.reload = () => {
+    reloadCount += 1;
+  };
+
+  const clickEl = (el) => el.dispatchEvent({
+    type: 'click',
+    bubbles: true,
+    preventDefault() {},
+    stopPropagation() {},
+  });
+
+  try {
+    const sampleBytes = new TextEncoder().encode('restored-chat-record');
+    env.sandbox.localStorage.setItem(manager.STALE_BACKUP_KEY, JSON.stringify({
+      savedAt: '2026-12-20T15:30:00.000Z',
+      entries: [{ id: 'stale-thread-9', base64: manager.bytesToBase64(sampleBytes) }],
+    }));
+
+    const trigger = env.doc.querySelector('.zapia-manager-settings-trigger');
+    assert.ok(trigger, 'settings trigger must be mounted');
+    clickEl(trigger);
+    const dialog = env.doc.querySelector('dialog[open].zapia-manager-settings');
+    assert.ok(dialog, 'settings dialog must open');
+
+    const backupSection = dialog.querySelector('.zapia-manager-settings-backup-section');
+    assert.ok(backupSection, 'backup section must render');
+    const backupButtons = backupSection.querySelectorAll('button');
+    const restoreBtn = backupButtons.find((btn) => btn.textContent === 'Restaurar cópia');
+    const clearBtn = backupButtons.find((btn) => btn.textContent === 'Limpar cópia');
+    assert.ok(restoreBtn, 'pt-BR restore button must exist');
+    assert.ok(clearBtn, 'pt-BR clear button must exist');
+
+    const triggerRestoreAndWait = async () => {
+      clickEl(restoreBtn);
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      const confirmDialog = env.doc.querySelector('dialog[open].zapia-manager-confirm-dialog');
+      assert.ok(confirmDialog, 'confirm dialog must open');
+      const confirmRestoreBtn = confirmDialog.querySelectorAll('button')
+        .find((btn) => btn.textContent === 'Restaurar cópia');
+      assert.ok(confirmRestoreBtn, 'confirm restore button must exist');
+      clickEl(confirmRestoreBtn);
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    };
+
+    // Case 1: Coded THREAD_CACHE_STORE_MISSING failure
+    idbMode = 'missing-store';
+    await triggerRestoreAndWait();
+    const alertEl = dialog.querySelector('.zapia-manager-dialog-alert');
+    assert.equal(
+      alertEl.textContent,
+      `Não foi possível restaurar a cópia: ${manager.MESSAGES['pt-BR']['error.threadCacheStoreMissing']}`,
+    );
+    assert.doesNotMatch(alertEl.textContent, /Zapia thread cache store not found/);
+    assert.equal(restoreBtn.disabled, false);
+    assert.equal(clearBtn.disabled, false);
+    assert.equal(reloadCount, 0);
+
+    // Case 2: Coded BACKUP_RESTORE_TX_ABORTED failure
+    idbMode = 'tx-abort-null';
+    await triggerRestoreAndWait();
+    assert.equal(
+      alertEl.textContent,
+      `Não foi possível restaurar a cópia: ${manager.MESSAGES['pt-BR']['error.backupRestoreTxAborted']}`,
+    );
+    assert.doesNotMatch(alertEl.textContent, /Backup restore transaction was aborted/);
+    assert.equal(restoreBtn.disabled, false);
+    assert.equal(clearBtn.disabled, false);
+    assert.equal(reloadCount, 0);
+
+    // Case 3: Raw uncoded tx.error falls back to localized pt-BR error.generic
+    idbMode = 'tx-raw-error';
+    await triggerRestoreAndWait();
+    assert.equal(
+      alertEl.textContent,
+      `Não foi possível restaurar a cópia: ${manager.MESSAGES['pt-BR']['error.generic']}`,
+    );
+    assert.doesNotMatch(alertEl.textContent, /Disk write failed/);
+    assert.equal(restoreBtn.disabled, false);
+    assert.equal(clearBtn.disabled, false);
+    assert.equal(reloadCount, 0);
+  } finally {
+    env.sandbox.__zapiaManager.dispose();
+  }
+});
+
