@@ -9467,6 +9467,142 @@ test('Settings dialog renders Stale cache backup section conditionally, clears b
   }
 });
 
+test('Settings restore backup button stays focusable with aria-disabled while restoring, suppresses duplicate clicks, and preserves dialog focus on error', async () => {
+  let idbOpenCalls = 0;
+  let pendingOpenReq = null;
+  const mockIdb = {
+    open(name) {
+      idbOpenCalls += 1;
+      const req = { result: null, error: null, onupgradeneeded: null, onsuccess: null, onerror: null };
+      if (name === 'basechatsbox') {
+        pendingOpenReq = req;
+      } else {
+        queueMicrotask(() => {
+          req.error = new Error(`Unexpected DB ${name}`);
+          req.onerror?.();
+        });
+      }
+      return req;
+    },
+  };
+
+  const env = bootUserscriptHarness(
+    [{ id: 'chat-1', threadId: 'thread-1', title: 'Sample Chat', pinned: false }],
+    { indexedDB: mockIdb },
+  );
+
+  const clickEl = (el) => el.dispatchEvent({
+    type: 'click',
+    bubbles: true,
+    preventDefault() {},
+    stopPropagation() {},
+  });
+
+  try {
+    // Verify MockElement blurs focused controls to document.body when disabled
+    const probeBtn = env.doc.createElement('button');
+    env.doc.body.appendChild(probeBtn);
+    probeBtn.focus();
+    assert.equal(env.doc.activeElement === probeBtn, true);
+    probeBtn.disabled = true;
+    assert.equal(env.doc.activeElement === env.doc.body, true, 'disabling a focused element must blur to document.body');
+    probeBtn.remove();
+
+    // Verify CSS applies disabled appearance to [aria-disabled="true"] and skips hover styling
+    const styleEl = env.doc.querySelector('style[data-zapia-manager-style="true"]');
+    assert.ok(styleEl, 'manager stylesheet must be mounted');
+    assert.match(styleEl.textContent, /\.zapia-manager-button:hover:not\(:disabled\):not\(\[aria-disabled="true"\]\)/);
+    assert.match(styleEl.textContent, /\.zapia-manager-button:disabled,\s*\.zapia-manager-button\[aria-disabled="true"\]\s*\{[^}]*opacity:\s*\.45;[^}]*cursor:\s*default;/);
+
+    const sampleBytes = new TextEncoder().encode('restored-chat-record');
+    const sampleBase64 = manager.bytesToBase64(sampleBytes);
+    env.sandbox.localStorage.setItem(manager.STALE_BACKUP_KEY, JSON.stringify({
+      savedAt: '2026-12-20T15:30:00.000Z',
+      entries: [{ id: 'stale-thread-9', base64: sampleBase64 }],
+    }));
+
+    const trigger = env.doc.querySelector('.zapia-manager-settings-trigger');
+    assert.ok(trigger, 'settings trigger must be mounted');
+    clickEl(trigger);
+    const dialog = env.doc.querySelector('dialog[open].zapia-manager-settings');
+    assert.ok(dialog, 'settings dialog must open');
+
+    const backupSection = dialog.querySelector('.zapia-manager-settings-backup-section');
+    assert.ok(backupSection, 'backup section must render');
+    const backupButtons = backupSection.querySelectorAll('button');
+    const restoreBtn = backupButtons.find((btn) => btn.textContent === 'Restore backup');
+    const clearBtn = backupButtons.find((btn) => btn.textContent === 'Clear backup');
+    const cancelBtn = dialog.querySelector('.zapia-manager-settings-actions').querySelectorAll('button')
+      .find((btn) => /^(Cancel|Cancelar)$/.test(btn.textContent));
+    assert.ok(restoreBtn && clearBtn && cancelBtn);
+
+    const startRestoreAndConfirm = async () => {
+      pendingOpenReq = null;
+      restoreBtn.focus();
+      assert.equal(env.doc.activeElement === restoreBtn, true);
+      clickEl(restoreBtn);
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      const confirmDialog = env.doc.querySelector('dialog[open].zapia-manager-confirm-dialog');
+      assert.ok(confirmDialog, 'Restore backup must open showConfirmDialog');
+      const confirmRestoreBtn = confirmDialog.querySelectorAll('button')
+        .find((btn) => btn.textContent === 'Restore backup');
+      assert.ok(confirmRestoreBtn);
+      clickEl(confirmRestoreBtn);
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    };
+
+    // 1. In-flight restore keeps focus on restoreBtn with aria-disabled/aria-busy and blocks duplicate clicks
+    idbOpenCalls = 0;
+    await startRestoreAndConfirm();
+    assert.ok(pendingOpenReq, 'restoreStaleThreadsFromBackup should be awaiting IndexedDB open');
+    assert.equal(idbOpenCalls, 1);
+    assert.equal(restoreBtn.disabled, false, 'restoreBtn must stay natively enabled while restoring');
+    assert.equal(restoreBtn.getAttribute('aria-disabled'), 'true');
+    assert.equal(restoreBtn.getAttribute('aria-busy'), 'true');
+    assert.equal(clearBtn.disabled, true, 'clearBtn must be disabled while restoring');
+    assert.equal(env.doc.activeElement === restoreBtn, true, 'focus must stay on restoreBtn while restoring');
+
+    // Duplicate click while restoring is ignored
+    clickEl(restoreBtn);
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    assert.equal(Boolean(env.doc.querySelector('dialog[open].zapia-manager-confirm-dialog')), false, 'duplicate click must not reopen confirm dialog');
+    assert.equal(idbOpenCalls, 1, 'duplicate click must not trigger a second IDB restore');
+
+    // Reject restore -> clears aria-disabled/aria-busy, re-enables clearBtn, announces error, retains focus on restoreBtn
+    pendingOpenReq.error = new Error('IDB write failed');
+    pendingOpenReq.onerror?.();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+
+    assert.equal(restoreBtn.disabled, false);
+    assert.equal(restoreBtn.getAttribute('aria-disabled'), null);
+    assert.equal(restoreBtn.getAttribute('aria-busy'), null);
+    assert.equal(clearBtn.disabled, false);
+    assert.match(dialog.querySelector('.zapia-manager-dialog-alert').textContent, /IDB write failed/);
+    assert.equal(env.doc.activeElement === restoreBtn, true, 'focus must remain on restoreBtn after restore error');
+
+    // 2. If user moves focus to another control inside dialog while restoring, error does not steal focus
+    await startRestoreAndConfirm();
+    assert.equal(idbOpenCalls, 2);
+    cancelBtn.focus();
+    assert.equal(env.doc.activeElement === cancelBtn, true);
+    pendingOpenReq.error = new Error('IDB busy');
+    pendingOpenReq.onerror?.();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    assert.equal(env.doc.activeElement === cancelBtn, true, 'error recovery must not steal focus from another control inside dialog');
+
+    // 3. If focus escapes dialog to document.body while restoring, error restores focus to restoreBtn
+    await startRestoreAndConfirm();
+    assert.equal(idbOpenCalls, 3);
+    env.doc.activeElement = env.doc.body;
+    pendingOpenReq.error = new Error('IDB disconnected');
+    pendingOpenReq.onerror?.();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    assert.equal(env.doc.activeElement === restoreBtn, true, 'error recovery must restore focus to restoreBtn when focus escaped dialog');
+  } finally {
+    env.sandbox.__zapiaManager.dispose();
+  }
+});
+
 test('pooled rows render updated title, unread, pending, active, and selection state when restored and evict removed/hidden chats', () => {
   const chats = [
     { id: 'chat-1', title: 'Alpha Chat', pinned: false, threadId: 'thread-1' },
