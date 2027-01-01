@@ -449,7 +449,7 @@ export class MockElement extends MockNode {
     this.listeners = this._listeners;
     this.value = '';
     this.checked = false;
-    this.disabled = false;
+    this._disabled = false;
     this.type = '';
     this.title = '';
     this.id = '';
@@ -774,6 +774,21 @@ export class MockElement extends MockNode {
       this.ownerDocument.dispatchEvent?.(event);
     }
     return !event.defaultPrevented;
+  }
+
+  get disabled() {
+    return this._disabled;
+  }
+
+  set disabled(value) {
+    const next = Boolean(value);
+    this._disabled = next;
+    if (next) {
+      this.focused = false;
+      if (this.ownerDocument && this.ownerDocument.activeElement === this) {
+        this.ownerDocument.activeElement = this.ownerDocument.body ?? null;
+      }
+    }
   }
 
   focus(options) {

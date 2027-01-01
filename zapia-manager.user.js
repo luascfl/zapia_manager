@@ -3003,6 +3003,9 @@
       element.addEventListener('click', async (event) => {
         event.preventDefault();
         event.stopPropagation();
+        if (element.getAttribute?.('aria-disabled') === 'true') {
+          return;
+        }
 
         try {
           await handler();
@@ -4641,8 +4644,8 @@
       @media (prefers-reduced-motion: reduce) { .zapia-manager-progress-bar.is-indeterminate { animation: none; } }
       @keyframes zapia-manager-progress-slide { 0% { transform: translateX(-100%); } 100% { transform: translateX(260%); } }
       .zapia-manager-button { border: 1px solid var(--zm-border-control); border-radius: 6px; background: transparent; color: inherit; cursor: pointer; font: inherit; min-block-size: 28px; padding: 4px 7px; pointer-events: auto !important; }
-      .zapia-manager-button:hover:not(:disabled) { background: var(--zm-surface-hover); }
-      .zapia-manager-button:disabled { opacity: .45; cursor: default; }
+      .zapia-manager-button:hover:not(:disabled):not([aria-disabled="true"]) { background: var(--zm-surface-hover); }
+      .zapia-manager-button:disabled, .zapia-manager-button[aria-disabled="true"] { opacity: .45; cursor: default; }
       .zapia-manager-settings-trigger, .zapia-manager-minimize-trigger { display: inline-flex; align-items: center; justify-content: center; border: 0; font-size: 13px; color: #b3baba; padding: 0; inline-size: 24px; block-size: 24px; min-inline-size: 24px; min-block-size: 24px; line-height: 1; }
       .zapia-manager-filter-chips { display: flex; flex-wrap: wrap; align-items: center; gap: 5px; min-inline-size: 0; }
       .zapia-manager-filter-unread-group { display: inline-flex; align-items: center; gap: 5px; max-inline-size: 100%; }
@@ -8466,12 +8469,13 @@
 
       let restoreBackupBtn = null;
       let clearBackupBtn = null;
+      let isRestoringBackup = false;
 
       restoreBackupBtn = textButton(
         t('settings.restoreBackup'),
         t('settings.restoreBackupTooltip'),
         async () => {
-          if (!staleBackup.valid || staleBackup.entryCount === 0) return;
+          if (isRestoringBackup || !staleBackup.valid || staleBackup.entryCount === 0) return;
           const timestamp = formatBackupTimestamp(staleBackup.savedAt);
           const choice = await showConfirmDialog({
             title: t('settings.restoreBackupConfirmTitle'),
@@ -8485,17 +8489,29 @@
           });
           if (choice !== 'restore') return;
 
-          restoreBackupBtn.disabled = true;
+          isRestoringBackup = true;
+          restoreBackupBtn.disabled = false;
+          restoreBackupBtn.setAttribute('aria-disabled', 'true');
+          restoreBackupBtn.setAttribute('aria-busy', 'true');
           clearBackupBtn.disabled = true;
           try {
             await restoreStaleThreadsFromBackup();
           } catch (error) {
+            isRestoringBackup = false;
+            restoreBackupBtn.removeAttribute('aria-disabled');
+            restoreBackupBtn.removeAttribute('aria-busy');
             restoreBackupBtn.disabled = !staleBackup.valid || staleBackup.entryCount === 0;
             clearBackupBtn.disabled = false;
             managed.announce(
               t('settings.restoreBackupFailed', { reason: error?.message || t('error.unknown') }),
               'error',
             );
+            const activeElement = document.activeElement;
+            if (!activeElement || !dialog.contains?.(activeElement)) {
+              if (!focusIfAvailable(restoreBackupBtn, document)) {
+                focusIfAvailable(save, document);
+              }
+            }
             return;
           }
           window.location.reload();
