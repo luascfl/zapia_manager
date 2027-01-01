@@ -2613,6 +2613,65 @@
     return true;
   }
 
+  function isMinimizeControl(element) {
+    if (!element) return false;
+    const focusKey = element.dataset?.focusKey ?? element.getAttribute?.('data-focus-key');
+    return Boolean(
+      focusKey === 'panel:minimize'
+      || element.classList?.contains('zapia-manager-minimize-trigger'),
+    );
+  }
+
+  function isControlHiddenForFocus(
+    element,
+    { doc = null, minimized = false, checkComputedStyle = true } = {},
+  ) {
+    if (!element) return true;
+    const minimizeControl = isMinimizeControl(element);
+    if (minimized && !minimizeControl) return true;
+
+    const view = checkComputedStyle
+      ? (doc?.defaultView ?? element.ownerDocument?.defaultView ?? null)
+      : null;
+    const getComputedStyleFn = typeof view?.getComputedStyle === 'function'
+      ? view.getComputedStyle.bind(view)
+      : null;
+
+    let current = element;
+    while (current && (current.nodeType === undefined || current.nodeType === 1)) {
+      if (
+        current.hidden
+        || current.hasAttribute?.('hidden')
+        || current.getAttribute?.('hidden') != null
+        || current.getAttribute?.('aria-hidden') === 'true'
+        || current.classList?.contains('is-sidebar-hidden')
+        || (current.classList?.contains('is-minimized') && !minimizeControl)
+        || current.style?.display === 'none'
+        || current.style?.visibility === 'hidden'
+        || current.style?.visibility === 'collapse'
+      ) {
+        return true;
+      }
+      if (getComputedStyleFn && current.nodeType === 1) {
+        const computed = getComputedStyleFn(current);
+        if (
+          computed?.display === 'none'
+          || computed?.visibility === 'hidden'
+          || computed?.visibility === 'collapse'
+        ) {
+          return true;
+        }
+      }
+      current = current.parentElement ?? (current.parentNode?.nodeType === 1 ? current.parentNode : null);
+    }
+
+    return false;
+  }
+
+  function isControlVisibleForFocus(element, options) {
+    return Boolean(element) && !isControlHiddenForFocus(element, options);
+  }
+
   function focusIfAvailable(element, doc = null) {
     if (
       !element
@@ -2620,11 +2679,12 @@
       || !element.isConnected
       || element.disabled
       || typeof element.focus !== 'function'
+      || !isControlVisibleForFocus(element, { doc })
     ) {
       return false;
     }
     element.focus();
-    return true;
+    return doc ? doc.activeElement === element : true;
   }
 
   function createManagedDialog({
@@ -3177,11 +3237,10 @@
       const row = parsedRow ? element.closest?.('.zapia-manager-chat-option') : null;
       const rowIndex = row && row.dataset?.rowIndex !== undefined ? Number(row.dataset.rowIndex) : -1;
       const inToolbar = Boolean(element.closest?.('.zapia-manager-filters'));
-      const hidden = Boolean(
-        (minimized && key !== 'panel:minimize')
-        || element.hidden
-        || element.closest?.('[hidden]'),
-      );
+      const hidden = isControlHiddenForFocus(element, {
+        minimized,
+        checkComputedStyle: false,
+      });
       return {
         key,
         disabled: Boolean(element.disabled),
@@ -3886,15 +3945,14 @@
 
     function findPanelFallbackControl() {
       const panel = doc.querySelector?.('[data-zapia-manager-panel]');
-      if (!panel || !panel.isConnected) return null;
+      if (!panel || !panel.isConnected || panel.classList?.contains('is-sidebar-hidden')) return null;
+      const minimized = Boolean(panel.classList?.contains('is-minimized'));
       const candidates = panel.querySelectorAll?.(
         'button, input, select, textarea, a[href], [tabindex]',
       ) ?? [];
       for (const candidate of candidates) {
         if (candidate.disabled) continue;
-        if (candidate.hidden || candidate.style?.display === 'none' || candidate.getAttribute?.('aria-hidden') === 'true') {
-          continue;
-        }
+        if (!isControlVisibleForFocus(candidate, { doc, minimized })) continue;
         const tabIndexAttr = candidate.getAttribute?.('tabindex');
         if (tabIndexAttr !== null && tabIndexAttr !== undefined && Number(tabIndexAttr) < 0) continue;
         if (typeof candidate.tabIndex === 'number' && candidate.tabIndex < 0) continue;
@@ -3912,8 +3970,13 @@
       if (focusIfAvailable(overflowBtn, doc)) return true;
       const firstVisibleToast = toastStack?.children?.[0] ?? null;
       if (focusIfAvailable(firstVisibleToast, doc)) return true;
+      const panel = doc.querySelector?.('[data-zapia-manager-panel]');
+      if (panel?.classList?.contains('is-sidebar-hidden')) return false;
       if (focusIfAvailable(findPanelFallbackControl(), doc)) return true;
-      return focusIfAvailable(doc.querySelector?.('.zapia-manager-settings-trigger'), doc);
+      const fallbackSelector = panel?.classList?.contains('is-minimized')
+        ? '.zapia-manager-minimize-trigger'
+        : '.zapia-manager-settings-trigger';
+      return focusIfAvailable(doc.querySelector?.(fallbackSelector), doc);
     }
 
     function dismissNotice(id) {
