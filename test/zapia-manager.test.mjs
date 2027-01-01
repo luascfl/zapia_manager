@@ -5241,6 +5241,196 @@ test('Dismiss all moves focus to panel fallback when closed, while unfocused aut
   center.dispose();
 });
 
+test('minimized panel routes notification fallback focus to visible minimize trigger across single dismiss, Dismiss all, and drawer close', () => {
+  const doc = createFakeDom();
+  const clock = createFakeClock();
+  const panel = doc.createElement('section');
+  panel.dataset.zapiaManagerPanel = 'true';
+  panel.classList.add('zapia-manager-sidebar', 'is-minimized');
+  const headingActions = doc.createElement('div');
+  headingActions.className = 'zapia-manager-panel-heading-actions';
+  const settingsBtn = doc.createElement('button');
+  settingsBtn.className = 'zapia-manager-settings-trigger';
+  settingsBtn.dataset.focusKey = 'panel:settings';
+  const minimizeBtn = doc.createElement('button');
+  minimizeBtn.className = 'zapia-manager-minimize-trigger';
+  minimizeBtn.dataset.focusKey = 'panel:minimize';
+  headingActions.append(settingsBtn, minimizeBtn);
+  panel.append(headingActions);
+  doc.body.append(panel);
+
+  const center = manager.createNotificationCenter({
+    doc,
+    setTimeoutFn: clock.setTimeout,
+    clearTimeoutFn: clock.clearTimeout,
+    now: clock.now,
+    initialAutoHideInfo: false,
+  });
+
+  center.mount();
+
+  // 1. Single toast dismissal via Dismiss button while minimized focuses minimize trigger
+  center.notify('Single minimized notice', 'warning');
+  const { toastStack } = center.getRegions();
+  const dismissBtn = toastStack.children[0].querySelector('.zapia-manager-toast-dismiss');
+  dismissBtn.focus();
+  dismissBtn.click();
+  assert.equal(toastStack.children.length, 0);
+  assert.equal(doc.activeElement, minimizeBtn);
+  assert.equal(settingsBtn.focusCount, 0);
+  assert.equal(minimizeBtn.focusCount, 1);
+
+  // 1b. Single toast dismissal via Escape while minimized also focuses minimize trigger
+  center.notify('Escape minimized notice', 'warning');
+  const escapeToast = toastStack.children[0];
+  escapeToast.focus();
+  escapeToast.dispatch('keydown', { key: 'Escape' });
+  assert.equal(toastStack.children.length, 0);
+  assert.equal(doc.activeElement, minimizeBtn);
+  assert.equal(settingsBtn.focusCount, 0);
+  assert.equal(minimizeBtn.focusCount, 2);
+
+  // 2. Dismiss all while minimized focuses minimize trigger
+  center.notify('Batch notice A', 'warning');
+  center.notify('Batch notice B', 'warning');
+  const dismissAllBtn = center.getRegions().toastControls.querySelector('.zapia-manager-toast-dismiss-all');
+  assert.ok(dismissAllBtn);
+  dismissAllBtn.focus();
+  dismissAllBtn.click();
+  assert.equal(center.getState().activeCount, 0);
+  assert.equal(doc.activeElement, minimizeBtn);
+  assert.equal(settingsBtn.focusCount, 0);
+  assert.equal(minimizeBtn.focusCount, 3);
+
+  // 3. Drawer close while minimized (even when opened from settings trigger before minimizing or transient trigger) focuses minimize trigger
+  panel.classList.remove('is-minimized');
+  settingsBtn.focus();
+  const settingsFocusBefore = settingsBtn.focusCount;
+  center.toggleDrawer();
+  panel.classList.add('is-minimized');
+  center.closeDrawer({ restoreFocus: true });
+  assert.equal(center.getState().drawerOpen, false);
+  assert.equal(doc.activeElement, minimizeBtn);
+  assert.equal(settingsBtn.focusCount, settingsFocusBefore);
+  assert.equal(minimizeBtn.focusCount, 4);
+
+  const transientTrigger = doc.createElement('button');
+  doc.body.append(transientTrigger);
+  transientTrigger.focus();
+  center.openDrawer();
+  transientTrigger.remove();
+  center.closeDrawer({ restoreFocus: true });
+  assert.equal(doc.activeElement, minimizeBtn);
+  assert.equal(settingsBtn.focusCount, settingsFocusBefore);
+  assert.equal(minimizeBtn.focusCount, 5);
+
+  center.dispose();
+});
+
+test('notification focus fallback skips hidden sidebar, hidden/aria-hidden ancestors, computed-hidden styles, and ignored focus calls', () => {
+  const doc = createFakeDom();
+  const clock = createFakeClock();
+  const panel = doc.createElement('section');
+  panel.dataset.zapiaManagerPanel = 'true';
+  panel.classList.add('zapia-manager-sidebar', 'is-sidebar-hidden');
+  const settingsBtn = doc.createElement('button');
+  settingsBtn.className = 'zapia-manager-settings-trigger';
+  const minimizeBtn = doc.createElement('button');
+  minimizeBtn.className = 'zapia-manager-minimize-trigger';
+  panel.append(settingsBtn, minimizeBtn);
+  doc.body.append(panel);
+
+  const center = manager.createNotificationCenter({
+    doc,
+    setTimeoutFn: clock.setTimeout,
+    clearTimeoutFn: clock.clearTimeout,
+    now: clock.now,
+    initialAutoHideInfo: false,
+  });
+
+  center.mount();
+
+  // Hidden sidebar: single dismiss, Dismiss all, and drawer close do not attempt to focus panel controls
+  center.notify('Hidden sidebar single', 'warning');
+  const { toastStack } = center.getRegions();
+  const dismissBtn = toastStack.children[0].querySelector('.zapia-manager-toast-dismiss');
+  dismissBtn.focus();
+  dismissBtn.click();
+  assert.equal(settingsBtn.focusCount, 0);
+  assert.equal(minimizeBtn.focusCount, 0);
+
+  center.notify('Hidden sidebar A', 'warning');
+  center.notify('Hidden sidebar B', 'warning');
+  const dismissAllBtn = center.getRegions().toastControls.querySelector('.zapia-manager-toast-dismiss-all');
+  dismissAllBtn.focus();
+  dismissAllBtn.click();
+  assert.equal(settingsBtn.focusCount, 0);
+  assert.equal(minimizeBtn.focusCount, 0);
+
+  const transientTrigger = doc.createElement('button');
+  doc.body.append(transientTrigger);
+  transientTrigger.focus();
+  center.openDrawer();
+  transientTrigger.remove();
+  center.closeDrawer({ restoreFocus: true });
+  assert.equal(settingsBtn.focusCount, 0);
+  assert.equal(minimizeBtn.focusCount, 0);
+
+  // Reveal sidebar, then verify [hidden], .hidden, aria-hidden="true", and computed style filtering
+  panel.classList.remove('is-sidebar-hidden');
+  settingsBtn.remove();
+  minimizeBtn.remove();
+
+  const hiddenAttrGroup = doc.createElement('div');
+  hiddenAttrGroup.setAttribute('hidden', '');
+  const hiddenAttrBtn = doc.createElement('button');
+  hiddenAttrGroup.append(hiddenAttrBtn);
+
+  const hiddenPropGroup = doc.createElement('div');
+  hiddenPropGroup.hidden = true;
+  const hiddenPropBtn = doc.createElement('button');
+  hiddenPropGroup.append(hiddenPropBtn);
+
+  const ariaHiddenGroup = doc.createElement('div');
+  ariaHiddenGroup.setAttribute('aria-hidden', 'true');
+  const ariaHiddenBtn = doc.createElement('button');
+  ariaHiddenGroup.append(ariaHiddenBtn);
+
+  const computedHiddenBtn = doc.createElement('button');
+  const visibleFallbackBtn = doc.createElement('button');
+  panel.append(hiddenAttrGroup, hiddenPropGroup, ariaHiddenGroup, computedHiddenBtn, visibleFallbackBtn);
+
+  doc.defaultView = {
+    getComputedStyle(el) {
+      if (el === computedHiddenBtn) return { display: 'none', visibility: 'visible' };
+      return { display: 'block', visibility: 'visible' };
+    },
+  };
+
+  center.notify('Ancestor filter test', 'warning');
+  const ancestorToast = toastStack.children[0];
+  ancestorToast.focus();
+  ancestorToast.dispatch('keydown', { key: 'Escape' });
+  assert.equal(doc.activeElement, visibleFallbackBtn);
+  assert.equal(hiddenAttrBtn.focusCount, 0);
+  assert.equal(hiddenPropBtn.focusCount, 0);
+  assert.equal(ariaHiddenBtn.focusCount, 0);
+  assert.equal(computedHiddenBtn.focusCount, 0);
+
+  // Ignored focus() on previousTrigger (does not update doc.activeElement) falls through to visible fallback
+  const ignoredTrigger = doc.createElement('button');
+  doc.body.append(ignoredTrigger);
+  ignoredTrigger.focus();
+  center.openDrawer();
+  let ignoredAttempts = 0;
+  ignoredTrigger.focus = () => { ignoredAttempts += 1; };
+  center.closeDrawer({ restoreFocus: true });
+  assert.equal(ignoredAttempts, 1);
+  assert.equal(doc.activeElement, visibleFallbackBtn);
+
+  center.dispose();
+});
+
 test('notification drawer tolerates lightweight document mocks without addEventListener/removeEventListener', () => {
   const fullDoc = createFakeDom();
   const minimalDoc = {
@@ -8064,6 +8254,8 @@ test('View Options and Settings Notification history actions open drawer with ze
     const { doc } = env;
     const panel = doc.querySelector('[data-zapia-manager-panel]');
     assert.ok(panel);
+    // Harness boots without a native nav, so clear is-sidebar-hidden to exercise visible-sidebar focus restoration.
+    panel.classList.remove('is-sidebar-hidden');
 
     // Sidebar header keeps only Settings and Minimize (no bell trigger)
     assert.equal(panel.querySelector('.zapia-manager-notifications-trigger'), null);
@@ -9737,6 +9929,8 @@ test('contextual empty state explains active causes, resets filters atomically w
   });
   try {
     const panel = env.doc.querySelector('[data-zapia-manager-panel]');
+    // Harness boots without a native nav, so clear is-sidebar-hidden to exercise visible-sidebar focus restoration.
+    panel.classList.remove('is-sidebar-hidden');
     const summary = panel.querySelector('.zapia-manager-panel-heading-copy span');
 
     // Enable sort and animation preferences that Reset filters must preserve.
