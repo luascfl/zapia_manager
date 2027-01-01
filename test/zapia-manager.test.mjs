@@ -18392,3 +18392,276 @@ test('readwrite transaction error and abort paths preserve fallback messages for
     (err) => err === abortErr,
   );
 });
+
+test('suggestion pill Dismiss restores prior focus, prefers panel:minimize when minimized, and falls back to composer without stealing external focus', () => {
+  const chats = [
+    { id: 'c1', threadId: 't1', title: 'Sprint Review', pinned: false },
+  ];
+  const env = bootUserscriptHarness(chats, {
+    activeElementIsBody: true,
+    transformSource: (src) => src.replace(
+      'window.__zapiaManager = Object.freeze({',
+      `window.__pillFocusTest = {
+        applyChatIdButtonPlan,
+        removeChatIdButton,
+        findPanelFallbackControl,
+        setComposerNode: (node) => { layoutGeometryCache.composerNode = node; },
+        clearDismissed: () => { dismissedChatIdSuggestions.clear(); },
+      };
+      window.__zapiaManager = Object.freeze({`,
+    ),
+  });
+
+  try {
+    const hooks = env.sandbox.__pillFocusTest;
+    const plan = {
+      title: 'Sprint Review',
+      id: '12345',
+      route: 't1',
+      signature: 'sig',
+      composerTop: 620,
+      right: 24,
+    };
+
+    const focusPillFrom = (target, prior) => {
+      target.focus();
+      target.dispatchEvent({ type: 'focusin', relatedTarget: prior, bubbles: true });
+    };
+
+    // 1. CSS rule styles both :disabled and [aria-disabled="true"] on Apply button
+    const styleEl = env.doc.querySelector('[data-zapia-manager-style]');
+    assert.ok(styleEl);
+    assert.match(
+      styleEl.textContent,
+      /\.zapia-manager-chat-id-apply:is\(:disabled,\s*\[aria-disabled="true"\]\)\s*\{\s*cursor:\s*wait;\s*opacity:\s*\.6;\s*\}/,
+    );
+
+    // 2. Dismiss restores recorded prior control even after focus moves from Apply -> Dismiss inside the pill
+    const priorBtn = env.doc.createElement('button');
+    priorBtn.id = 'prior-control';
+    env.doc.body.appendChild(priorBtn);
+    priorBtn.focus();
+
+    hooks.applyChatIdButtonPlan(plan);
+    const applyBtn = env.doc.querySelector('.zapia-manager-chat-id-apply');
+    const dismissBtn = env.doc.querySelector('.zapia-manager-chat-id-dismiss');
+    assert.ok(applyBtn && dismissBtn);
+
+    focusPillFrom(applyBtn, priorBtn);
+    focusPillFrom(dismissBtn, applyBtn);
+    dismissBtn.dispatchEvent({ type: 'click' });
+
+    assert.equal(Boolean(env.doc.querySelector('.zapia-manager-chat-id')), false, 'pill should be removed on Dismiss');
+    assert.equal(env.doc.activeElement === priorBtn, true, 'Dismiss should restore focus to recorded prior control');
+
+    // 3. When prior control is disconnected, Dismiss falls back to panel control; when minimized, prefers panel:minimize
+    hooks.clearDismissed();
+    hooks.applyChatIdButtonPlan(plan);
+    const dismissBtn2 = env.doc.querySelector('.zapia-manager-chat-id-dismiss');
+    assert.ok(dismissBtn2);
+
+    const panel = env.doc.querySelector('[data-zapia-manager-panel]');
+    const minimizeBtn = panel?.querySelector('[data-focus-key="panel:minimize"]');
+    assert.ok(panel && minimizeBtn);
+    panel.classList.add('is-minimized');
+
+    focusPillFrom(dismissBtn2, priorBtn);
+    priorBtn.remove();
+    dismissBtn2.dispatchEvent({ type: 'click' });
+
+    assert.equal(
+      env.doc.activeElement === minimizeBtn,
+      true,
+      'Dismiss should prefer [data-focus-key="panel:minimize"] when panel is minimized',
+    );
+    panel.classList.remove('is-minimized');
+
+    // 4. When focus entered from body and panel is open, Dismiss falls back to first eligible panel control
+    hooks.clearDismissed();
+    hooks.applyChatIdButtonPlan(plan);
+    const dismissBtn3 = env.doc.querySelector('.zapia-manager-chat-id-dismiss');
+    assert.ok(dismissBtn3);
+    focusPillFrom(dismissBtn3, env.doc.body);
+    dismissBtn3.dispatchEvent({ type: 'click' });
+
+    const expectedFallback = hooks.findPanelFallbackControl(env.doc);
+    assert.ok(expectedFallback);
+    assert.equal(
+      env.doc.activeElement === expectedFallback,
+      true,
+      'Dismiss should fall back to an enabled panel control when prior focus was body',
+    );
+
+    // 5. Non-focused pill removal does not steal focus from external controls
+    hooks.clearDismissed();
+    hooks.applyChatIdButtonPlan(plan);
+    assert.ok(env.doc.querySelector('.zapia-manager-chat-id'));
+    const externalInput = env.doc.createElement('input');
+    env.doc.body.appendChild(externalInput);
+    externalInput.focus();
+
+    hooks.applyChatIdButtonPlan({ remove: true });
+    assert.equal(Boolean(env.doc.querySelector('.zapia-manager-chat-id')), false);
+    assert.equal(
+      env.doc.activeElement === externalInput,
+      true,
+      'removing an unfocused pill must not steal focus from external controls',
+    );
+
+    // 6. When panel is absent, focused pill removal falls back to layoutGeometryCache.composerNode (and safely no-ops if absent)
+    panel.remove();
+    const composerNode = env.doc.createElement('textarea');
+    env.doc.body.appendChild(composerNode);
+    hooks.setComposerNode(composerNode);
+
+    hooks.clearDismissed();
+    hooks.applyChatIdButtonPlan(plan);
+    const dismissBtn4 = env.doc.querySelector('.zapia-manager-chat-id-dismiss');
+    assert.ok(dismissBtn4);
+    focusPillFrom(dismissBtn4, env.doc.body);
+    dismissBtn4.dispatchEvent({ type: 'click' });
+
+    assert.equal(
+      env.doc.activeElement === composerNode,
+      true,
+      'focused pill removal should fall back to composerNode when panel is absent',
+    );
+
+    // Disconnected composer fallback does not throw
+    composerNode.remove();
+    hooks.clearDismissed();
+    hooks.applyChatIdButtonPlan(plan);
+    const dismissBtn5 = env.doc.querySelector('.zapia-manager-chat-id-dismiss');
+    assert.ok(dismissBtn5);
+    focusPillFrom(dismissBtn5, env.doc.body);
+    assert.doesNotThrow(() => dismissBtn5.dispatchEvent({ type: 'click' }));
+    assert.equal(Boolean(env.doc.querySelector('.zapia-manager-chat-id')), false);
+  } finally {
+    env.sandbox.__zapiaManager.dispose();
+  }
+});
+
+test('suggestion pill Apply retains focus via aria-disabled during rename, blocks duplicate clicks, recovers on failure, and restores focus on post-Apply removal', async () => {
+  const chats = [
+    { id: 'c1', threadId: 't1', title: 'Sprint Review', pinned: false },
+  ];
+  const env = bootUserscriptHarness(chats, {
+    activeElementIsBody: true,
+    transformSource: (src) => src.replace(
+      'async function applyRename(row, transform, { threadId = null } = {}) {',
+      `let __testApplyRenameCalls = 0;
+      let __testApplyRenameImpl = null;
+      async function applyRename(row, transform, { threadId = null } = {}) {
+        __testApplyRenameCalls += 1;
+        if (typeof __testApplyRenameImpl === 'function') {
+          return __testApplyRenameImpl(row, transform, { threadId });
+        }
+        return undefined;
+      }
+      async function __unusedApplyRename(row, transform, { threadId = null } = {}) {`,
+    ).replace(
+      'window.__zapiaManager = Object.freeze({',
+      `window.__pillApplyTest = {
+        applyChatIdButtonPlan,
+        removeChatIdButton,
+        getApplyRenameCalls: () => __testApplyRenameCalls,
+        setApplyRenameImpl: (fn) => { __testApplyRenameImpl = fn; },
+      };
+      window.__zapiaManager = Object.freeze({`,
+    ),
+  });
+
+  try {
+    const hooks = env.sandbox.__pillApplyTest;
+    const plan = {
+      title: 'Sprint Review',
+      id: '1234',
+      route: 't1',
+      signature: 'sig',
+      composerTop: 620,
+      right: 24,
+    };
+
+    const priorBtn = env.doc.createElement('button');
+    priorBtn.id = 'prior-apply-control';
+    env.doc.body.appendChild(priorBtn);
+    priorBtn.focus();
+
+    hooks.applyChatIdButtonPlan(plan);
+    const applyBtn = env.doc.querySelector('.zapia-manager-chat-id-apply');
+    assert.ok(applyBtn);
+
+    applyBtn.focus();
+    applyBtn.dispatchEvent({ type: 'focusin', relatedTarget: priorBtn, bubbles: true });
+
+    // 1. In-flight rename keeps native disabled=false, sets aria-disabled/aria-busy, retains focus, and blocks duplicate clicks
+    let resolveRename;
+    hooks.setApplyRenameImpl(() => new Promise((resolve) => { resolveRename = resolve; }));
+
+    applyBtn.dispatchEvent({ type: 'click' });
+    await Promise.resolve();
+
+    assert.equal(applyBtn.disabled, false, 'Apply button must not use native disabled while busy');
+    assert.equal(applyBtn.getAttribute('aria-disabled'), 'true');
+    assert.equal(applyBtn.getAttribute('aria-busy'), 'true');
+    assert.equal(env.doc.activeElement === applyBtn, true, 'focus must stay on Apply button while rename runs');
+
+    // Re-running applyChatIdButtonPlan mid-flight keeps aria-disabled/aria-busy and focus intact
+    hooks.applyChatIdButtonPlan(plan);
+    assert.equal(applyBtn.disabled, false);
+    assert.equal(applyBtn.getAttribute('aria-disabled'), 'true');
+    assert.equal(applyBtn.getAttribute('aria-busy'), 'true');
+    assert.equal(env.doc.activeElement === applyBtn, true);
+
+    // Duplicate click while busy is ignored
+    applyBtn.dispatchEvent({ type: 'click' });
+    await Promise.resolve();
+    assert.equal(hooks.getApplyRenameCalls(), 1, 'duplicate Apply clicks while busy must be blocked');
+
+    // Finish first rename; post-Apply sync removes pill and restores focus to prior control
+    resolveRename();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+
+    hooks.applyChatIdButtonPlan({
+      ...plan,
+      title: '[1234] Sprint Review',
+    });
+    assert.equal(Boolean(env.doc.querySelector('.zapia-manager-chat-id')), false, 'pill should be removed after rename applies');
+    assert.equal(
+      env.doc.activeElement === priorBtn,
+      true,
+      'post-Apply pill removal should restore focus to recorded prior control',
+    );
+
+    // 2. Failed rename clears aria-disabled/aria-busy and keeps focus on Apply button for retry
+    hooks.applyChatIdButtonPlan(plan);
+    const retryApplyBtn = env.doc.querySelector('.zapia-manager-chat-id-apply');
+    assert.ok(retryApplyBtn);
+    retryApplyBtn.focus();
+    retryApplyBtn.dispatchEvent({ type: 'focusin', relatedTarget: priorBtn, bubbles: true });
+
+    let rejectRename;
+    hooks.setApplyRenameImpl(() => new Promise((_, reject) => { rejectRename = reject; }));
+    retryApplyBtn.dispatchEvent({ type: 'click' });
+    await Promise.resolve();
+
+    assert.equal(retryApplyBtn.getAttribute('aria-disabled'), 'true');
+    assert.equal(retryApplyBtn.getAttribute('aria-busy'), 'true');
+    assert.equal(env.doc.activeElement === retryApplyBtn, true);
+
+    rejectRename(new Error('Network error'));
+    await new Promise((resolve) => setTimeout(resolve, 0));
+
+    assert.equal(retryApplyBtn.disabled, false);
+    assert.equal(retryApplyBtn.getAttribute('aria-disabled'), null, 'aria-disabled should clear after failed rename');
+    assert.equal(retryApplyBtn.getAttribute('aria-busy'), null, 'aria-busy should clear after failed rename');
+    assert.equal(
+      env.doc.activeElement === retryApplyBtn,
+      true,
+      'focus should remain on Apply button for retry after failed rename',
+    );
+  } finally {
+    env.sandbox.__zapiaManager.dispose();
+  }
+});
+
