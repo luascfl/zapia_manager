@@ -15,6 +15,13 @@ const HUSKY_WORD = ['hus', 'ky'].join('');
 const UNFILLED_LINE = ['status:', ' ', 'unfilled'].join('');
 const PLACEHOLDER_LINE = ['_Add descriptive', ' content here (optional)._'].join('');
 const BRACKET_PLACEHOLDER = ['[', 'ServiceName', ']'].join('');
+const RAW_MAIN_USERSCRIPT_URL = [
+  'https://raw',
+  '.githubusercontent.com/',
+  'luascfl/zapia_manager/main/',
+  'zapia-manager.user.js',
+].join('');
+const RELEASE_ASSET_URL = 'https://github.com/luascfl/zapia_manager/releases/latest/download/zapia-manager.user.js';
 
 test('scanContent accepts clean English docs and code', () => {
   const cleanDoc = [
@@ -23,11 +30,25 @@ test('scanContent accepts clean English docs and code', () => {
     '---',
     '# Zapia Manager',
     'Run `node scripts/verify.mjs` to validate.',
+    `Install: ${RELEASE_ASSET_URL}`,
     'See [architecture.md](./architecture.md).',
   ].join('\n');
 
   assert.deepEqual(scanContent('README.md', cleanDoc), []);
-  assert.deepEqual(scanContent('scripts/example.mjs', 'console.log("[Zapia Manager] ready");\n'), []);
+  assert.deepEqual(
+    scanContent('zapia-manager.user.js', `// @updateURL ${RELEASE_ASSET_URL}\nconsole.log("[Zapia Manager] ready");\n`),
+    [],
+  );
+});
+
+test('scanContent rejects raw main userscript URLs in both docs and code', () => {
+  const docFindings = scanContent('README.md', `[Install](${RAW_MAIN_USERSCRIPT_URL})\n`);
+  assert.equal(docFindings.length, 1);
+  assert.equal(docFindings[0].rule, 'raw-main-userscript-url');
+
+  const scriptFindings = scanContent('zapia-manager.user.js', `// @updateURL ${RAW_MAIN_USERSCRIPT_URL}\n`);
+  assert.equal(scriptFindings.length, 1);
+  assert.equal(scriptFindings[0].rule, 'raw-main-userscript-url');
 });
 
 test('scanContent detects personal paths, private tools, fictional npm commands, and unfilled templates', () => {

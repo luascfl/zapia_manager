@@ -21,6 +21,12 @@ const HUSKY_TOKEN = ['hus', 'ky'].join('');
 const UNFILLED_STATUS_TOKEN = ['status:', ' ', 'unfilled'].join('');
 const ADD_CONTENT_TOKEN = ['_Add descriptive', ' content here'].join('');
 const REPLACE_FLOW_TOKEN = ['*Replace with', ' actual'].join('');
+const RAW_MAIN_USERSCRIPT_TOKEN = [
+  'raw',
+  '.githubusercontent.com/',
+  'luascfl/zapia_manager/main/',
+  'zapia-manager.user.js',
+].join('');
 
 const GLOBAL_RULES = [
   {
@@ -42,6 +48,11 @@ const GLOBAL_RULES = [
     id: 'private-jarvis-script',
     message: 'Private helper script reference found',
     regex: new RegExp(JARVIS_SCRIPT_TOKEN, 'i'),
+  },
+  {
+    id: 'raw-main-userscript-url',
+    message: 'Raw main branch userscript URL found; use GitHub Releases latest asset URL instead',
+    regex: new RegExp(RAW_MAIN_USERSCRIPT_TOKEN.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'i'),
   },
 ];
 

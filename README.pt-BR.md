@@ -14,11 +14,11 @@ Um userscript de navegador sem dependências para **Tampermonkey** e **Violentmo
    - [Violentmonkey](https://violentmonkey.github.io/) (Chrome, Chromium, Edge, Firefox, LibreWolf)
 2. Clique no link direto de instalação abaixo e confirme no seu gerenciador de userscripts:
 
-   **[Instalar Zapia Manager (`zapia-manager.user.js`)](https://raw.githubusercontent.com/luascfl/zapia_manager/main/zapia-manager.user.js)**
+   **[Instalar Zapia Manager (`zapia-manager.user.js`)](https://github.com/luascfl/zapia_manager/releases/latest/download/zapia-manager.user.js)**
 
 3. Abra [https://app.zapia.com/chat](https://app.zapia.com/chat) e faça login. O painel integrado **Conversas** aparece dentro da barra lateral esquerda do Zapia, abaixo da navegação nativa e acima dos controles do seu perfil.
 
-As atualizações são entregues automaticamente via `@updateURL` e `@downloadURL` apontando para a branch `main` neste repositório.
+As atualizações são entregues automaticamente via `@updateURL` e `@downloadURL` apontando para o [GitHub Release](https://github.com/luascfl/zapia_manager/releases/latest) atestado mais recente neste repositório.
 
 ### Verificando lançamentos
 
