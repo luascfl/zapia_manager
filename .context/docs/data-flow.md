@@ -37,7 +37,7 @@ flowchart LR
 | Integration | Purpose | Scope / Auth |
 | --- | --- | --- |
 | Zapia Web (`https://app.zapia.com`) | Host single-page application enhanced by the userscript | Existing authenticated browser session (`@grant none`) |
-| GitHub Raw (`raw.githubusercontent.com/luascfl/zapia_manager/main/zapia-manager.user.js`) | Self-update source for Tampermonkey / Violentmonkey | Public read-only HTTPS (`@updateURL` / `@downloadURL`) |
+| GitHub Releases (`github.com/luascfl/zapia_manager/releases/latest/download/zapia-manager.user.js`) | Self-update source for Tampermonkey / Violentmonkey | Public read-only HTTPS (`@updateURL` / `@downloadURL`) |
 | Local Chrome DevTools Protocol (dev only) | Hot reload and smoke diagnostics during development | Local loopback endpoint (`http://127.0.0.1:9222` or `ZAPIA_CDP_ENDPOINT`) |
 
 ## Observability & Failure Modes

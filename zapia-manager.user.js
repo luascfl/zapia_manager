@@ -5,8 +5,8 @@
 // @version      0.5.103
 // @description  Enhance Zapia's sidebar with a searchable chat catalogue, filters, selection, native actions and configurable shortcuts.
 // @description:pt-BR Melhora a barra lateral do Zapia com catálogo pesquisável de conversas, filtros, seleção, ações nativas e atalhos configuráveis.
-// @updateURL    https://raw.githubusercontent.com/luascfl/zapia_manager/main/zapia-manager.user.js
-// @downloadURL  https://raw.githubusercontent.com/luascfl/zapia_manager/main/zapia-manager.user.js
+// @updateURL    https://github.com/luascfl/zapia_manager/releases/latest/download/zapia-manager.user.js
+// @downloadURL  https://github.com/luascfl/zapia_manager/releases/latest/download/zapia-manager.user.js
 // @match        https://app.zapia.com/chat*
 // @match        https://app.zapia.com/chat/*
 // @match        https://app.zapia.com/chat-info*

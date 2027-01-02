@@ -19,7 +19,7 @@ A dependency-free userscript for Tampermonkey or Violentmonkey that manages Zapi
 - Re-mounts controls after SPA changes with a `MutationObserver`.
 - Shows bulk actions only while chats are selected; emojis and keyboard shortcuts remain configurable through the gear button (`⚙`). The panel can be minimized (`-`/`+`) into a transparent, non-blocking header control so native sidebar navigation behind it remains fully accessible without losing scan state.
 - Offers quick filters for unprefixed chats (blank chip to the left of `[nº]`), numeric IDs and managed emojis, inline search (`🔍`), and refresh (`↻`) on the right. When search is activated, an inline text field replaces filter chips to filter the chat list in real-time, and the search button transforms into a clear button (`×`) that resets the query and restores chips. Persisted catalogue options under `Filters and priorities` include prioritize agents (🟡), prioritize pending IDs, and hide completed (✔). All chats can be deleted through the Manager with native dialog confirmation.
-- Updates itself from GitHub: `@updateURL` and `@downloadURL` point to the raw file of `luascfl/zapia_manager` on `main`; raise `@version` for every release.
+- Updates itself from GitHub Releases: `@updateURL` and `@downloadURL` point to the latest release asset (`https://github.com/luascfl/zapia_manager/releases/latest/download/zapia-manager.user.js`); raise `@version` for every release.
 
 ## Entry points
 

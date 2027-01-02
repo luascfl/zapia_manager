@@ -14,11 +14,31 @@ import {
 const bumpScriptPath = fileURLToPath(new URL('../scripts/bump-version.mjs', import.meta.url));
 const checkScriptPath = fileURLToPath(new URL('../scripts/check-version.mjs', import.meta.url));
 
-function makeSampleUserscript(version, bodyLine = 'console.log("ok");') {
-  return [
+const RELEASE_ASSET_URL = 'https://github.com/luascfl/zapia_manager/releases/latest/download/zapia-manager.user.js';
+const RAW_MAIN_USERSCRIPT_URL = [
+  'https://raw',
+  '.githubusercontent.com/',
+  'luascfl/zapia_manager/main/',
+  'zapia-manager.user.js',
+].join('');
+
+function makeSampleUserscript(
+  version,
+  bodyLine = 'console.log("ok");',
+  { updateUrl = RELEASE_ASSET_URL, downloadUrl = RELEASE_ASSET_URL } = {},
+) {
+  const lines = [
     '// ==UserScript==',
     '// @name         Zapia Manager',
     `// @version      ${version}`,
+  ];
+  if (updateUrl !== null) {
+    lines.push(`// @updateURL    ${updateUrl}`);
+  }
+  if (downloadUrl !== null) {
+    lines.push(`// @downloadURL  ${downloadUrl}`);
+  }
+  lines.push(
     '// ==/UserScript==',
     '',
     '(() => {',
@@ -26,8 +46,58 @@ function makeSampleUserscript(version, bodyLine = 'console.log("ok");') {
     `  ${bodyLine}`,
     '})();',
     '',
-  ].join('\n');
+  );
+  return lines.join('\n');
 }
+
+test('check-version.mjs accepts GitHub Releases update/download URLs and rejects raw main, mismatched, or missing URLs', () => {
+  const tempDir = mkdtempSync(join(tmpdir(), 'zm-check-version-'));
+  const filePath = join(tempDir, 'zapia-manager.user.js');
+  try {
+    writeFileSync(filePath, makeSampleUserscript('0.5.103'), 'utf8');
+    const okResult = spawnSync(process.execPath, [checkScriptPath, filePath], { encoding: 'utf8' });
+    assert.equal(okResult.status, 0, `Expected pass for release URLs, got stderr: ${okResult.stderr}`);
+    assert.match(okResult.stdout, /Version verified: 0\.5\.103/);
+
+    writeFileSync(
+      filePath,
+      makeSampleUserscript('0.5.103', 'console.log("ok");', {
+        updateUrl: RAW_MAIN_USERSCRIPT_URL,
+        downloadUrl: RAW_MAIN_USERSCRIPT_URL,
+      }),
+      'utf8',
+    );
+    const rawResult = spawnSync(process.execPath, [checkScriptPath, filePath], { encoding: 'utf8' });
+    assert.notEqual(rawResult.status, 0);
+    assert.match(rawResult.stderr, /Invalid @updateURL/);
+
+    writeFileSync(
+      filePath,
+      makeSampleUserscript('0.5.103', 'console.log("ok");', {
+        updateUrl: RELEASE_ASSET_URL,
+        downloadUrl: 'https://github.com/luascfl/zapia_manager/releases/download/v0.5.103/zapia-manager.user.js',
+      }),
+      'utf8',
+    );
+    const mismatchedDownloadResult = spawnSync(process.execPath, [checkScriptPath, filePath], { encoding: 'utf8' });
+    assert.notEqual(mismatchedDownloadResult.status, 0);
+    assert.match(mismatchedDownloadResult.stderr, /Invalid @downloadURL/);
+
+    writeFileSync(
+      filePath,
+      makeSampleUserscript('0.5.103', 'console.log("ok");', {
+        updateUrl: null,
+        downloadUrl: RELEASE_ASSET_URL,
+      }),
+      'utf8',
+    );
+    const missingUrlResult = spawnSync(process.execPath, [checkScriptPath, filePath], { encoding: 'utf8' });
+    assert.notEqual(missingUrlResult.status, 0);
+    assert.match(missingUrlResult.stderr, /Failed to extract @updateURL or @downloadURL/);
+  } finally {
+    rmSync(tempDir, { recursive: true, force: true });
+  }
+});
 
 test('incrementPatchVersion increments valid X.Y.Z versions and rejects malformed inputs', () => {
   assert.equal(incrementPatchVersion('0.5.64'), '0.5.65');
